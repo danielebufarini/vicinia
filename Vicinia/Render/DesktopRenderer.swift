@@ -126,6 +126,64 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         else { cursorPending?.moves += 1 }
         #endif
     }
+    /// While a touch drag is armed or holds the primary button, a soft white disc
+    /// with a thin dark-and-white rim lies under the cursor hotspot. It is drawn with the cursor, so it needs no
+    /// desktop update and moves with the cursor in every frame.
+    var showsPressIndicator = false { didSet { if showsPressIndicator != oldValue { needsRedraw = true } } }
+    /// View points: neither the remote resolution nor local zoom changes it.
+    static let pressIndicatorDiameter: CGFloat = 28
+    private let pressTexture: (any MTLTexture)?
+    /// The indicator's square in backing pixels, centred on the cursor hotspot.
+    func pressIndicatorRect(cursorAt point: CGPoint, in transform: ViewportTransform) -> CGRect {
+        let centre = transform.viewPoint(fromDesktop: point)
+        let side = Self.pressIndicatorDiameter * displayScale
+        return CGRect(x: centre.x * displayScale - side / 2, y: centre.y * displayScale - side / 2, width: side, height: side)
+    }
+    /// Texels across the indicator: enough for its 1-point contours at every display scale.
+    static let pressTextureSide = 128
+    /// The indicator as straight BGRA texels, for the cursor pipeline's blending.
+    /// - The fill: white, at most 45 % opaque in the middle, fading smoothly to
+    ///   nothing over the outer half of the radius.
+    /// - Just inside the rim, a white contour 1 view point wide.
+    /// - Outside it, a dark, half-transparent contour 1 view point wide, so the
+    ///   disc stands out on white pages and dark content alike.
+    static func pressIndicatorTexels() -> [UInt8] {
+        let side = pressTextureSide
+        let line = 2 / Double(pressIndicatorDiameter)              // one view point, in radii
+        let edge = 2 / Double(side)                                // one texel, in radii: antialiasing
+        func band(_ r: Double, _ inner: Double, _ outer: Double) -> Double {
+            min(1, max(0, (r - inner) / edge + 0.5)) * min(1, max(0, (outer - r) / edge + 0.5))
+        }
+        var bgra = [UInt8](repeating: 0, count: side * side * 4)
+        for y in 0..<side {
+            for x in 0..<side {
+                let dx = (Double(x) + 0.5) / Double(side) * 2 - 1, dy = (Double(y) + 0.5) / Double(side) * 2 - 1
+                let r = (dx * dx + dy * dy).squareRoot()
+                let t = min(1, max(0, (1 - r) * 2))
+                // Layers composed front over back, premultiplied, then made straight.
+                var colour = 0.45 * t * t * (3 - 2 * t), alpha = colour
+                let white = 0.9 * band(r, 1 - 2 * line, 1 - line)
+                colour = white + colour * (1 - white); alpha = white + alpha * (1 - white)
+                let dark = 0.45 * band(r, 1 - line, 1)
+                colour *= 1 - dark; alpha = dark + alpha * (1 - dark)
+                let grey = UInt8((alpha > 0 ? colour / alpha * 255 : 255).rounded())
+                let i = (y * side + x) * 4
+                bgra[i] = grey; bgra[i + 1] = grey; bgra[i + 2] = grey; bgra[i + 3] = UInt8((alpha * 255).rounded())
+            }
+        }
+        return bgra
+    }
+    private static func makePressTexture(on device: any MTLDevice) -> (any MTLTexture)? {
+        let side = pressTextureSide
+        let bgra = pressIndicatorTexels()
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false)
+        d.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: d) else { return nil }
+        bgra.withUnsafeBytes { p in
+            texture.replace(region: MTLRegionMake2D(0, 0, side, side), mipmapLevel: 0, withBytes: p.baseAddress!, bytesPerRow: side * 4)
+        }
+        return texture
+    }
     private var cursorVisible = true
     func setCursor(_ image: CursorImage?, visible: Bool) {
         let image = image ?? (visible ? CursorImage.arrow : nil)
@@ -209,6 +267,7 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
               let c else { throw RendererError.textureCache }
         self.device = device
         self.queue = queue
+        self.pressTexture = Self.makePressTexture(on: device)
         self.cache = c
         self.layer = layer
         self.mailbox = mailbox
@@ -393,6 +452,16 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             enc.setFragmentTexture(lumaTex, index: 0)
             enc.setFragmentTexture(chromaTex, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        if showsPressIndicator, let point = cursorPoint, let texture = pressTexture {
+            let r = pressIndicatorRect(cursorAt: point, in: transform)
+            var quad = StripeQuad(dst: SIMD4(Float(r.minX / dw * 2 - 1), Float(1 - r.minY / dh * 2),
+                                             Float(r.maxX / dw * 2 - 1), Float(1 - r.maxY / dh * 2)), src: SIMD4(0, 0, 1, 1))
+            enc.setRenderPipelineState(cursorPipeline)
+            enc.setVertexBytes(&quad, length: MemoryLayout<StripeQuad>.stride, index: 0)
+            enc.setFragmentTexture(texture, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            keep.append(texture)
         }
         if cursorVisible, let point = cursorPoint, let image = cursorImage, let texture = cursorTexture {
             let anchor = transform.viewPoint(fromDesktop: point)

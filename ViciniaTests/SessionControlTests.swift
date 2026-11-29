@@ -23,6 +23,7 @@ actor FakeControlPeer {
                                           backing: CGRect(x: 0, y: 0, width: 2328, height: 1200))
 
     private let stall: Stall
+    private let serverName: [UInt8]
     private var channel: ControlChannel?
     private var records: RecordLayer?
     /// Decrypted client writes in wire order (one sealed record per write here).
@@ -30,7 +31,8 @@ actor FakeControlPeer {
     private(set) var closed = false
     private(set) var failure: String?
 
-    init(stall: Stall = .none) { self.stall = stall }
+    /// `serverName`: the ServerInit name, which may carry the host's declared client messages.
+    init(stall: Stall = .none, serverName: [UInt8] = Array("fake".utf8)) { self.stall = stall; self.serverName = serverName }
 
     func serve(_ ch: ControlChannel, wrapKey: [UInt8]) async {
         channel = ch
@@ -43,7 +45,7 @@ actor FakeControlPeer {
         _ = try await ch.read(1, timeout: .seconds(5), "ClientInit")
         var serverInit = ByteWriter()
         serverInit.u16(UInt16(Self.logical.width)); serverInit.u16(UInt16(Self.logical.height))
-        serverInit.zeros(16); serverInit.u32(4); serverInit.append(Array("fake".utf8))
+        serverInit.zeros(16); serverInit.u32(UInt32(serverName.count)); serverInit.append(serverName)
         try await ch.send(serverInit.bytes)
         _ = try await ch.read(66 + 12, timeout: .seconds(5), "ViewerInfo + 0x12")
         let display = try await ch.read(4, timeout: .seconds(5), "0x1d header")
@@ -121,6 +123,22 @@ actor FakeControlPeer {
                     out.append(plain[11])
                 }
                 offset += 18
+            }
+        }
+        return out
+    }
+
+    /// Client precision events (0x17) in wire order, from `index`.
+    func precisionEvents(from index: Int = 0) -> [[UInt8]] {
+        var out: [[UInt8]] = []
+        for body in received.dropFirst(index) {
+            var offset = 0
+            while offset < body.count {
+                if body[offset] == 0x17, offset + 4 <= body.count {
+                    let end = offset + 4 + (Int(body[offset + 2]) << 8 | Int(body[offset + 3]))
+                    out.append(Array(body[offset..<min(end, body.count)]))
+                    offset = end
+                } else if body[offset] == 0x10 { offset += 18 } else if body[offset] == 4 { offset += 8 } else { break }
             }
         }
         return out
@@ -253,12 +271,11 @@ struct SessionControlTests {
     /// `toolbar` defaults to an isolated one (own defaults domain, timers that never fire).
     /// Audio runs through the production pipeline with an offline output and a fake session.
     @MainActor private func withController(presentingFirstDesktop: Bool = true, toolbar: SessionToolbar? = nil,
-                                           profile: ProfileBinding? = nil,
+                                           profile: ProfileBinding? = nil, peer: FakeControlPeer = FakeControlPeer(),
                                            decodeAccessUnit: (@Sendable (AACELDDecoder, Data) throws -> AVAudioPCMBuffer)? = nil,
                                            _ body: @MainActor (ControllerRig) async throws -> Void) async throws {
         try? HostKeyPinStore.forget(host: Self.pinHost)
         let host = try FakeHost(behavior: .valid)
-        let peer = FakeControlPeer()
         host.afterAuthentication = { channel, key in await peer.serve(channel, wrapKey: key) }
         let port = try await host.start()
         let gate = SendGate()
@@ -412,6 +429,75 @@ struct SessionControlTests {
             let cursorAfterClick = try #require(renderer.cursorPoint)
             #expect(abs(cursorAfterClick.x - remote.x) < 0.00001 && abs(cursorAfterClick.y - remote.y) < 0.00001)
             #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
+        }
+    }
+
+    /// A host that declares 0x17 gets each continuous scroll step as a
+    /// scroll-wheel and a gesture-scroll event in remote logical points (here
+    /// one per view point), with balanced phases, ahead of a later click; no
+    /// wheel pulse is sent. The declaration ends with the connection.
+    @MainActor @Test func precisionScrollReachesADeclaringHostInOrder() async throws {
+        try await withController(peer: FakeControlPeer(serverName: ServerNameFixtures.precision)) { rig in
+            #expect(await rig.session.hostCommands?.accepts(HostCommands.precisionScroll) == true)
+            rig.view.onInput?(.wheel(CGPoint(x: 0, y: 12.5), .began, true))
+            rig.view.onInput?(.wheel(CGPoint(x: -3, y: 2.25), .changed, true))
+            rig.view.onInput?(.wheel(.zero, .ended, true))
+            rig.view.onInput?(.click(CGPoint(x: 100, y: 100), 1, false))
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(2)) { await rig.peer.pointerMasks(from: rig.base).count == 2 })
+            let events = await rig.peer.precisionEvents(from: rig.base)
+            #expect(events.map(ScrollWireReader.subtype) == [11, 8, 11, 8, 11, 8])
+            #expect(events.map(ScrollWireReader.phase) == [1, 1, 2, 2, 4, 4])
+            #expect(events.enumerated().filter { $0.offset % 2 == 0 }.map { ScrollWireReader.points($0.element) }
+                    == [[0, 13], [-3, 2], [0, 0]])
+            #expect(events.enumerated().filter { $0.offset % 2 == 1 }.map { ScrollWireReader.gesture($0.element) }
+                    == [[0, 12.5], [-3, 2.25], [0, 0]])
+            let center = FakeControlPeer.geometry.wirePoint(fromDesktop: CGPoint(x: 582, y: 300))
+            #expect(events.allSatisfy { ScrollWireReader.u32($0, $0.count - 4) == UInt32(center.x) << 16 | UInt32(center.y) })
+            #expect(await rig.peer.kinds(from: rig.base).filter { $0 == 0x17 || $0 == 0x10 } == [0x17, 0x17, 0x17, 0x10, 0x10])
+            #expect(await rig.peer.pointerMasks(from: rig.base) == [1, 0])
+            await rig.session.disconnect()
+            #expect(await rig.session.hostCommands == nil)
+        }
+    }
+
+    /// Behind a stalled connection, queued momentum is replaced rather than
+    /// accumulated: the host then gets the gesture, one momentum step with the
+    /// latest displacement and the momentum's end, and input never overflows.
+    @MainActor @Test func momentumUnderQueuePressureIsReplacedNotAccumulated() async throws {
+        try await withController(peer: FakeControlPeer(serverName: ServerNameFixtures.precision)) { rig in
+            rig.gate.close()
+            rig.view.onInput?(.wheel(CGPoint(x: 0, y: -10), .began, true))
+            rig.view.onInput?(.wheel(.zero, .ended, true))
+            for _ in 0..<600 { rig.view.onInput?(.wheel(CGPoint(x: 0, y: -3), .momentum, true)) }
+            rig.view.onInput?(.wheel(.zero, .momentumEnded, true))
+            #expect(rig.controller.inputOverflowNotice == nil)
+            rig.gate.open()
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(2)) { await rig.peer.precisionEvents(from: rig.base).count >= 6 })
+            let events = await rig.peer.precisionEvents(from: rig.base)
+            #expect(events.map(ScrollWireReader.subtype) == [11, 8, 11, 8, 11, 11])
+            #expect(events.suffix(2).map { ScrollWireReader.u32($0, 38) } == [0, 0])
+            #expect(events.suffix(2).map { ScrollWireReader.u32($0, 42) } == [1, 3])
+            #expect(ScrollWireReader.points(events[4]) == [0, -3])
+            #expect(rig.controller.inputOverflowNotice == nil)
+        }
+    }
+
+    /// The declaration belongs to one connection: after a declaring host, a
+    /// reconnect to a host that declares nothing keeps the wheel pulses.
+    @MainActor @Test func precisionScrollIsNotCarriedToAnotherConnection() async throws {
+        try await withController(peer: FakeControlPeer(serverName: ServerNameFixtures.precision)) { rig in
+            #expect(await rig.session.hostCommands != nil)
+        }
+        try await withController(peer: FakeControlPeer(serverName: ServerNameFixtures.withoutPrecision)) { rig in
+            #expect(await rig.session.hostCommands?.accepts(HostCommands.precisionScroll) == false)
+            rig.view.onInput?(.wheel(CGPoint(x: 0, y: 3), .began, true))
+            rig.view.onInput?(.wheel(.zero, .ended, true))
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(2)) { await rig.peer.pointerMasks(from: rig.base).count == 6 })
+            #expect(await rig.peer.pointerMasks(from: rig.base) == [8, 0, 8, 0, 8, 0])
+            #expect(await rig.peer.precisionEvents(from: rig.base).isEmpty)
         }
     }
 

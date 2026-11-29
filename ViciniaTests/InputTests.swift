@@ -69,14 +69,20 @@ struct InputTests {
         #expect(input.encode(.pointerRelease, epoch: e).isEmpty) // obsolete epoch: dropped
         #expect(input.release() == RFB.pointer(x: 70, y: 60, buttons: 0) + RFB.key(0xffeb, down: false))
     }
+    /// Wheel pulses keep a held button in both halves of every pulse, so the
+    /// ledger sees no transition, and an event's pulses are sent in full rather
+    /// than clipped at 64 (the per-event bound is covered with the scroll tests).
     @Test func scrollBurstPreservesEveryPulseAndHeldDrag() {
         var input = InputState(); input.activate(geometry)
         let p = CGPoint(x: 35, y: 30), e = input.epoch
         _ = input.encode(.buttons(p, 1), epoch: e)
         let pulse = RFB.pointer(x: 70, y: 60, buttons: 9) + RFB.pointer(x: 70, y: 60, buttons: 1)
-        #expect(input.encode(.scroll(p, 8, 3), epoch: e) == pulse + pulse + pulse)
+        func wheel(_ dy: CGFloat) -> RemoteInput {
+            .scroll(p, ScrollMotion(points: .zero, pulses: CGPoint(x: 0, y: dy), phase: .changed, continuous: false))
+        }
+        #expect(input.encode(wheel(3), epoch: e) == pulse + pulse + pulse)
         #expect(input.buttons == 1)
-        #expect(input.encode(.scroll(p, 8, 10000), epoch: e).count == 64 * pulse.count)
+        #expect(input.encode(wheel(200), epoch: e) == Array([[UInt8]](repeating: pulse, count: 200).joined()))
         input.invalidate()
         #expect(input.release() == RFB.pointer(x: 70, y: 60, buttons: 0))
     }
@@ -165,6 +171,14 @@ final class PinchSample: UIPinchGestureRecognizer {
     override var numberOfTouches: Int { sampleState == .ended ? 1 : 2 }
     override func location(in target: UIView?) -> CGPoint {
         view?.convert(centroid, to: target) ?? centroid
+    }
+    /// Two fingers around the centroid, `separation` apart at scale 1, so that
+    /// these samples are unmistakably a pinch.
+    var separation: CGFloat = 500
+    override func location(ofTouch index: Int, in target: UIView?) -> CGPoint {
+        let half = separation * scale / 2
+        let p = CGPoint(x: centroid.x + (index == 0 ? -half : half), y: centroid.y)
+        return view?.convert(p, to: target) ?? p
     }
     func send(to view: DesktopView, _ state: UIGestureRecognizer.State, scale: CGFloat = 1, at point: CGPoint) {
         if self.view !== view { view.addGestureRecognizer(self) }
@@ -485,6 +499,7 @@ struct LocalViewportTests {
         var sampleState: UIGestureRecognizer.State = .changed
         var delta = CGPoint(x: 20, y: 40)
         var fingers = 1
+        var position = CGPoint(x: 100, y: 100)
         override var state: UIGestureRecognizer.State {
             get { sampleState }
             set { sampleState = newValue }
@@ -492,6 +507,9 @@ struct LocalViewportTests {
         override var numberOfTouches: Int { fingers }
         override func translation(in view: UIView?) -> CGPoint { delta }
         override func setTranslation(_ translation: CGPoint, in view: UIView?) { delta = translation }
+        override func location(ofTouch index: Int, in view: UIView?) -> CGPoint {
+            CGPoint(x: position.x + (index == 0 ? -40 : 40), y: position.y)
+        }
     }
 
     @MainActor @Test func localPanDoesNotDispatchRemoteInputAndModeSwitchReleasesDrag() {
@@ -511,6 +529,7 @@ struct LocalViewportTests {
         func move(_ state: UIGestureRecognizer.State = .changed, fingers: Int = 1) {
             gesture.sampleState = state; gesture.fingers = fingers
             gesture.delta = CGPoint(x: 20, y: 40)
+            gesture.position.x += 20; gesture.position.y += 40
             _ = view.perform(NSSelectorFromString("moved:"), with: gesture)
         }
         view.trackpad = false
@@ -528,8 +547,12 @@ struct LocalViewportTests {
         view.trackpad = true
         move()
         #expect(remote == ["release", "move"])
+        move(.ended, fingers: 0)                            // a one-finger stroke owns its sequence
         remote.removeAll()
+        move(fingers: 2)                                    // no speculative scroll: the pair is classified first
+        #expect(remote.isEmpty)
         move(fingers: 2)
+        move(.ended, fingers: 0)
         #expect(!remote.isEmpty && remote.allSatisfy { $0 == "wheel" })
         view.trackpad = false
         remote.removeAll()

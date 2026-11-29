@@ -506,8 +506,10 @@ struct ToolbarInputArbitrationTests {
     @Test func intentionalRemoteActionsAreClassified() {
         let p = CGPoint(x: 1, y: 2)
         let dismissing: [ViewInput] = [.click(p, 1, true), .click(p, 4, false), .button(p, 1, false), .button(.zero, 2, true),
-                                       .wheel(8, 3), .key(0x61, true), .key(0xff0d, true), .key(0xff1b, true)]
+                                       .wheel(CGPoint(x: 0, y: 3), .began, true), .wheel(CGPoint(x: 0, y: -3), .changed, false),
+                                       .key(0x61, true), .key(0xff0d, true), .key(0xff1b, true)]
         let passive: [ViewInput] = [.absolute(p), .relative(p), .button(p, 0, false), .release, .pointerRelease,
+                                    .wheel(.zero, .ended, true), .wheel(.zero, .cancelled, false),
                                     .key(0x61, false), .key(0xffe1, true), .key(0xffe3, true), .key(0xffe9, true),
                                     .key(0xffeb, true), .key(0xffec, true)]
         #expect(dismissing.allSatisfy { $0.isIntentionalRemoteAction })

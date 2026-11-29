@@ -156,6 +156,8 @@ actor HPSSSession {
     private var teardownComplete = false
     private var teardownWaiters: [CheckedContinuation<Void, Never>] = []
     private var input = InputState()
+    /// Client messages this connection's host declared in ServerInit.
+    private(set) var hostCommands: HostCommands?
     private var cursors = CursorCache()
     var onInputEpoch: (@Sendable (UInt64, Bool) -> Void)?
     var onCursor: (@Sendable (CursorImage?, Bool) -> Void)?
@@ -401,6 +403,8 @@ actor HPSSSession {
             input.discard()
             onInputEpoch?(input.epoch, false)
         }
+        // After the barrier, which may close an open precision gesture.
+        hostCommands = nil; input.precisionScroll = false
         finished = true
         abandonWrites()
         if !releasingInput { await channel.close() }
@@ -422,6 +426,10 @@ actor HPSSSession {
         self.transport = nil
         await channel.close()
         await audio?.stopAndDrain()
+        stats["scroll.precisionEvents"] = input.precisionSteps
+        stats["scroll.momentumEvents"] = input.momentumSteps
+        stats["scroll.wheelPulses"] = input.wheelPulses
+        if input.droppedPulses > 0 { stats["scroll.droppedPulses"] = input.droppedPulses }
         evidence.set("control.counters", stats.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
         evidence.set("session.teardown", ISO8601DateFormatter().string(from: Date()))
     }
@@ -460,8 +468,13 @@ actor HPSSSession {
         try si.skip(16)
         let nameLength = Int(try si.u32())
         guard nameLength <= 4096 else { throw SessionFailure.protocolViolation("ServerInit name length") }
-        _ = try await channel.read(nameLength, timeout: .seconds(5), "ServerInit name")
+        let name = try await channel.read(nameLength, timeout: .seconds(5), "ServerInit name")
+        // Accepted client messages are declared per connection: only this
+        // session's input encoder may use them.
+        hostCommands = HostCommands(serverName: name)
+        input.precisionScroll = hostCommands?.accepts(HostCommands.precisionScroll) == true
         evidence.set("rfb.serverInit", "\(sw)x\(sh)")
+        evidence.set("rfb.hostCommands", hostCommands?.summary ?? "none declared")
         if let peek = try await channel.peek(4, timeout: .milliseconds(500)), peek == [0x00, 0x4A, 0x00, 0x01] {
             throw SessionFailure.otherConsoleUser
         }

@@ -87,4 +87,10 @@ struct ViewportTransform: Equatable, Sendable {
         return CGPoint(x: geometry.logical.minX + (p.x - desktopRect.minX) / desktopRect.width * geometry.logical.width,
                        y: geometry.logical.minY + (p.y - desktopRect.minY) / desktopRect.height * geometry.logical.height)
     }
+    /// A view-point displacement in logical desktop points: the scale of
+    /// `desktopPoint(fromView:)` without its origin, so local zoom, letterboxing
+    /// and the remote logical/backing ratio apply exactly as they do to positions.
+    func desktopDelta(fromView d: CGPoint) -> CGPoint {
+        CGPoint(x: d.x / desktopRect.width * geometry.logical.width, y: d.y / desktopRect.height * geometry.logical.height)
+    }
 }

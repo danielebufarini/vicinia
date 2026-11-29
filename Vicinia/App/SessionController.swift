@@ -224,6 +224,15 @@ final class SessionController {
     private func enqueue(_ event: RemoteInput, at time: TimeInterval = 0) {
         guard inputReady, !stopped, let session else { return }
         if event.isMove, inputQueue.last?.event.isMove == true { inputQueue.removeLast() }
+        // Momentum is synthetic: a step still waiting behind a slow connection
+        // is replaced, never accumulated, so pressure can shorten inertia but
+        // never deliver it as a late burst.
+        if event.isMomentumStep, inputQueue.last?.event.isMomentumStep == true {
+            inputQueue.removeLast()
+            #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+            inputCounts["momentumSuperseded", default: 0] += 1
+            #endif
+        }
         if inputQueue.count >= 512 {
             // Close admission before cancellation can re-enter this controller.
             // The crossing event and synchronous tail are discarded, never replayed.
@@ -291,7 +300,7 @@ final class SessionController {
         case .absolute, .relative: "move"
         case .button: "button"
         case .click: "click"
-        case .wheel: "wheel"
+        case .wheel(_, let phase, _): phase == .momentum || phase == .momentumEnded ? "momentum" : "wheel"
         case .key: "key"
         case .release: "release"
         case .pointerRelease: "pointerRelease"
@@ -317,7 +326,11 @@ final class SessionController {
         case .click(let p, let mask, let relative):
             guard position(p, relative: relative) else { return }
             enqueue(.buttons(cursor, mask)); enqueue(.buttons(cursor, buttonMask))
-        case .wheel(let mask, let count): enqueue(.scroll(cursor, mask, count))
+        case .wheel(let delta, let phase, let continuous):
+            // Precision scrolling moves remote content by the finger's travel
+            // in remote logical points; wheel pulses keep one pulse per view point.
+            enqueue(.scroll(cursor, ScrollMotion(points: t.desktopDelta(fromView: delta), pulses: delta,
+                                                 phase: phase, continuous: continuous)))
         case .key(let s, let down): enqueue(.key(s, down))
         case .release: buttonMask = 0; enqueue(.release)
         case .pointerRelease: buttonMask = 0; enqueue(.pointerRelease)
@@ -394,6 +407,7 @@ final class SessionController {
         }
         view.onKeyboardShown = { [weak self] shown in self?.keyboardShown = shown }
         view.onInput = { [weak self] event in self?.handleInput(event) }
+        view.onTouchDrag = { [weak self] active in self?.renderer?.showsPressIndicator = active }
         view.onToolbarToggle = { [weak self] in self?.toolbar.toggle(at: nil) }
         view.onToolbarToggleAt = { [weak self] point in self?.toolbar.toggle(at: point) }
         renderer?.onPresented = { [weak self] presentation in

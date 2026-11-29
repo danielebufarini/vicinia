@@ -68,13 +68,17 @@ private final class PanGestureSample: UIPanGestureRecognizer {
     var sampleState: UIGestureRecognizer.State = .changed
     var delta = CGPoint(x: 24, y: 18)
     var fingers = 1
-    var point = CGPoint(x: 120, y: 200)
+    /// The landed finger, which follows `point` as a real touch would.
+    var finger: FingerSet?
+    var point = CGPoint(x: 120, y: 200) { didSet { finger?.points[0] = point } }
     override var state: UIGestureRecognizer.State {
         get { sampleState }
         set { sampleState = newValue }
     }
     override var numberOfTouches: Int { fingers }
     override func location(in view: UIView?) -> CGPoint { point }
+    /// Two fingers 80 points apart around `point`.
+    override func location(ofTouch index: Int, in view: UIView?) -> CGPoint { CGPoint(x: point.x + (index == 0 ? -40 : 40), y: point.y) }
     override func translation(in view: UIView?) -> CGPoint { delta }
     override func setTranslation(_ translation: CGPoint, in view: UIView?) { delta = translation }
 }
@@ -610,9 +614,20 @@ struct RadialControlsLiveViewTests {
         controller.panEnabled = false
         desktop.panEnabled = false
 
+        // Each gesture below is its own touch sequence: its first finger lands on the desktop.
+        var landed: FingerTouch?
+        func touchDown() {
+            landed?.touchPhase = .ended
+            let finger = FingerSet([pan.point])
+            pan.finger = finger
+            landed = land(desktop, finger, 0)
+        }
+
         // Trackpad pointer move while radial menu is visible.
         remoteInputs.removeAll()
+        touchDown()
         pan.sampleState = .changed; pan.fingers = 1; pan.delta = CGPoint(x: 15, y: 10)
+        pan.point.x += 15; pan.point.y += 10
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         #expect(remoteInputs.contains { if case .relative = $0 { true } else { false } })
         #expect(controller.toolbar.isVisible) // pointer motion alone never dismisses
@@ -621,7 +636,9 @@ struct RadialControlsLiveViewTests {
         controller.trackpad = false
         desktop.trackpad = false
         remoteInputs.removeAll()
-        pan.sampleState = .began; pan.fingers = 1; pan.point = outsidePoint
+        pan.point = outsidePoint
+        touchDown()
+        pan.sampleState = .began; pan.fingers = 1
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         pan.sampleState = .changed; pan.point = CGPoint(x: outsidePoint.x + 20, y: outsidePoint.y + 12)
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
@@ -633,9 +650,13 @@ struct RadialControlsLiveViewTests {
         controller.trackpad = true
         desktop.trackpad = true
 
-        // Two-finger scroll while radial menu is visible delivers wheel events.
+        // Two-finger scroll while radial menu is visible delivers wheel events
+        // once the pair is classified.
         remoteInputs.removeAll()
+        touchDown()
         pan.sampleState = .changed; pan.fingers = 2; pan.delta = CGPoint(x: 0, y: 24)
+        _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
+        pan.point.y += 24; pan.delta = CGPoint(x: 0, y: 24)
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         #expect(remoteInputs.contains { if case .wheel = $0 { true } else { false } })
 
