@@ -8,7 +8,7 @@ mouse or trackpad.
 
 ## Vicinia 2.0 Alpha
 
-This experimental branch introduces remote audio playback and bidirectional clipboard synchronization.
+This experimental branch introduces remote audio playback, bidirectional clipboard synchronization and more precise scrolling and touch gestures.
 
 Vicinia 2.0 is under active development. Features and behavior may change before the stable release.
 
@@ -19,12 +19,36 @@ For the current stable version, see the `main` branch.
 - Remote audio playback with audio/video synchronization.
 - Manual and opt-in automatic bidirectional clipboard synchronization.
 - Updated radial session controls with dedicated Audio and Keyboard menus.
+- Native HPSS precision scrolling with smooth vertical, horizontal and diagonal
+  movement, and a fallback for connections without precision scrolling support.
+- Scroll momentum, allowing a two-finger flick to continue scrolling after you
+  lift your fingers when native precision scrolling is available.
+- Improved local pinch-to-zoom, including gestures where one finger stays still,
+  with zoom anchored to the gesture's focal point.
+- More consistent switching between pointer movement, scrolling, zooming and
+  dragging in Trackpad and Direct input modes.
+- A high-contrast pointer indicator when preparing a drag in Trackpad mode or
+  dragging to move windows, resize them or select text.
 
 Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications. File transfers are not yet supported.
 
 The observed HPSS clipboard exchange does not provide a confirmed request/reply correlation mechanism. Under certain conditions, a late reply may replace local clipboard content with stale remote data. See [HPSS Protocol Documentation](Docs/HPSS_PROTOCOL.md) for further details.
 
-This Alpha build has passed automated simulator tests and device-build verification. Physical-device and real-Mac interoperability testing of this public build has not yet been performed.
+### Known limitations
+
+- In **Trackpad** mode, a long press prepares a drag without immediately
+  pressing the remote mouse button. Move your finger to start dragging, or
+  lift it without moving to click. macOS actions that require holding the mouse
+  button down without moving may behave differently. A second finger can
+  initiate scrolling or zooming before the drag begins.
+- In **Direct** mode, a long press still presses the remote mouse button. Once
+  the drag has started, adding a second finger does not turn it into a pinch.
+  The drag indicator may also be obscured by your finger.
+- Some two-finger gestures can still be interpreted as scrolling rather than
+  zooming, or vice versa. A delayed pinch whose center stays perfectly still
+  may occasionally fail to update the zoom.
+- Changing pointer lock during a touch gesture may cause an unintended new
+  mouse-button press. Physical trackpad behavior remains unverified.
 
 ## Features
 
@@ -119,8 +143,51 @@ xcodebuild -project Vicinia.xcodeproj -scheme Vicinia -configuration Debug \
 ```
 
 To run the tests on a connected device, use its UDID as the destination
-instead. The suite contains 174 tests; one hardware-decoding test is skipped
-on simulators.
+instead. The hardware-decoding test is skipped on simulators.
+
+## Roadmap
+
+Vicinia is being developed incrementally. The following features are available
+in the 2.0 Alpha branch, with further improvements planned.
+
+### Available in 2.0 Alpha
+
+- Remote audio playback with audio/video synchronization.
+- Bidirectional clipboard synchronization.
+- Native precision scrolling and scroll momentum.
+- Refined touch gestures, local zoom and drag feedback.
+
+### Next priorities
+
+- **Low-latency cursor:** more responsive and fluid pointer movement, with
+  improved transitions between touch and external pointing devices.
+- **Frame pacing and ProMotion:** more consistent desktop updates and better
+  use of high-refresh-rate displays.
+- **File transfer:** sending and receiving files, with a transfer shelf.
+- **Drag and drop:** moving content between your device and the remote Mac.
+
+Cursor responsiveness and frame pacing take priority over file transfer and
+drag and drop.
+
+### Planned features
+
+- Bonjour discovery, saved Macs and local desktop previews.
+- Face ID and Keychain integration.
+- Improved keyboard accessory controls.
+- Live Text for the remote desktop.
+- Focus Zones and Workspaces.
+- Customizable radial session controls.
+- App Intents, widgets and Shortcuts integration.
+- Clipboard shelf.
+- Improved Apple Pencil support.
+- Session recovery and continuity.
+- Adaptive image quality and improved handling of network jitter.
+- GPU, memory and energy efficiency improvements.
+- HDR and multiple displays, where supported.
+- Accessibility and haptic feedback improvements.
+
+The roadmap may change as development progresses. No release dates are set
+for these features.
 
 ## License
 
