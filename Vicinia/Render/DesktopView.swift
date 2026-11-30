@@ -97,6 +97,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     }
     private func emit(_ input: ViewInput, at time: @autoclosure () -> TimeInterval? = nil) {
         if momentum != nil, input.endsMomentum { stopMomentum() }
+        if input.endsClickRun { tapClicks = 0 }
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         inputEventTime = time() ?? ProcessInfo.processInfo.systemUptime
         #endif
@@ -117,6 +118,12 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     private var dragging = false { didSet { updateTouchDrag() } }
     /// The long press is what pressed: its end releases the button.
     private var holdDragging = false
+    /// The click count of the last tap while nothing else has reached the
+    /// Mac's pointer since, or 0. A tap that UIKit counts as a repeat continues
+    /// the run; motion, a press, a scroll, a secondary click or a touch release
+    /// barrier ends it. A pointer-lock handover alone does not, so a quick
+    /// second tap still doubles while the toolbar hides.
+    private var tapClicks: UInt8 = 0
     /// The indicator behind the cursor shows exactly the local touch-drag state:
     /// a long press armed for a drag, or a touch holding the primary button.
     private var touchDragShown = false
@@ -286,7 +293,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// gesture uses it alone, so the gesture keeps its owner.
     private func releaseTouchInput() { resetPointerState(); emit(.pointerRelease) }
     /// The local pointer and touch state that a release ends.
-    private func resetPointerState() { dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero }
+    private func resetPointerState() { dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero; tapClicks = 0 }
     private func endTouchOwnership() { if sequence.live > 0 { owner = .spent } else { resetSequence() } }
     private func resetSequence(start: TimeInterval? = nil) {
         sequence = TouchSequence(start: start)
@@ -441,10 +448,16 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         default: break
         }
     }
-    /// A tap that stopped scroll momentum only stopped it.
+    /// A tap that stopped scroll momentum only stopped it. Every tap declares
+    /// its click count: UIKit's tap count tells a quick repeat at one place
+    /// from a separate tap, and a repeat continues the run only while nothing
+    /// else reached the Mac's pointer in between. Separate taps at an unmoved
+    /// pointer therefore never reach the Mac as one multiple click.
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         guard !panEnabled, g.state == .ended, !sequence.stoppedMomentum else { return }
-        emit(.click(g.location(in: self), 1, trackpad), at: touchTime)
+        let repeats = tapClicks > 0 && (sequence.touches.first?.tapCount ?? 0) > 1
+        tapClicks = repeats ? min(tapClicks + 1, AppleInputWire.maximumClicks) : 1
+        emit(.click(g.location(in: self), 1, trackpad, clicks: tapClicks), at: touchTime)
     }
     @objc private func rightTapped(_ g: UITapGestureRecognizer) {
         guard !panEnabled, g.state == .ended, !sequence.stoppedMomentum else { return }
@@ -466,6 +479,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// (`pointerMoved`), a lift clicks once, and a second finger cancels it
     /// with nothing sent (`fingerLanded`). Anything else (a pair, a spent or
     /// cancelled sequence) never presses, even if a delayed callback arrives.
+    /// Its press and its click are always a single click of their own.
     @objc private func held(_ g: UILongPressGestureRecognizer) {
         guard !panEnabled else { return }
         switch g.state {
@@ -474,7 +488,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             if trackpad { owner = .armed; return }
             owner = .committed
             dragging = true; holdDragging = true
-            emit(.button(g.location(in: self), 1, false), at: touchTime)
+            emit(.button(g.location(in: self), 1, false, clicks: 1), at: touchTime)
         case .changed:
             if holdDragging, !trackpad { emit(.absolute(g.location(in: self)), at: touchTime) }
         case .ended, .cancelled, .failed:
@@ -482,7 +496,10 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
                 // Lifted without moving: the click a press and its release always
                 // made. A cancelled long press sends nothing.
                 owner = .spent
-                if g.state == .ended { emit(.click(g.location(in: self), 1, trackpad), at: touchTime) }
+                if g.state == .ended {
+                    tapClicks = 0
+                    emit(.click(g.location(in: self), 1, trackpad, clicks: 1), at: touchTime)
+                }
             } else if holdDragging {
                 // A long press that never began owns no button. Its failure must
                 // not release a concurrent Direct pan which just acquired it.
@@ -544,7 +561,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             // held before the owner changes, so the indicator never blinks.
             dragging = true; holdDragging = true
             owner = .committed
-            emit(.button(location, 1, trackpad), at: touchTime)
+            emit(.button(location, 1, trackpad, clicks: 1), at: touchTime)
         }
         if owner == .none { owner = .pointer }
         if owner == .pointer, !secondFingerMayLand { owner = .committed }
@@ -562,7 +579,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             pendingPress = nil
             dragging = true
             owner = .committed
-            emit(.button(origin, 1, false), at: touchTime)
+            emit(.button(origin, 1, false, clicks: 1), at: touchTime)
             if location != origin { emit(.absolute(location), at: touchTime) }
         } else if g.state == .changed, pendingPress == nil, finger == nil || location != previous.location {
             emit(.absolute(location), at: touchTime)
@@ -854,7 +871,9 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
 
 // UIKit locations/deltas are converted once by the controller's ViewportTransform.
 enum ViewInput {
-    case absolute(CGPoint), relative(CGPoint), button(CGPoint, UInt8, Bool), click(CGPoint, UInt8, Bool)
+    /// A press or click from a primary touch declares how many clicks it makes
+    /// (`clicks`); 0, as for every other source, leaves the count to the host.
+    case absolute(CGPoint), relative(CGPoint), button(CGPoint, UInt8, Bool, clicks: UInt8 = 0), click(CGPoint, UInt8, Bool, clicks: UInt8 = 0)
     /// Scroll displacement in view points, its gesture phase, and whether the
     /// source is continuous (touch, trackpad) rather than a discrete wheel.
     case wheel(CGPoint, ScrollPhase, Bool), key(UInt32, Bool), release, pointerRelease
@@ -870,6 +889,17 @@ enum ViewInput {
         }
     }
 
+    /// Pointer motion, a press, a scroll or a secondary click: the next tap is
+    /// a click of its own. Keys and releases leave a run of taps open; the
+    /// view's release barriers end it themselves.
+    var endsClickRun: Bool {
+        switch self {
+        case .absolute, .relative, .button, .wheel: true
+        case .click(_, let mask, _, _): mask != 1
+        case .key, .release, .pointerRelease: false
+        }
+    }
+
     /// Click, press, scroll or a non-modifier key-down: deliberate work on the
     /// Mac, which dismisses the toolbar. Pointer motion (including hover on the
     /// way to the toolbar), releases, key-ups and modifiers do not.
@@ -877,7 +907,7 @@ enum ViewInput {
         switch self {
         case .click: true
         case .wheel(_, let phase, _): phase == .began || phase == .changed
-        case .button(_, let mask, _): mask != 0
+        case .button(_, let mask, _, _): mask != 0
         case .key(let keysym, let down): down && !(0xffe1...0xffee).contains(keysym) // X11 modifier keysyms
         case .absolute, .relative, .release, .pointerRelease: false
         }

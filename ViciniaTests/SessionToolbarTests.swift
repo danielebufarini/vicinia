@@ -441,7 +441,7 @@ struct ToolbarInputArbitrationTests {
         tap.send(to: view, "rightTapped:", .cancelled)
         tap.send(to: view, "rightTapped:", .failed)
         #expect(toggles() == 0)
-        let clicks = inputs().compactMap { if case .click(let p, let mask, let relative) = $0 { (p, mask, relative) } else { nil } }
+        let clicks = inputs().compactMap { if case .click(let p, let mask, let relative, _) = $0 { (p, mask, relative) } else { nil } }
         #expect(clicks.map(\.1) == [1, 4] && clicks.allSatisfy { $0.0 == tap.point && $0.2 })
     }
 
@@ -490,7 +490,7 @@ struct ToolbarInputArbitrationTests {
         let around = inputs().dropFirst(before).map { input -> String in
             switch input {
             case .key(let k, let down): "\(k)\(down ? "↓" : "↑")"
-            case .click(_, let mask, _): "click\(mask)"
+            case .click(_, let mask, _, _): "click\(mask)"
             default: "other"
             }
         }

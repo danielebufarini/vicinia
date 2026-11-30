@@ -279,7 +279,7 @@ final class SessionController {
                 if inputRows.count < 4096 {
                     let event = item.event
                     var detail = 0
-                    if case .buttons(_, let mask) = event { detail = Int(mask) }
+                    if case .buttons(_, let mask, _) = event { detail = Int(mask) }
                     inputRows.append(InputRow(kind: event.kindName, detail: detail, event: item.time, sent: DispatchTime.now().uptimeNanoseconds))
                 }
                 #endif
@@ -321,11 +321,11 @@ final class SessionController {
             let view = CGPoint(x: min(rect.maxX - 0.001, max(rect.minX, anchor.x + d.x)),
                                y: min(rect.maxY - 0.001, max(rect.minY, anchor.y + d.y)))
             guard position(view, relative: false) else { return }; enqueue(.move(cursor))
-        case .button(let p, let mask, let relative):
-            guard position(p, relative: relative) else { return }; buttonMask = mask; enqueue(.buttons(cursor, mask))
-        case .click(let p, let mask, let relative):
+        case .button(let p, let mask, let relative, let clicks):
+            guard position(p, relative: relative) else { return }; buttonMask = mask; enqueue(.buttons(cursor, mask, clicks: clicks))
+        case .click(let p, let mask, let relative, let clicks):
             guard position(p, relative: relative) else { return }
-            enqueue(.buttons(cursor, mask)); enqueue(.buttons(cursor, buttonMask))
+            enqueue(.buttons(cursor, mask, clicks: clicks)); enqueue(.buttons(cursor, buttonMask))
         case .wheel(let delta, let phase, let continuous):
             // Precision scrolling moves remote content by the finger's travel
             // in remote logical points; wheel pulses keep one pulse per view point.

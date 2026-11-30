@@ -149,6 +149,32 @@ actor FakeControlPeer {
         return out
     }
 
+    /// One client pointer event: the flags byte exactly as sent (before the
+    /// encrypted block), then the decrypted button mask and position.
+    struct PointerEvent: Equatable, Sendable {
+        let flags: UInt8
+        let mask: UInt8
+        let position: WirePoint
+    }
+
+    /// Pointer events (Apple wrapper decrypted) with their flags, wire order, from `index`.
+    func pointerEvents(from index: Int = 0) -> [PointerEvent] {
+        guard let records else { return [] }
+        var out: [PointerEvent] = []
+        for body in received.dropFirst(index) where body.first == 0x10 {
+            var offset = 0
+            while offset + 18 <= body.count, body[offset] == 0x10 {
+                if let plain = try? Crypto.aesECBDecryptBlock(key: records.wrapKey, block: Array(body[offset + 2 ..< offset + 18])) {
+                    out.append(PointerEvent(flags: body[offset + 1], mask: plain[11],
+                                            position: WirePoint(x: UInt16(plain[12]) << 8 | UInt16(plain[13]),
+                                                                y: UInt16(plain[14]) << 8 | UInt16(plain[15]))))
+                }
+                offset += 18
+            }
+        }
+        return out
+    }
+
     /// Client precision events (0x17) in wire order, from `index`.
     func precisionEvents(from index: Int = 0) -> [[UInt8]] {
         var out: [[UInt8]] = []
@@ -1741,6 +1767,244 @@ struct SessionControlTests {
             old.audio.authorize(try #require(lifetime.authorization))
             old.audio.sync()
             #expect(!old.audio.snapshot.running && !old.audio.accept(Self.audioPacket))
+        }
+    }
+}
+
+// MARK: - Click counts of primary touch presses
+
+/// Flags byte of an Apple pointer event: bit 0 declares a click count, which
+/// bits 1–3 carry. `undeclared` leaves the count to the host.
+private let undeclared: UInt8 = 0x00
+private let singleClick: UInt8 = 0x03, doubleClick: UInt8 = 0x05, tripleClick: UInt8 = 0x07
+
+/// The presses and releases among `events`: every event whose button mask
+/// differs from the one before it.
+private func pointerTransitions(_ events: [FakeControlPeer.PointerEvent]) -> [FakeControlPeer.PointerEvent] {
+    var mask: UInt8 = 0
+    return events.filter { event in
+        defer { mask = event.mask }
+        return event.mask != mask
+    }
+}
+
+/// The other pointer events: motion that keeps the button mask.
+private func pointerMotion(_ events: [FakeControlPeer.PointerEvent]) -> [FakeControlPeer.PointerEvent] {
+    var mask: UInt8 = 0
+    return events.filter { event in
+        defer { mask = event.mask }
+        return event.mask == mask
+    }
+}
+
+extension SessionControlTests {
+    /// A hand on the controller's view: what the view emits is recorded and
+    /// still reaches the controller.
+    @MainActor private func controllerHand(_ rig: ControllerRig, trackpad: Bool) -> Hand {
+        let controllerInput = rig.view.onInput
+        let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 200)], view: rig.view)
+        rig.view.onInput = { [weak hand] input in hand?.inputs.append(input); controllerInput?(input) }
+        return hand
+    }
+
+    /// One finger taps; UIKit reports `taps` for its touch.
+    @MainActor private func tap(_ hand: Hand, taps: Int, at point: CGPoint? = nil) {
+        if let point { hand.fingers.points[0] = point }
+        let touch = hand.land(0)
+        touch.touchTapCount = taps
+        touch.touchTimestamp = hand.clock.now
+        let sample = TapSample()
+        sample.point = hand.fingers.points[0]
+        sample.send(to: hand.view, "tapped:")
+        hand.lift(0)
+    }
+
+    /// A long press that drags: in Trackpad mode it arms and its first
+    /// movement presses; in Direct mode the hold presses.
+    @MainActor private func longPressDrag(_ hand: Hand) {
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+        for _ in 0..<2 { hand.move(0, by: CGPoint(x: 6, y: 4)) }
+        hand.lift(0)
+        hand.report(.ended)
+        hand.sendHold(.ended)
+    }
+
+    /// One finger slides and lifts without a long press.
+    @MainActor private func slide(_ hand: Hand) {
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+        hand.clock.now += DesktopView.secondFingerWindow
+        for _ in 0..<2 { hand.move(0, by: CGPoint(x: 9, y: 5)) }
+        hand.lift(0)
+        hand.report(.ended)
+    }
+
+    /// The pointer events the host received, once `transitions` presses and
+    /// releases have arrived.
+    @MainActor private func settledPointerEvents(_ rig: ControllerRig, transitions: Int) async throws -> [FakeControlPeer.PointerEvent] {
+        await rig.controller.inputTask?.value
+        let peer = rig.peer, base = rig.base
+        try #require(await eventually(.seconds(2)) { pointerTransitions(await peer.pointerEvents(from: base)).count >= transitions })
+        let events = await peer.pointerEvents(from: base)
+        #expect(pointerTransitions(events).count == transitions)
+        return events
+    }
+
+    /// Two Trackpad long-press drags. Without motion between them the second
+    /// press is exactly where the first released, and it still declares a
+    /// single click, as every press and release does here: the Mac never sees
+    /// the second drag as a repeated click. The drags' own motion declares nothing.
+    @MainActor @Test(arguments: [false, true])
+    func consecutiveTrackpadDragsEachDeclareASingleClick(_ slideBetween: Bool) async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            longPressDrag(hand)
+            if slideBetween { slide(hand) }
+            longPressDrag(hand)
+            let events = try await settledPointerEvents(rig, transitions: 4)
+            let edges = pointerTransitions(events)
+            #expect(edges.map(\.mask) == [1, 0, 1, 0])
+            #expect((edges[2].position == edges[1].position) == !slideBetween)
+            #expect(edges.map(\.flags) == [singleClick, singleClick, singleClick, singleClick])
+            let motion = pointerMotion(events)
+            #expect(!motion.isEmpty && motion.allSatisfy { $0.flags == undeclared })
+        }
+    }
+
+    /// Trackpad taps that UIKit reports as separate taps, here six seconds
+    /// apart, are separate single clicks however long the pointer rests at one
+    /// position: each press and its release declare one click.
+    @MainActor @Test func separateTapsAtAnUnmovedTrackpadPointerAreSingleClicks() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            for _ in 0..<3 {
+                tap(hand, taps: 1)
+                hand.clock.now += 6
+            }
+            let edges = pointerTransitions(try await settledPointerEvents(rig, transitions: 6))
+            #expect(edges.map(\.mask) == [1, 0, 1, 0, 1, 0])
+            #expect(edges.allSatisfy { $0.position == edges[0].position })
+            #expect(edges.map(\.flags) == Array(repeating: singleClick, count: 6))
+        }
+    }
+
+    /// A tap and a long-press drag at one Trackpad position in quick
+    /// succession never join one run of clicks, in either order: the drag
+    /// starts a single click, and a tap right after a drag is a single click
+    /// even when UIKit counts it as a repeat.
+    @MainActor @Test(arguments: [true, false])
+    func aTapAndALongPressDragNeverJoinOneRun(_ tapFirst: Bool) async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            if tapFirst {
+                tap(hand, taps: 1)
+                longPressDrag(hand)
+            } else {
+                longPressDrag(hand)
+                tap(hand, taps: 2)
+            }
+            let edges = pointerTransitions(try await settledPointerEvents(rig, transitions: 4))
+            #expect(edges.map(\.mask) == [1, 0, 1, 0])
+            #expect(edges[2].position == edges[1].position)
+            #expect(edges.map(\.flags) == [singleClick, singleClick, singleClick, singleClick])
+        }
+    }
+
+    /// Quick Trackpad taps that UIKit counts as one run declare 1, 2, 3 … clicks
+    /// on each press and its release, up to the seven the flags can carry.
+    /// Pointer motion ends the run: the next tap is a single click even when
+    /// UIKit counts it as a repeat, and a new run begins there. A tap UIKit
+    /// reports as separate, or with no count, is a single click.
+    @MainActor @Test func quickTapsDeclareTheirRunUntilMotionEndsIt() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            for taps in 1...9 {
+                tap(hand, taps: taps)
+                hand.clock.now += 0.2
+            }
+            slide(hand)
+            for taps in [2, 3, 1, 0] { tap(hand, taps: taps) }
+            let edges = pointerTransitions(try await settledPointerEvents(rig, transitions: 26))
+            #expect(edges.map(\.mask) == Array(repeating: [UInt8(1), 0], count: 13).flatMap { $0 })
+            let declared: [UInt8] = [singleClick, doubleClick, tripleClick, 0x09, 0x0b, 0x0d, 0x0f, 0x0f, 0x0f, singleClick, doubleClick, singleClick, singleClick]
+            #expect(stride(from: 0, to: edges.count, by: 2).map { edges[$0].flags } == declared)
+            #expect(stride(from: 1, to: edges.count, by: 2).map { edges[$0].flags } == declared)
+        }
+    }
+
+    /// Direct touch keeps its own positions and the same click semantics: a
+    /// quick second tap near the first is a double click, a long-press drag
+    /// and a pan drag each start a single click, and a tap right after a drag
+    /// is a single click.
+    @MainActor @Test func directTouchPressesDeclareTheSameClicks() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: false)
+            tap(hand, taps: 1, at: CGPoint(x: 300, y: 200))
+            tap(hand, taps: 2, at: CGPoint(x: 303, y: 202))
+            longPressDrag(hand)
+            tap(hand, taps: 2)
+            slide(hand)                      // a Direct slide is a drag
+            let edges = pointerTransitions(try await settledPointerEvents(rig, transitions: 10))
+            #expect(edges.map(\.mask) == [1, 0, 1, 0, 1, 0, 1, 0, 1, 0])
+            #expect(edges[0].position != edges[2].position)
+            #expect(edges.map(\.flags) == [singleClick, singleClick, doubleClick, doubleClick, singleClick, singleClick, singleClick, singleClick, singleClick, singleClick])
+        }
+    }
+
+    /// Presses outside primary touch keep the undeclared form, which leaves the
+    /// host's own click handling unchanged: the two-finger secondary click, an
+    /// Apple Pencil, a pointer device's button, wheel pulses and pointer motion.
+    /// A primary tap after them is a single click of its own.
+    @MainActor @Test func pressesOutsidePrimaryTouchStayUndeclared() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            TapSample().send(to: rig.view, "rightTapped:")
+            let pencil = FingerTouch(hand.fingers, 0)
+            pencil.touchType = .pencil
+            rig.view.touchesBegan([pencil], with: nil)
+            pencil.touchPhase = .ended
+            rig.view.touchesEnded([pencil], with: nil)
+            rig.view.onInput?(.button(CGPoint(x: 400, y: 250), 1, false))
+            rig.view.onInput?(.button(CGPoint(x: 400, y: 250), 0, false))
+            rig.view.onInput?(.relative(CGPoint(x: 5, y: 5)))
+            rig.view.onInput?(.wheel(CGPoint(x: 0, y: 2), .began, false))
+            rig.view.onInput?(.wheel(.zero, .ended, false))
+            tap(hand, taps: 2)
+            let events = try await settledPointerEvents(rig, transitions: 12)
+            #expect(pointerTransitions(events).map(\.mask) == [2, 0, 1, 0, 1, 0, 8, 0, 8, 0, 1, 0])
+            #expect(events.dropLast(2).allSatisfy { $0.flags == undeclared })
+            #expect(events.suffix(2).map(\.flags) == [singleClick, singleClick])
+        }
+    }
+
+    /// A declared press keeps its declaration whoever releases it: here the
+    /// focus-loss barrier in the middle of a drag. Such a cancellation ends a
+    /// run of taps, and so does a change of input mode.
+    @MainActor @Test func barriersReleaseADeclaredPressAndEndTheRun() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: true)
+            hand.land(0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.move(0, by: CGPoint(x: 6, y: 4))
+            rig.view.cancelInput()
+            hand.lift(0)
+            hand.report(.ended)
+            hand.sendHold(.ended)
+            tap(hand, taps: 1)
+            rig.view.cancelInput()
+            tap(hand, taps: 2)
+            tap(hand, taps: 3)
+            rig.view.trackpad = false
+            rig.view.trackpad = true
+            tap(hand, taps: 4)
+            let edges = pointerTransitions(try await settledPointerEvents(rig, transitions: 10))
+            #expect(edges.map(\.mask) == [1, 0, 1, 0, 1, 0, 1, 0, 1, 0])
+            #expect(edges.map(\.flags) == [singleClick, singleClick, singleClick, singleClick, singleClick, singleClick, doubleClick, doubleClick, singleClick, singleClick])
         }
     }
 }

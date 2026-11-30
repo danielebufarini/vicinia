@@ -347,7 +347,7 @@ struct ScrollGestureTests {
             case .wheel(let d, let phase, let continuous): events.append("\(phase)\(continuous ? "" : "-wheel") \(d.x),\(d.y)")
             case .relative: events.append("move")
             case .absolute: events.append("absolute")
-            case .button(_, let mask, _): events.append("button\(mask)")
+            case .button(_, let mask, _, _): events.append("button\(mask)")
             case .release: events.append("release")
             default: events.append("other")
             }

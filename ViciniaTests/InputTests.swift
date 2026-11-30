@@ -37,6 +37,36 @@ struct InputTests {
         #expect(input.release() == RFB.pointer(x: 80, y: 70, buttons: 0) + RFB.key(99, down: false) + RFB.key(0xffe7, down: false))
         #expect(input.release().isEmpty)
     }
+    /// A press that declares its click count keeps it for that press alone:
+    /// the press and its release declare it, whoever releases it (its own up,
+    /// the pointer release or the trusted barrier after invalidation), while
+    /// the drag's motion and wheel pulses in between declare nothing, and no
+    /// later press inherits it. Masks and positions are those of the standard form.
+    @Test func aDeclaredClickCountBelongsToItsPressAlone() {
+        var input = InputState(); input.activate(geometry)
+        let e = input.epoch, p = CGPoint(x: 35, y: 30), q = CGPoint(x: 40, y: 35)
+        // Declared form before wrapping: 0x10, count, RFB mask, x, y.
+        #expect(input.encode(.buttons(p, 1, clicks: 2), epoch: e) == [0x10, 2, 1, 0, 70, 0, 60])
+        #expect(input.encode(.move(q), epoch: e) == RFB.pointer(x: 80, y: 70, buttons: 1))
+        let pulse = ScrollMotion(points: .zero, pulses: CGPoint(x: 0, y: 1), phase: .began, continuous: false)
+        #expect(input.encode(.scroll(q, pulse), epoch: e) == RFB.pointer(x: 80, y: 70, buttons: 9) + RFB.pointer(x: 80, y: 70, buttons: 1))
+        #expect(input.encode(.buttons(q, 0), epoch: e) == [0x10, 2, 0, 0, 80, 0, 70])
+        #expect(input.encode(.buttons(q, 1), epoch: e) == RFB.pointer(x: 80, y: 70, buttons: 1))
+        #expect(input.encode(.buttons(q, 0, clicks: 4), epoch: e) == RFB.pointer(x: 80, y: 70, buttons: 0))
+        _ = input.encode(.buttons(p, 1, clicks: 1), epoch: e)
+        #expect(input.encode(.pointerRelease, epoch: e) == [0x10, 1, 0, 0, 70, 0, 60])
+        #expect(input.encode(.buttons(p, 1), epoch: e) == RFB.pointer(x: 70, y: 60, buttons: 1))
+        #expect(input.encode(.pointerRelease, epoch: e) == RFB.pointer(x: 70, y: 60, buttons: 0))
+        _ = input.encode(.buttons(p, 1, clicks: 3), epoch: e)
+        input.invalidate()
+        #expect(input.release() == [0x10, 3, 0, 0, 70, 0, 60])
+        input.activate(geometry)
+        _ = input.encode(.buttons(p, 1, clicks: 2), epoch: input.epoch)
+        input.discard()
+        input.activate(geometry)
+        #expect(input.encode(.buttons(p, 1), epoch: input.epoch) == RFB.pointer(x: 70, y: 60, buttons: 1))
+        #expect(input.release() == RFB.pointer(x: 70, y: 60, buttons: 0))
+    }
     @Test func untrustedControlDiscardsHeldStateWithoutSendingReleases() {
         var input = InputState(); input.activate(geometry)
         let old = input.epoch
@@ -151,6 +181,22 @@ struct AppleInputWireTests {
         #expect(Array(down.suffix(6)) == [0xff,2,4,0xa0,2,0x80])
         #expect(up[11] == 0)
         #expect(Array(wrapped.suffix(8)) == RFB.key(65, down: true))
+    }
+    /// The declared form becomes the same encrypted event, its flags declaring
+    /// the count (bit 0, count in bits 1–3, at most seven); the standard event
+    /// beside it keeps flags 0 and other messages pass unchanged.
+    @Test func aDeclaredClickCountSetsOnlyItsOwnEventsFlags() throws {
+        let key = [UInt8](repeating: 7, count: 16)
+        for (clicks, flags) in [(UInt8(0), UInt8(0x00)), (1, 0x03), (2, 0x05), (3, 0x07), (7, 0x0f), (8, 0x0f), (255, 0x0f)] {
+            let bytes = AppleInputWire.pointer(x: 1184, y: 640, buttons: 4, clicks: clicks)
+                + RFB.pointer(x: 1184, y: 640, buttons: 0) + RFB.key(65, down: true)
+            let wrapped = try AppleInputWire.wrap(bytes, key: key)
+            #expect(wrapped.count == 44)
+            #expect(Array(wrapped.prefix(2)) == [0x10, flags] && Array(wrapped[18..<20]) == [0x10, 0])
+            let down = try Crypto.aesECBDecryptBlock(key: key, block: Array(wrapped[2..<18]))
+            #expect(down == [UInt8](repeating: 0, count: 10) + [0xff, 2, 0x04, 0xa0, 0x02, 0x80])
+            #expect(Array(wrapped.suffix(8)) == RFB.key(65, down: true))
+        }
     }
 }
 

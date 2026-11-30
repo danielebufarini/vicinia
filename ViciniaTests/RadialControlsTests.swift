@@ -644,7 +644,7 @@ struct RadialControlsLiveViewTests {
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         pan.sampleState = .ended
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
-        #expect(remoteInputs.contains { if case .button(_, 1, false) = $0 { true } else { false } })
+        #expect(remoteInputs.contains { if case .button(_, 1, false, _) = $0 { true } else { false } })
         #expect(remoteInputs.contains { if case .absolute = $0 { true } else { false } })
         #expect(remoteInputs.contains { if case .pointerRelease = $0 { true } else { false } })
         #expect(!remoteInputs.contains { if case .release = $0 { true } else { false } })
@@ -905,7 +905,7 @@ struct RadialControlsLiveViewTests {
         clickTap.send(to: desktop, "tapped:")
         clickTap.send(to: desktop, "rightTapped:")
         let clickMasks = remoteInputs.compactMap { input -> UInt8? in
-            if case .click(_, let mask, _) = input { return mask }
+            if case .click(_, let mask, _, _) = input { return mask }
             return nil
         }
         #expect(clickMasks == [1, 4])

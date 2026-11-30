@@ -4,7 +4,10 @@
 import Foundation
 
 enum RemoteInput: Sendable {
-    case move(CGPoint), buttons(CGPoint, UInt8), scroll(CGPoint, ScrollMotion), key(UInt32, Bool), release, pointerRelease
+    /// `buttons`: the held button mask at a point. `clicks` is how many clicks
+    /// a new press makes, declared with the press and repeated on its release;
+    /// 0 leaves the count to the host.
+    case move(CGPoint), buttons(CGPoint, UInt8, clicks: UInt8 = 0), scroll(CGPoint, ScrollMotion), key(UInt32, Bool), release, pointerRelease
     var isMove: Bool { if case .move = self { true } else { false } }
     var isMomentumStep: Bool { if case .scroll(_, let motion) = self { motion.phase == .momentum } else { false } }
     var kindName: String {
@@ -23,6 +26,9 @@ struct InputState {
     private(set) var epoch: UInt64 = 0
     private(set) var enabled = false
     private(set) var buttons: UInt8 = 0
+    /// The click count the held press declared, repeated on its release; 0
+    /// when no button is held or the press declared none.
+    private var pressClicks: UInt8 = 0
     private(set) var keys: [UInt32] = []
     private var point = CGPoint.zero
     private var geometry: DesktopGeometry?
@@ -56,17 +62,16 @@ struct InputState {
     mutating func invalidate() { enabled = false; epoch &+= 1; momentumAllowed = false }
     mutating func discard() {
         invalidate()
-        buttons = 0; keys.removeAll()
+        buttons = 0; pressClicks = 0; keys.removeAll()
         scrollOpen = false; momentumOpen = false; scrollResidue = .zero; pulseResidue = .zero
     }
     mutating func release() -> [UInt8] {
         var bytes = endScroll()
         if buttons != 0, let geometry {
-            let p = geometry.wirePoint(fromDesktop: point)
-            bytes += RFB.pointer(x: p.x, y: p.y, buttons: 0)
+            bytes += Self.pointerEvent(at: geometry.wirePoint(fromDesktop: point), buttons: 0, clicks: pressClicks)
         }
         for key in keys.reversed() { bytes += RFB.key(key, down: false) }
-        buttons = 0; keys.removeAll()
+        buttons = 0; pressClicks = 0; keys.removeAll()
         return bytes
     }
     /// Pointer-lock handover: release remotely held buttons, keep held keys.
@@ -74,11 +79,16 @@ struct InputState {
     mutating func releasePointer() -> [UInt8] {
         var bytes = endScroll()
         if buttons != 0, let geometry {
-            let p = geometry.wirePoint(fromDesktop: point)
-            bytes += RFB.pointer(x: p.x, y: p.y, buttons: 0)
+            bytes += Self.pointerEvent(at: geometry.wirePoint(fromDesktop: point), buttons: 0, clicks: pressClicks)
         }
-        buttons = 0
+        buttons = 0; pressClicks = 0
         return bytes
+    }
+    /// A pointer event that declares `clicks` when there are any, otherwise
+    /// the standard form.
+    private static func pointerEvent(at p: (x: UInt16, y: UInt16), buttons: UInt8, clicks: UInt8) -> [UInt8] {
+        clicks > 0 ? AppleInputWire.pointer(x: p.x, y: p.y, buttons: buttons, clicks: clicks)
+            : RFB.pointer(x: p.x, y: p.y, buttons: buttons)
     }
     func accepts(epoch: UInt64) -> Bool { enabled && epoch == self.epoch }
     mutating func encode(_ event: RemoteInput, epoch: UInt64) -> [UInt8] {
@@ -87,7 +97,14 @@ struct InputState {
         case .release: return release()
         case .pointerRelease: return releasePointer()
         case .move(let p): point = p
-        case .buttons(let p, let mask): point = p; buttons = mask; momentumAllowed = false
+        case .buttons(let p, let mask, let clicks):
+            // A press declares its own count and its release repeats it, so the
+            // count never outlives the press; any other change declares nothing.
+            var declared: UInt8 = 0
+            if buttons == 0, mask != 0 { pressClicks = clicks; declared = clicks }
+            else if buttons != 0, mask == 0 { declared = pressClicks; pressClicks = 0 }
+            point = p; buttons = mask; momentumAllowed = false
+            return Self.pointerEvent(at: geometry.wirePoint(fromDesktop: point), buttons: buttons, clicks: declared)
         case .scroll(let p, let motion):
             point = p
             let position = geometry.wirePoint(fromDesktop: p)
@@ -214,15 +231,33 @@ extension RFB {
 // (message 0x10), even inside sealed control records.
 // Convert the ledger's standard RFB L/M/R mask to Apple's L/R/M once here.
 enum AppleInputWire {
+    /// The largest click count an event's flags can declare (bits 1–3).
+    static let maximumClicks: UInt8 = 7
+
+    /// A pointer event that declares how many clicks its press makes, as the
+    /// ledger hands it to `wrap`: 0x10, click count, RFB button mask, x, y.
+    /// Standard RFB has no click count, so this form exists only before wrapping.
+    static func pointer(x: UInt16, y: UInt16, buttons: UInt8, clicks: UInt8) -> [UInt8] {
+        var w = ByteWriter(); w.u8(0x10); w.u8(clicks); w.u8(buttons); w.u16(x); w.u16(y)
+        return w.bytes
+    }
+
     static func wrap(_ bytes: [UInt8], key: [UInt8]) throws -> [UInt8] {
         var r = ByteReader(bytes), out: [UInt8] = []
         while r.remaining > 0 {
-            switch try r.u8() {
-            case 5:
+            let type = try r.u8()
+            switch type {
+            case 5, 0x10:
+                // Flags bit 0 declares a click count, carried in bits 1–3 and
+                // capped at their range. An undeclared event leaves the count to
+                // the host, which may join a press at an unmoved position to the
+                // click before it, whatever the time between them.
+                var clicks: UInt8 = 0
+                if type == 0x10 { clicks = try min(r.u8(), Self.maximumClicks) }
                 let mask = try r.u8(), x = try r.u16(), y = try r.u16()
                 let appleMask = (mask & 0xf9) | ((mask & 2) << 1) | ((mask & 4) >> 1)
                 var w = ByteWriter(); w.zeros(10); w.u8(0xff); w.u8(appleMask); w.u16(x); w.u16(y)
-                out += [0x10, 0] + (try Crypto.aesECBEncryptBlock(key: key, block: w.bytes))
+                out += [0x10, clicks > 0 ? 1 | clicks << 1 : 0] + (try Crypto.aesECBEncryptBlock(key: key, block: w.bytes))
             case 4: out += [4] + (try r.take(7))
             case 0x17:
                 // Precision events travel unchanged inside the sealed record.

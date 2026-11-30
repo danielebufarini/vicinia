@@ -154,7 +154,7 @@ struct DeferredLongPressTests {
         hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
         for _ in 0..<3 { hand.move(0, by: CGPoint(x: 4, y: 1)) }
         #expect(hand.presses == [1])
-        #expect(hand.inputs.first.map { if case .button(_, 1, true) = $0 { true } else { false } } == true)
+        #expect(hand.inputs.first.map { if case .button(_, 1, true, _) = $0 { true } else { false } } == true)
         #expect(hand.relatives == Array(repeating: CGPoint(x: 4, y: 1), count: 3))
         hand.lift(0)
         hand.sendHold(.ended)
@@ -476,7 +476,7 @@ struct PointerHandoverTouchTests {
         hand.lift(0)
         hand.sendHold(.ended)
         hand.report(.ended)
-        let pressed = hand.inputs.compactMap { if case .button(let p, 1, _) = $0 { p } else { nil } }
+        let pressed = hand.inputs.compactMap { if case .button(let p, 1, _, _) = $0 { p } else { nil } }
         #expect(pressed == [origin])
         #expect(hand.presses == [1])
     }

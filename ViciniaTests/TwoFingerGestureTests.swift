@@ -18,18 +18,21 @@ import UIKit
 
 /// A direct touch that reports the current position of one finger. Its type
 /// can be changed to stand for another kind of touch, such as an Apple Pencil.
-/// Its timestamp stays 0 (no usable timing) unless a test sets it.
+/// Its timestamp stays 0 (no usable timing) unless a test sets it. Its tap
+/// count is UIKit's for a touch that repeats no earlier tap, unless a test sets it.
 @MainActor final class FingerTouch: UITouch {
     private let fingers: FingerSet
     private let index: Int
     var touchPhase = UITouch.Phase.began
     var touchType = UITouch.TouchType.direct
     var touchTimestamp: TimeInterval = 0
+    var touchTapCount = 1
     init(_ fingers: FingerSet, _ index: Int) { self.fingers = fingers; self.index = index; super.init() }
     override func location(in view: UIView?) -> CGPoint { fingers.points[min(index, fingers.points.count - 1)] }
     override var phase: UITouch.Phase { touchPhase }
     override var type: UITouch.TouchType { touchType }
     override var timestamp: TimeInterval { touchTimestamp }
+    override var tapCount: Int { touchTapCount }
 }
 
 /// Feeds pan samples through the production target/action. Every finger still
@@ -99,8 +102,8 @@ import UIKit
                 if d != .zero { scrolls.append(d) }
             case .absolute(let p): events.append("absolute@\(p.x),\(p.y)")
             case .relative: events.append("relative")
-            case .button(let p, let mask, _): events.append("button\(mask)@\(p.x),\(p.y)")
-            case .click(_, let mask, _): events.append("click\(mask)")
+            case .button(let p, let mask, _, _): events.append("button\(mask)@\(p.x),\(p.y)")
+            case .click(_, let mask, _, _): events.append("click\(mask)")
             case .key: events.append("key")
             case .release: events.append("release")
             case .pointerRelease: events.append("pointerRelease")

@@ -133,7 +133,7 @@ func centroid(_ points: [CGPoint]) -> CGPoint {
 
     var relatives: [CGPoint] { inputs.compactMap { if case .relative(let d) = $0 { d } else { nil } } }
     var absolutes: [CGPoint] { inputs.compactMap { if case .absolute(let p) = $0 { p } else { nil } } }
-    var presses: [UInt8] { inputs.compactMap { if case .button(_, let mask, _) = $0 { mask } else { nil } } }
+    var presses: [UInt8] { inputs.compactMap { if case .button(_, let mask, _, _) = $0 { mask } else { nil } } }
     var releases: Int { inputs.filter { if case .release = $0 { true } else { false } }.count }
     var pointerReleases: Int { inputs.filter { if case .pointerRelease = $0 { true } else { false } }.count }
     var wheels: [(CGPoint, ScrollPhase)] { inputs.compactMap { if case .wheel(let d, let p, _) = $0 { (d, p) } else { nil } } }
@@ -663,7 +663,7 @@ struct HeldKeysAcrossTouchesTests {
             switch input {
             case .key(let k, let down): "\(k)\(down ? "↓" : "↑")"
             case .absolute: "absolute"
-            case .button(_, let mask, _): "button\(mask)"
+            case .button(_, let mask, _, _): "button\(mask)"
             case .release: "release"
             case .pointerRelease: "pointerRelease"
             default: "other"
