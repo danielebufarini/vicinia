@@ -59,9 +59,9 @@ The observed HPSS clipboard exchange does not provide a confirmed request/reply 
 - Some two-finger gestures can still be interpreted as scrolling rather than
   zooming, or vice versa. A delayed pinch whose center stays perfectly still
   may occasionally fail to update the zoom.
-- In **Trackpad** mode, a second long-press window drag may fail if you start it
-  without moving the pointer after the first drag. Move the pointer normally
-  between drags to work around it.
+- Earlier alpha builds could require ordinary pointer movement between
+  consecutive **Trackpad** long-press window drags. This alpha supports
+  consecutive drags at the same pointer position.
 - Physical mouse, physical trackpad and Apple Pencil behavior remain
   unverified for these changes, including pointer-lock transitions with
   external pointing devices.

@@ -218,6 +218,16 @@ After authentication, the client sends `0xC1` as ClientInit. The server replies
 with the normal RFB ServerInit structure: width, height, a 16-byte pixel format,
 a four-byte name length and the name.
 
+An optional prefix in the ServerInit name declares the client message types the
+host accepts for this connection. The prefix is 22 bytes. It starts with two
+zero bytes, followed by a big-endian `u32` server-flags word and a 16-byte
+acceptance bitmap. Type `t` uses mask `0x80 >> (t % 8)` in bitmap byte
+`t / 8`, with byte indices starting at zero. Precision scroll (`0x17`) is
+bit `0x01` of bitmap byte 2, at offset 8 from the start of the name. An
+ordinary name or a truncated prefix declares no supported messages to Vicinia.
+The bitmap determines support for this message. The full meaning of the
+server-flags word is unknown.
+
 The next message is ViewerInfo (`0x21`, 66 bytes):
 
 ```text
@@ -324,9 +334,10 @@ Some opcodes have different meanings in different directions or protocol phases.
 | `0x04` | KeyEvent | `u8 type, u8 down, u16 pad, u32 keysym` |
 | `0x09` | Update rearm | Native update/cursor rearming; followed by a full update request |
 | `0x0B` | Pasteboard request | Eight bytes; see Clipboard |
-| `0x10` | Encrypted pointer event | Two-byte header and one AES block |
+| `0x10` | Encrypted pointer event | Opcode, click flags and one 16-byte AES block |
 | `0x12` | Encryption control | Plaintext start and toggle during setup |
 | `0x15` | Pasteboard monitoring | Eight bytes; see Clipboard |
+| `0x17` | Precision scroll | 58-byte scroll-wheel or 36-byte gesture-scroll message |
 | `0x1C` | MediaStreamOptions | Adaptive media offer |
 | `0x1D` | SetDisplayConfiguration | Virtual display request |
 | `0x1F` | Pasteboard data | Compressed pasteboard archive |
@@ -773,17 +784,146 @@ unwrapped record key:
 u8 buttons | u16 x | u16 y
 ```
 
-The 18-byte outer message is:
+The 18-byte outer message is carried inside the encrypted control record.
 
 ```text
-10 00 | bytes[16] encrypted_pointer_block
+u8 0x10 | u8 flags | bytes[16] encrypted_pointer_block
 ```
 
-Apple's button mask orders the first three bits as left, right, middle. A normal
-RFB mask orders them as left, middle, right. Bits 1 and 2 therefore need to be
-exchanged when translating a standard RFB mask. The wire coordinates are host
-backing coordinates, not the client's view coordinates or the host's logical
-point coordinates. Wheel events are represented by pointer-button pulses.
+| Flags bits | Meaning in Vicinia |
+| --- | --- |
+| 0 | Set when the message declares a click count explicitly |
+| 1–3 | Explicit count, 1–7 when bit 0 is set |
+| 4–7 | Emitted as zero. Their full semantics are unknown. |
+
+For a count from 1 through 7, Vicinia encodes
+`flags = 0x01 | (click_count << 1)`.
+
+| Flags | Meaning |
+| --- | --- |
+| `0x00` | Click count undeclared |
+| `0x03` | Explicit single click |
+| `0x05` | Explicit double click |
+| `0x07` | Explicit triple click |
+| `0x09` | Explicit count 4 |
+| `0x0B` | Explicit count 5 |
+| `0x0D` | Explicit count 6 |
+| `0x0F` | Explicit count 7 |
+
+Vicinia uses explicit counts for supported primary-touch presses. The matching
+release repeats the press's declaration. Each independent long-press drag
+starts with count 1. Intentional double and triple taps use counts 2 and 3
+on their respective press and release pairs. Ordinary pointer movement, drag
+motion, legacy wheel pulses and other pointer modalities use `0x00` in
+ordinary operation.
+
+The flags byte leaves the nested 16-byte AES-128-ECB block and the surrounding
+control-record framing unchanged. Apple's button mask orders the first three
+bits as left, right, middle. RFB orders them as left, middle, right, so bits 1
+and 2 are exchanged. The `x` and `y` fields are big-endian host backing
+coordinates. Vicinia emits the inner bytes shown above, with the first ten
+bytes zero and the next byte `0xFF`. The complete semantics of those bytes,
+including any host interpretation related to timing, are unknown.
+
+Literal wire tests cover the flags values and the matching releases. Physical
+interoperability on macOS 27.2.1 was observed for consecutive primary-touch
+drags, independent taps at the same pointer position, and intentional double
+and triple taps. Counts 4–7 have wire-test coverage. Prior interoperability
+research suggests that the host may infer repeat clicks for undeclared events.
+The host's full click-count reconstruction and its behavior across other
+modalities and macOS versions remain unverified.
+
+### Precision scrolling
+
+Vicinia sends native `0x17` for continuous touch or supported trackpad
+scrolling when the current host connection declares that type in the
+[ServerInit name](#client-initialization). With no declaration for `0x17`,
+continuous scrolling uses legacy wheel pulses. A discrete mouse wheel always
+uses legacy pulses. Each pulse sets and then clears a wheel bit in a pair of
+undeclared `0x10` pointer events while preserving held buttons. Vicinia uses
+bits `0x20` and `0x40` for positive and negative horizontal displacements
+and `0x08` and `0x10` for positive and negative vertical displacements.
+Host handling of all legacy directions on every configuration is unverified.
+Locally generated momentum uses the precision form only.
+
+Precision scroll messages travel inside the encrypted control record without
+the additional pointer AES block. All multibyte fields are big-endian. Offsets
+below count from the opcode and lengths exclude the surrounding record.
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | `u8` | Opcode `0x17` |
+| 1 | `u8` | Zero in Vicinia. Full meaning unknown. |
+| 2 | `u16` | Number of bytes after this field, including version and subtype |
+| 4 | `u16` | Version `1` |
+| 6 | `u16` | Subtype `11` (scroll-wheel) or `8` (gesture-scroll) |
+
+A nonzero continuous gesture step emits subtype 11 followed by subtype 8,
+with the same scroll phase and position. Both forms carry displacement in
+remote logical points or a value derived from those points. Vicinia preserves
+the sign of the input translation, with positive horizontal displacement to
+the right and positive vertical displacement down in view coordinates. The
+event location uses host backing coordinates, independently of the delta
+units. The line conversion is Vicinia's encoding convention. The format does
+not establish how much content a host application will move.
+
+**Subtype 11 (scroll-wheel)** has length field `0x0036` and is 58 bytes in
+total.
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 8, 10, 12 | `i16` each | Whole lines in x, y, z order. z is zero. |
+| 14, 18, 22 | `i32` each | Signed 16.16 lines in x, y, z order. z is zero. |
+| 26, 30, 34 | `i32` each | Whole logical points in x, y, z order. z is zero. |
+| 38 | `u32` | Scroll phase, zero during momentum |
+| 42 | `u32` | Momentum phase, zero during the gesture |
+| 46 | `u32` | Count field, emitted as zero |
+| 50 | `u32` | Flags, emitted as `0x00000002` for continuous scrolling |
+| 54, 56 | `u16` each | Pointer x, y in backing coordinates |
+
+Vicinia rounds logical points to whole points for this subtype. It carries
+fractional remainder between steps. Dividing the encoded whole points by ten
+gives the line displacement. For the two line fields, it rounds the line
+displacement and the displacement multiplied by 65,536, respectively.
+Rounding is to nearest, with ties away from zero. The signed integer fields
+use two's complement. The meaning of other count or flags values is unknown.
+
+**Subtype 8 (gesture-scroll)** has length field `0x0020` and is 36 bytes in
+total.
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 8, 12 | `float32` each | Horizontal and vertical signed displacement in logical points, IEEE 754 |
+| 16, 20 | `u32` each | Zero in Vicinia. Full meaning unknown. |
+| 24 | `u32` | Scroll phase |
+| 28 | `u32` | Zero in Vicinia. Full meaning unknown. |
+| 32, 34 | `u16` each | Pointer x, y in backing coordinates |
+
+Subtype 8 carries fractional displacement in its float fields. Scroll phase
+values are `1` began, `2` changed, `4` ended and `8` cancelled. An end
+or cancellation of an open gesture uses a zero-displacement pair. Momentum
+steps use subtype 11 alone with scroll phase zero and momentum phase `1`
+began, `2` changed or `3` ended. Momentum end has zero displacement. Vicinia
+computes its own momentum steps. Neither subtype sends a timestamp.
+
+This example encodes a gesture begin of `(+8.25, -15.25)` logical points at
+backing position `(300, 200)` with no previous fractional remainder. The
+subtype 11 delta rounds to `(+8, -15)` whole points. The subtype 8 delta
+retains the fractional values.
+
+```text
+17 00 00 36 00 01 00 0B
+00 01 FF FE 00 00
+00 00 CC CD FF FE 80 00 00 00 00 00
+00 00 00 08 FF FF FF F1 00 00 00 00
+00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 02
+01 2C 00 C8
+
+17 00 00 20 00 01 00 08
+41 04 00 00 C1 74 00 00
+00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00
+01 2C 00 C8
+```
 
 ### Cursor shapes
 
@@ -922,6 +1062,8 @@ In particular, it does not establish:
 - Second-video, multiple-display, HDR or other HPSS modes.
 - File transfer, drag-and-drop or fulfillment of pasteboard promises.
 - Full Unicode keyboard input, IME composition or all login-window transitions.
+- The host's internal click-count reconstruction and the complete meaning of
+  the pointer and precision-scroll fields whose semantics remain unknown.
 - Host encoder internals, all reference-picture modes or later control-channel
   key rotation behavior on a real host.
 - Compatibility with every macOS release or the security properties of all
@@ -945,15 +1087,22 @@ exchanges. Useful starting points are:
 | Authentication | `HPSSAuthenticator.swift`, `SRPClient.swift`, `HostIdentity.swift` | `AuthenticationTests.swift`, `OracleVectors.swift` |
 | Control and record framing | `HPSSSession.swift`, `RecordLayer.swift`, `RFBMessages.swift` | `TransportSecurityTests.swift`, `SessionControlTests.swift` |
 | Display and input | `RFBMessages.swift`, `DisplayGeometry.swift`, `InputState.swift`, `Cursor.swift` | `DisplayTests.swift`, `InputTests.swift`, `MediaPathTests.swift` |
+| Click counts | `InputState.swift`, `DesktopView.swift`, `SessionController.swift` | `InputTests.swift`, `SessionControlTests.swift` |
+| Precision scrolling | `HPSSSession.swift`, `PrecisionScroll.swift`, `InputState.swift`, `DisplayGeometry.swift` | `PrecisionScrollTests.swift`, `ScrollMomentumTests.swift`, `SessionControlTests.swift` |
 | Media negotiation and HEVC | `MediaOffer.swift`, `HEVCAssembler.swift`, `MediaTransport.swift`, `MediaPipeline.swift` | `MediaPathTests.swift`, `RecoveryTests.swift`, `HEVC444Fixture.swift` |
 | LTRP and rate control | `ReferenceAcknowledgment.swift`, `MediaFeedback.swift` | `ReferenceAcknowledgmentTests.swift`, `TransportSecurityTests.swift` |
 | Audio | `AudioStream.swift`, `AudioPipeline.swift`, `AVClockCorrelator.swift` | `AudioTests.swift`, `AVClockCorrelatorTests.swift` |
 | Clipboard | `ClipboardWire.swift`, `ClipboardFormats.swift`, `ClipboardBridge.swift` | `ClipboardWireTests.swift`, `ClipboardFormatsTests.swift`, `ClipboardSessionTests.swift` |
 
-Vicinia builds on prior public reverse-engineering work on HPSS. The source also
-credits the remotex rate-control notes for the RCTL layout. These references are
-part of the provenance of the protocol knowledge; it is not all original to
-Vicinia. Third-party source code remains subject to its respective license.
+Vicinia builds on prior public reverse-engineering work on HPSS. Published
+Open Screen Sharing research informed the click-count flags and the
+precision-scroll capability and wire layouts. The upstream implementation is
+licensed GPL-3.0-or-later. Vicinia's implementation and test vectors were
+developed independently. [Open Screen Sharing v1.0.11, source revision](https://github.com/nekohasekai/open-screen-sharing/tree/d759656204e5370eca75dccce858ed8cab311683).
+
+The source also credits the remotex rate-control notes for the RCTL layout.
+These references acknowledge the provenance of the protocol knowledge.
+Third-party source code remains subject to its respective license.
 
 Related public standards:
 
