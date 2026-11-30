@@ -646,7 +646,8 @@ struct RadialControlsLiveViewTests {
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         #expect(remoteInputs.contains { if case .button(_, 1, false) = $0 { true } else { false } })
         #expect(remoteInputs.contains { if case .absolute = $0 { true } else { false } })
-        #expect(remoteInputs.contains { if case .release = $0 { true } else { false } })
+        #expect(remoteInputs.contains { if case .pointerRelease = $0 { true } else { false } })
+        #expect(!remoteInputs.contains { if case .release = $0 { true } else { false } })
         controller.trackpad = true
         desktop.trackpad = true
 

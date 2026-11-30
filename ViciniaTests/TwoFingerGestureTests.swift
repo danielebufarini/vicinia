@@ -16,14 +16,20 @@ import UIKit
     func move(by d: CGPoint) { points = points.map { CGPoint(x: $0.x + d.x, y: $0.y + d.y) } }
 }
 
-/// A direct touch that reports the current position of one finger.
+/// A direct touch that reports the current position of one finger. Its type
+/// can be changed to stand for another kind of touch, such as an Apple Pencil.
+/// Its timestamp stays 0 (no usable timing) unless a test sets it.
 @MainActor final class FingerTouch: UITouch {
     private let fingers: FingerSet
     private let index: Int
     var touchPhase = UITouch.Phase.began
+    var touchType = UITouch.TouchType.direct
+    var touchTimestamp: TimeInterval = 0
     init(_ fingers: FingerSet, _ index: Int) { self.fingers = fingers; self.index = index; super.init() }
     override func location(in view: UIView?) -> CGPoint { fingers.points[min(index, fingers.points.count - 1)] }
     override var phase: UITouch.Phase { touchPhase }
+    override var type: UITouch.TouchType { touchType }
+    override var timestamp: TimeInterval { touchTimestamp }
 }
 
 /// Feeds pan samples through the production target/action. Every finger still
@@ -144,7 +150,7 @@ struct TwoFingerGestureTests {
         let scrolls = record.events.filter { $0.hasPrefix("wheel") }
         #expect(scrolls.first == "wheel began 0.0,4.0")
         #expect(scrolls.count == 7)                      // the began translation is recognition travel
-        #expect(!record.events.contains("release"))      // no local takeover barrier
+        #expect(!record.events.contains("release") && !record.events.contains("pointerRelease")) // no local takeover barrier
     }
 
     /// In Direct mode a first finger that already travels when the second one
@@ -174,7 +180,7 @@ struct TwoFingerGestureTests {
         pan.send(to: view, .began, CGPoint(x: 0, y: 12))
         pan.send(to: view, .changed, CGPoint(x: 5, y: 3))
         pan.send(to: view, .ended, touches: 0)
-        #expect(record.events == ["button1@300.0,312.0", "absolute@305.0,315.0", "release"])
+        #expect(record.events == ["button1@300.0,312.0", "absolute@305.0,315.0", "pointerRelease"])
     }
 
     /// When one finger of a scrolling pair lifts, the scroll ends once and the

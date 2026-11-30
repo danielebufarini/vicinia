@@ -405,7 +405,7 @@ struct ScrollMomentumGestureTests {
         touches[0].touchPhase = .ended
         let lifted = record.events.count
         frames(view, uptime, 3)
-        #expect(!record.events.contains("release") && record.pointerOrButtons.isEmpty)
+        #expect(!record.events.contains("release") && !record.events.contains("pointerRelease") && record.pointerOrButtons.isEmpty)
         #expect(record.events.dropFirst(lifted).count == 3)
         #expect(record.events.dropFirst(lifted).allSatisfy { $0.hasPrefix("wheel momentum ") })
     }
@@ -442,7 +442,7 @@ struct TwoFingerOwnershipTests {
         pan.send(to: view, .changed, CGPoint(x: 15, y: 15))
         pan.send(to: view, .ended, touches: 0)
         #expect(!zooms.isEmpty && abs(zooms.reduce(1, *) - 156.0 / 120) < 1e-9)     // from where the fingers landed
-        #expect(record.events == ["release"])
+        #expect(record.events == ["pointerRelease"])
     }
 
     @MainActor @Test func aClassifiedScrollIgnoresALaterSpread() {
@@ -474,7 +474,7 @@ struct TwoFingerOwnershipTests {
             pan.send(to: view, .changed, CGPoint(x: 0, y: 20))
             pinch.send(to: view, .changed)
         }
-        #expect(record.events == ["release"])
+        #expect(record.events == ["pointerRelease"])
         #expect(focal.count == 6 && focal.last == CGPoint(x: 360, y: 400))                // the classifying spread, then each step
     }
 
@@ -491,7 +491,7 @@ struct TwoFingerOwnershipTests {
         pinch.send(to: view, .began); pinch.send(to: view, .changed)
         pan.send(to: view, .changed, CGPoint(x: 0, y: 2))
         #expect(zooms == 1 && pans == 1)
-        #expect(record.events.allSatisfy { $0 == "release" })
+        #expect(record.events == ["release", "pointerRelease"])                     // the mode switch, then the pinch's takeover
         view.panEnabled = false
         #expect(view.gestureRecognizer(view.panRecognizer, shouldRecognizeSimultaneouslyWith: view.pinchRecognizer))
     }
@@ -513,9 +513,9 @@ struct TwoFingerOwnershipTests {
         let second = land(view, fingers, 1)
         pan.send(to: view, .changed, CGPoint(x: 0, y: 2))
         #expect(record.events.last == "absolute@300.0,317.0")
-        #expect(!record.events.contains("release"))
+        #expect(!record.events.contains("release") && !record.events.contains("pointerRelease"))
         pan.send(to: view, .ended, touches: 0)
-        #expect(record.events.last == "release")
+        #expect(record.events.last == "pointerRelease")
         first.touchPhase = .ended; second.touchPhase = .ended
         // A new finger that starts travelling only after the window presses at once.
         let next = FingerSet([CGPoint(x: 100, y: 100)])

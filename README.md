@@ -29,6 +29,18 @@ For the current stable version, see the `main` branch.
   dragging in Trackpad and Direct input modes.
 - A high-contrast pointer indicator when preparing a drag in Trackpad mode or
   dragging to move windows, resize them or select text.
+- Pointer acceleration for relative finger movement in virtual Trackpad mode.
+  Slow movement stays precise, and faster strokes move the pointer farther,
+  with a smooth transition between the two.
+- More consistent button handling as touch gestures change or are cancelled.
+  When a pointer-lock change releases or cancels a touch's button press, the
+  same touch sequence cannot press it again.
+- Held physical keyboard modifiers stay active through ordinary touch releases
+  and gesture transitions. Losing focus or disconnecting can still release
+  held input.
+- The cursor updates independently of incoming desktop frames. When its
+  position, image and visibility stay the same, it avoids another redraw
+  request.
 
 Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications. File transfers are not yet supported.
 
@@ -47,8 +59,12 @@ The observed HPSS clipboard exchange does not provide a confirmed request/reply 
 - Some two-finger gestures can still be interpreted as scrolling rather than
   zooming, or vice versa. A delayed pinch whose center stays perfectly still
   may occasionally fail to update the zoom.
-- Changing pointer lock during a touch gesture may cause an unintended new
-  mouse-button press. Physical trackpad behavior remains unverified.
+- In **Trackpad** mode, a second long-press window drag may fail if you start it
+  without moving the pointer after the first drag. Move the pointer normally
+  between drags to work around it.
+- Physical mouse, physical trackpad and Apple Pencil behavior remain
+  unverified for these changes, including pointer-lock transitions with
+  external pointing devices.
 
 ## Features
 
@@ -156,18 +172,19 @@ in the 2.0 Alpha branch, with further improvements planned.
 - Bidirectional clipboard synchronization.
 - Native precision scrolling and scroll momentum.
 - Refined touch gestures, local zoom and drag feedback.
+- Touch Trackpad pointer acceleration and improved button and modifier handling.
 
 ### Next priorities
 
-- **Low-latency cursor:** more responsive and fluid pointer movement, with
-  improved transitions between touch and external pointing devices.
+- **Pointer and gesture interaction:** further refinements to pointer behavior
+  and transitions between touch and external pointing devices.
 - **Frame pacing and ProMotion:** more consistent desktop updates and better
   use of high-refresh-rate displays.
 - **File transfer:** sending and receiving files, with a transfer shelf.
 - **Drag and drop:** moving content between your device and the remote Mac.
 
-Cursor responsiveness and frame pacing take priority over file transfer and
-drag and drop.
+Further pointer and gesture work and frame pacing take priority over file
+transfer and drag and drop.
 
 ### Planned features
 

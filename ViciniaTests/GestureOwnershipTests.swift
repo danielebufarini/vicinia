@@ -135,6 +135,7 @@ func centroid(_ points: [CGPoint]) -> CGPoint {
     var absolutes: [CGPoint] { inputs.compactMap { if case .absolute(let p) = $0 { p } else { nil } } }
     var presses: [UInt8] { inputs.compactMap { if case .button(_, let mask, _) = $0 { mask } else { nil } } }
     var releases: Int { inputs.filter { if case .release = $0 { true } else { false } }.count }
+    var pointerReleases: Int { inputs.filter { if case .pointerRelease = $0 { true } else { false } }.count }
     var wheels: [(CGPoint, ScrollPhase)] { inputs.compactMap { if case .wheel(let d, let p, _) = $0 { (d, p) } else { nil } } }
     func since(_ mark: Int) -> Hand.Slice { Slice(inputs: Array(inputs.dropFirst(mark))) }
     struct Slice {
@@ -143,6 +144,7 @@ func centroid(_ points: [CGPoint]) -> CGPoint {
         var absolutes: [CGPoint] { inputs.compactMap { if case .absolute(let p) = $0 { p } else { nil } } }
         var presses: Int { inputs.filter { if case .button = $0 { true } else { false } }.count }
         var releases: Int { inputs.filter { if case .release = $0 { true } else { false } }.count }
+        var pointerReleases: Int { inputs.filter { if case .pointerRelease = $0 { true } else { false } }.count }
         var wheels: Int { inputs.filter { if case .wheel = $0 { true } else { false } }.count }
     }
 }
@@ -171,8 +173,8 @@ struct PointerOwnershipTests {
         hand.report(.ended)
         #expect(hand.zooms.isEmpty)
         #expect(during.relatives == Array(repeating: CGPoint(x: 3, y: 0), count: 8))
-        #expect(during.wheels == 0 && during.presses == 0 && during.releases == 0)
-        #expect(hand.since(mark).releases == 1)                                       // only the stroke's own end
+        #expect(during.wheels == 0 && during.presses == 0 && during.releases == 0 && during.pointerReleases == 0)
+        #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 1) // only the stroke's own end
     }
 
     /// The same in Direct mode: a drag that has pressed keeps its button and
@@ -200,10 +202,10 @@ struct PointerOwnershipTests {
         let during = hand.since(mark)
         #expect(hand.zooms.isEmpty)
         #expect(during.absolutes == expected)
-        #expect(during.wheels == 0 && during.presses == 0 && during.releases == 0)
+        #expect(during.wheels == 0 && during.presses == 0 && during.releases == 0 && during.pointerReleases == 0)
         hand.lift(0)
         hand.report(.ended)
-        #expect(hand.since(mark).releases == 1)
+        #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 1)
     }
 
     /// When the pointer's finger lifts first, its interaction ends with one
@@ -222,11 +224,11 @@ struct PointerOwnershipTests {
         hand.move(1, by: CGPoint(x: 5, y: 5))
         hand.move(1, by: CGPoint(x: 5, y: 5))
         let after = hand.since(mark)
-        #expect(after.releases == 1)
+        #expect(after.releases == 0 && after.pointerReleases == 1)
         #expect(after.relatives.isEmpty && after.absolutes.isEmpty && after.presses == 0 && after.wheels == 0)
         hand.lift(1)
         hand.report(.ended)
-        #expect(hand.since(mark).releases == 1)
+        #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 1)
         hand.land(2)
         hand.move(2, by: CGPoint(x: 0, y: 12), pan: .began)
         hand.move(2, by: CGPoint(x: 4, y: 0))
@@ -287,13 +289,13 @@ struct FingerTransitionTests {
         hand.move(0, by: CGPoint(x: 5, y: 0))
         let drag = hand.since(mark)
         if trackpad { #expect(drag.relatives == [CGPoint(x: 5, y: 0)]) } else { #expect(drag.absolutes == [hand.fingers.points[0]]) }
-        #expect(hand.zooms.isEmpty && hand.wheels.isEmpty && hand.releases == 0)
+        #expect(hand.zooms.isEmpty && hand.wheels.isEmpty && hand.releases == 0 && hand.pointerReleases == 0)
         hand.lift(0)
         hand.sendHold(.ended)
-        #expect(hand.releases == 1)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
         hand.lift(1)
         hand.report(.ended)
-        #expect(hand.releases == 1)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
     }
 
     /// After one finger of a scrolling pair lifts, the sequence stays spent: a
@@ -383,7 +385,7 @@ struct AsymmetricPinchTests {
             hand.move(1, by: CGPoint(x: -4, y: 0), pan: pinchFirst ? late : early, pinch: pinchFirst ? early : late)
         }
         #expect(!hand.zooms.isEmpty)
-        #expect(hand.releases == 1)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
         #expect(hand.wheels.isEmpty)
     }
 
@@ -529,5 +531,166 @@ struct GestureLifecycleTests {
         let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300)])
         hand.view.panEnabled = true
         #expect(hand.mayBegin(hand.view.pinchRecognizer))
+    }
+}
+
+/// The physical keyboard and the touches have independent lifecycles. The end
+/// of a stroke, a drag, a long-press drag, a local zoom or a Pencil contact
+/// releases only what the touch held on the Mac (its button, its scroll). Keys
+/// held on the keyboard stay down until their own key-up.
+@Suite("Held keys across touch gestures")
+struct HeldKeysAcrossTouchesTests {
+    @MainActor private func keys(_ inputs: [ViewInput]) -> [String] {
+        inputs.compactMap { if case .key(let k, let down) = $0 { "\(k)\(down ? "↓" : "↑")" } else { nil } }
+    }
+    /// One Trackpad stroke: lands, begins, passes the second-finger window and moves.
+    @MainActor private func stroke(_ hand: Hand) {
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.clock.now += DesktopView.secondFingerWindow
+        for _ in 0..<3 { hand.move(0, by: CGPoint(x: 4, y: 0)) }
+        hand.lift(0)
+        hand.report(.ended)
+    }
+
+    @MainActor @Test func aTrackpadStrokeKeepsShiftHeld() {
+        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+        stroke(hand)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
+        #expect(hand.inputs.last.map { if case .pointerRelease = $0 { true } else { false } } == true)
+        #expect(keys(hand.inputs) == ["65505↓"])
+        hand.view.keyUp(.keyboardLeftShift)
+        #expect(keys(hand.inputs) == ["65505↓", "65505↑"])
+    }
+
+    @MainActor @Test func aDirectDragKeepsShiftHeld() {
+        let hand = Hand(trackpad: false, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+        stroke(hand)
+        #expect(hand.presses == [1])
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
+        #expect(keys(hand.inputs) == ["65505↓"])
+        hand.view.keyUp(.keyboardLeftShift)
+        #expect(keys(hand.inputs) == ["65505↓", "65505↑"])
+    }
+
+    /// Both input modes, whichever of the long press and the pan reports the lift first.
+    @MainActor @Test(arguments: [false, true], [false, true])
+    func aLongPressDragKeepsOptionHeld(_ trackpad: Bool, _ holdEndsFirst: Bool) {
+        let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardLeftAlt, symbol: 0xffe9)
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.move(0, by: CGPoint(x: 4, y: 0))
+        hand.sendHold(.changed)
+        hand.lift(0)
+        if holdEndsFirst { hand.sendHold(.ended); hand.report(.ended) } else { hand.report(.ended); hand.sendHold(.ended) }
+        #expect(hand.presses == [1])
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
+        #expect(keys(hand.inputs) == ["65513↓"])
+        hand.view.keyUp(.keyboardLeftAlt)
+        #expect(keys(hand.inputs) == ["65513↓", "65513↑"])
+    }
+
+    /// Strokes and clicks alternate while Shift stays down: every click is
+    /// delivered, and Shift goes down and up exactly once.
+    @MainActor @Test func shiftStaysHeldAcrossStrokesAndClicks() {
+        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+        for _ in 0..<3 {
+            stroke(hand)
+            hand.land(0)
+            TapSample().send(to: hand.view, "tapped:")
+            hand.lift(0)
+        }
+        #expect(hand.inputs.filter { if case .click = $0 { true } else { false } }.count == 3)
+        #expect(hand.releases == 0 && hand.pointerReleases == 3)
+        #expect(keys(hand.inputs) == ["65505↓"])
+        hand.view.keyUp(.keyboardLeftShift)
+        #expect(keys(hand.inputs) == ["65505↓", "65505↑"])
+    }
+
+    @MainActor @Test func anOrdinaryHeldKeyStaysDownAcrossAStroke() {
+        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardA, symbol: 0x61)
+        stroke(hand)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)
+        #expect(keys(hand.inputs) == ["97↓"])
+        hand.view.keyUp(.keyboardA)
+        #expect(keys(hand.inputs) == ["97↓", "97↑"])
+    }
+
+    /// A pair classified as a local zoom, and a pinch in local-pan mode, take
+    /// the fingers from the Mac but leave the held keys down.
+    @MainActor @Test(arguments: ["zoom", "local pan"])
+    func aLocalZoomKeepsCommandHeld(_ how: String) {
+        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
+        if how == "local pan" { hand.view.panEnabled = true }
+        let mark = hand.inputs.count
+        hand.view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
+        hand.land(0)
+        hand.land(1)
+        if how == "zoom" {
+            hand.move(1, by: CGPoint(x: -4, y: 0), pan: .began)
+            for _ in 0..<8 { hand.move(1, by: CGPoint(x: -4, y: 0)) }
+        } else {
+            hand.pinchDown()
+            hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .began)
+            hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .changed)
+        }
+        #expect(!hand.zooms.isEmpty)
+        #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 1)
+        #expect(keys(hand.inputs) == ["65515↓"])
+        hand.view.keyUp(.keyboardLeftGUI)
+        #expect(keys(hand.inputs) == ["65515↓", "65515↑"])
+    }
+
+    /// An Apple Pencil contact presses and releases the primary button only.
+    @MainActor @Test func aPencilLiftKeepsShiftHeld() {
+        let view = DesktopView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        var inputs: [ViewInput] = []
+        view.onInput = { inputs.append($0) }
+        view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+        let pencil = FingerTouch(FingerSet([CGPoint(x: 200, y: 150)]), 0)
+        pencil.touchType = .pencil
+        view.touchesBegan([pencil], with: nil)
+        pencil.touchPhase = .ended
+        view.touchesEnded([pencil], with: nil)
+        let kinds = inputs.map { input -> String in
+            switch input {
+            case .key(let k, let down): "\(k)\(down ? "↓" : "↑")"
+            case .absolute: "absolute"
+            case .button(_, let mask, _): "button\(mask)"
+            case .release: "release"
+            case .pointerRelease: "pointerRelease"
+            default: "other"
+            }
+        }
+        #expect(kinds == ["65505↓", "absolute", "button1", "absolute", "pointerRelease"])
+        view.keyUp(.keyboardLeftShift)
+        #expect(keys(inputs) == ["65505↓", "65505↑"])
+    }
+
+    /// A pointer handover during a Direct long-press drag, then the lift: both
+    /// release only the pointer.
+    @MainActor @Test func aHandoverDuringADragKeepsShiftHeld() {
+        let hand = Hand(trackpad: false, [CGPoint(x: 300, y: 300)])
+        hand.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.view.cancelPointer()
+        for _ in 0..<2 { hand.move(0, by: CGPoint(x: 4, y: 0)) }
+        hand.lift(0)
+        hand.sendHold(.ended)
+        hand.report(.ended)
+        #expect(hand.releases == 0 && hand.pointerReleases == 2)
+        #expect(keys(hand.inputs) == ["65505↓"])
+        hand.view.keyUp(.keyboardLeftShift)
+        #expect(keys(hand.inputs) == ["65505↓", "65505↑"])
     }
 }

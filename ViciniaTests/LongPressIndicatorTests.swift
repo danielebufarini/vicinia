@@ -43,7 +43,7 @@ struct LongPressIndicatorTests {
         hand.lift(0)
         hand.sendHold(.ended)
         hand.report(.ended)
-        #expect(states() == [true, false] && hand.releases == 1)
+        #expect(states() == [true, false] && hand.releases == 0 && hand.pointerReleases == 1)
     }
 
     /// Clicks, scrolling, pinching and momentum never show it, nor does

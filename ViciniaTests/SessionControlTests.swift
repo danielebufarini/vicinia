@@ -128,6 +128,27 @@ actor FakeControlPeer {
         return out
     }
 
+    struct WirePoint: Equatable, Sendable {
+        let x: UInt16
+        let y: UInt16
+    }
+
+    /// Pointer events (Apple wrapper decrypted): position per event, wire order, from `index`.
+    func pointerPositions(from index: Int = 0) -> [WirePoint] {
+        guard let records else { return [] }
+        var out: [WirePoint] = []
+        for body in received.dropFirst(index) where body.first == 0x10 {
+            var offset = 0
+            while offset + 18 <= body.count, body[offset] == 0x10 {
+                if let plain = try? Crypto.aesECBDecryptBlock(key: records.wrapKey, block: Array(body[offset + 2 ..< offset + 18])) {
+                    out.append(WirePoint(x: UInt16(plain[12]) << 8 | UInt16(plain[13]), y: UInt16(plain[14]) << 8 | UInt16(plain[15])))
+                }
+                offset += 18
+            }
+        }
+        return out
+    }
+
     /// Client precision events (0x17) in wire order, from `index`.
     func precisionEvents(from index: Int = 0) -> [[UInt8]] {
         var out: [[UInt8]] = []
@@ -402,7 +423,11 @@ struct SessionControlTests {
             var events: [String] = []
             let onInput = rig.view.onInput
             rig.view.onInput = { event in
-                if case .release = event { events.append("release") } else { events.append("remote") }
+                switch event {
+                case .release: events.append("release")
+                case .pointerRelease: events.append("pointerRelease")
+                default: events.append("remote")
+                }
                 onInput?(event)
             }
             let cursor = renderer.cursorPoint
@@ -410,7 +435,7 @@ struct SessionControlTests {
             pinch.send(to: rig.view, .changed, scale: 2, at: focal)
             pinch.send(to: rig.view, .changed, scale: 0.8, at: moved)
             pinch.send(to: rig.view, .ended, at: .zero)
-            #expect(events == ["release"]) // existing takeover barrier only; no local pinch input
+            #expect(events == ["pointerRelease"]) // the takeover barrier only; no local pinch input
             #expect(renderer.cursorPoint == cursor)
             // A later real key is a dispatch marker: inspect every preceding wire event.
             rig.view.insertText("z")
@@ -831,6 +856,178 @@ struct SessionControlTests {
             #expect(await rig.peer.keyEvents(from: rig.base)
                 == [.init(key: 0xffeb, down: true), .init(key: 0xffeb, down: false)])
             #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
+        }
+    }
+
+    /// Shift held while a touch moves the pointer, Trackpad or Direct: the end
+    /// of the touch releases only what the touch held (a Direct drag still
+    /// releases its button), so the next click reaches the Mac while Shift is
+    /// still down there (a range selection), and the physical key-up is the
+    /// only Shift release.
+    @MainActor @Test(arguments: [true, false])
+    func shiftStaysDownOnTheMacAcrossATouchAndTheNextClick(_ trackpad: Bool) async throws {
+        try await withController { rig in
+            let controllerInput = rig.view.onInput
+            let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 200)], view: rig.view)
+            rig.view.onInput = { [weak hand] input in hand?.inputs.append(input); controllerInput?(input) }
+            /// Presses released on the wire so far: every change from a held button to none.
+            @Sendable func releases(_ masks: [UInt8]) -> Int { zip(masks, masks.dropFirst()).filter { $0.0 != 0 && $0.1 == 0 }.count }
+            let shiftDown: [FakeControlPeer.KeyEvent] = [.init(key: 0xffe1, down: true)]
+            rig.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+            hand.land(0)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.clock.now += DesktopView.secondFingerWindow
+            for _ in 0..<2 { hand.move(0, by: CGPoint(x: 6, y: 4)) }
+            hand.lift(0)
+            hand.report(.ended)
+            hand.land(0)
+            TapSample().send(to: rig.view, "tapped:")
+            hand.lift(0)
+            await rig.controller.inputTask?.value
+            let expected = trackpad ? 1 : 2                       // the click, plus a Direct drag's own button
+            try #require(await eventually(.seconds(1)) {
+                let masks = await rig.peer.pointerMasks(from: rig.base)
+                return masks.last == 0 && releases(masks) == expected
+            })
+            #expect(await rig.peer.keyEvents(from: rig.base) == shiftDown)
+            rig.view.keyUp(.keyboardLeftShift)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 2 })
+            #expect(await rig.peer.keyEvents(from: rig.base) == shiftDown + [.init(key: 0xffe1, down: false)])
+            #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
+        }
+    }
+
+    /// Typing after a touch stroke with Shift held reaches the Mac inside the
+    /// held Shift: Shift-down, A-down, A-up, Shift-up, in that order.
+    @MainActor @Test func typingAfterAStrokeStaysInsideTheHeldShift() async throws {
+        try await withController { rig in
+            let controllerInput = rig.view.onInput
+            let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 200)], view: rig.view)
+            rig.view.onInput = { [weak hand] input in hand?.inputs.append(input); controllerInput?(input) }
+            rig.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+            hand.land(0)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.clock.now += DesktopView.secondFingerWindow
+            for _ in 0..<2 { hand.move(0, by: CGPoint(x: 6, y: 4)) }
+            hand.lift(0)
+            hand.report(.ended)
+            rig.view.keyDown(.keyboardA, symbol: 0x41)
+            rig.view.keyUp(.keyboardA)
+            rig.view.keyUp(.keyboardLeftShift)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 4 })
+            #expect(await rig.peer.keyEvents(from: rig.base) == [
+                .init(key: 0xffe1, down: true), .init(key: 0x41, down: true),
+                .init(key: 0x41, down: false), .init(key: 0xffe1, down: false),
+            ])
+            #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
+        }
+    }
+
+    /// A timed touch Trackpad stroke on the controller's view: `sample` moves
+    /// the pointer finger by `dx` view points over `interval` seconds.
+    @MainActor private func timedStroke(_ rig: ControllerRig) -> (Hand, (CGFloat, TimeInterval, UIGestureRecognizer.State) -> Void) {
+        let controllerInput = rig.view.onInput
+        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 200)], view: rig.view)
+        rig.view.onInput = { [weak hand] input in hand?.inputs.append(input); controllerInput?(input) }
+        let finger = hand.land(0)
+        finger.touchTimestamp = hand.clock.now
+        return (hand, { dx, interval, state in
+            hand.clock.now += interval
+            finger.touchTimestamp = hand.clock.now
+            hand.fingers.points[0].x += dx
+            hand.report(state)
+        })
+    }
+
+    /// Quick Trackpad strokes reach the controller already scaled in view space,
+    /// at local zoom 1 and 2. The single cursor is both drawn and sent, so the
+    /// Mac receives exactly the drawn position. A stroke far past the edge of the
+    /// visible desktop stops there, and the next movement leaves the edge at once.
+    @MainActor @Test(arguments: [CGFloat(1), CGFloat(2)])
+    func quickStrokesMoveTheSharedCursorFartherAndStopAtTheEdge(_ zoom: CGFloat) async throws {
+        try await withController { rig in
+            let renderer = try #require(rig.controller.renderer)
+            renderer.changeZoom(by: zoom)
+            let transform = try #require(renderer.viewportTransform)
+            #expect(transform.zoom == zoom)
+            let (hand, sample) = timedStroke(rig)
+            let frame: TimeInterval = 1.0 / 120, quick = 20 * PointerAcceleration.maximumGain
+            rig.view.onInput?(.absolute(transform.viewPoint(fromDesktop: CGPoint(x: 582, y: 300))))
+            let start = transform.viewPoint(fromDesktop: try #require(renderer.cursorPoint))
+            sample(12, 0.05, .began)
+            for _ in 0..<3 { sample(20, frame, .changed) }
+            let cursor = try #require(renderer.cursorPoint)
+            #expect(abs(transform.viewPoint(fromDesktop: cursor).x - (start.x + 3 * quick)) < 1e-6)
+            #expect(abs(transform.viewPoint(fromDesktop: cursor).y - start.y) < 1e-6)
+            await rig.controller.inputTask?.value
+            let sent = FakeControlPeer.geometry.wirePoint(fromDesktop: cursor)
+            try #require(await eventually(.seconds(1)) {
+                await rig.peer.pointerPositions(from: rig.base).last == .init(x: sent.x, y: sent.y)
+            })
+            for _ in 0..<15 { sample(-20, frame, .changed) }
+            let edge = transform.desktopRect.intersection(transform.viewport).minX
+            #expect(abs(transform.viewPoint(fromDesktop: try #require(renderer.cursorPoint)).x - edge) < 1e-6)
+            sample(20, frame, .changed)
+            let away = try #require(renderer.cursorPoint)
+            #expect(abs(transform.viewPoint(fromDesktop: away).x - (edge + quick)) < 1e-6)
+            hand.lift(0)
+            hand.report(.ended)
+            await rig.controller.inputTask?.value
+            let last = FakeControlPeer.geometry.wirePoint(fromDesktop: away)
+            try #require(await eventually(.seconds(1)) {
+                await rig.peer.pointerPositions(from: rig.base).last == .init(x: last.x, y: last.y)
+            })
+            #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
+        }
+    }
+
+    /// In More Space the same quick stroke covers the same view distance, and
+    /// so twice as many remote points: the gain does not depend on the display
+    /// profile. The fake host's input geometry stays the Retina one, so only
+    /// the local cursor is compared here.
+    @MainActor @Test func theGainIsIndependentOfTheDisplayProfile() async throws {
+        try await withController { rig in
+            let renderer = try #require(rig.controller.renderer)
+            let moreSpace = DesktopGeometry(logical: CGRect(x: 0, y: 0, width: 2328, height: 1200),
+                                            backing: CGRect(x: 0, y: 0, width: 2328, height: 1200))
+            let layout = StripeLayout(rule: .codedStack, stripeCount: 4, canvasWidth: 2328, canvasHeight: 1200,
+                                      pictureWidth: 2336, pictureHeight: 304, cropTop: 0, visibleHeight: 304, geometry: moreSpace)
+            renderer.shown = DesktopSnapshot(updateSequence: 2, rtpTimestamp: 2, generation: 77, layout: layout,
+                                             stripes: [nil, nil, nil, nil], changedStripes: [], newestSubmitNanos: 0)
+            let transform = try #require(renderer.viewportTransform)
+            #expect(transform.geometry == moreSpace)
+            let (_, sample) = timedStroke(rig)
+            rig.view.onInput?(.absolute(CGPoint(x: 582, y: 300)))
+            let start = try #require(renderer.cursorPoint)
+            sample(12, 0.05, .began)
+            for _ in 0..<3 { sample(20, 1.0 / 120, .changed) }
+            let cursor = try #require(renderer.cursorPoint)
+            let travelled = 3 * 20 * PointerAcceleration.maximumGain
+            #expect(abs(transform.viewPoint(fromDesktop: cursor).x - (582 + travelled)) < 1e-6)
+            #expect(abs((cursor.x - start.x) - 2 * travelled) < 1e-6)
+        }
+    }
+
+    /// The controller moves the cursor after every input. Input that leaves the
+    /// cursor where it is (keys, scroll steps and their end, momentum) requests
+    /// no redraw; a real move still requests one, with no new desktop.
+    @MainActor @Test func inputThatLeavesTheCursorInPlaceRequestsNoRedraw() async throws {
+        try await withController { rig in
+            let renderer = try #require(rig.controller.renderer)
+            rig.view.onInput?(.absolute(CGPoint(x: 582, y: 300)))
+            renderer.needsRedraw = false
+            let unmoved: [ViewInput] = [.key(0x61, true), .key(0x61, false),
+                                        .wheel(CGPoint(x: 0, y: 3), .began, true), .wheel(CGPoint(x: 0, y: 2), .changed, true),
+                                        .wheel(.zero, .ended, true), .wheel(CGPoint(x: 0, y: 1), .momentum, true),
+                                        .wheel(.zero, .momentumEnded, true)]
+            for input in unmoved {
+                rig.view.onInput?(input)
+                #expect(!renderer.needsRedraw)
+            }
+            rig.view.onInput?(.absolute(CGPoint(x: 600, y: 310)))
+            #expect(renderer.needsRedraw)
         }
     }
 

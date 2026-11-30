@@ -151,20 +151,34 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     private var owner = TouchOwner.none { didSet { updateTouchDrag() } }
     private var pairUndecided: Bool { if case .undecided = owner { true } else { false } }
     private var singleFinger: Bool { owner == .none || owner == .pointer || owner == .armed || owner == .committed }
+    /// The long press may act only on a single finger that owns nothing yet: no
+    /// committed or armed sequence, held button, held-back Direct press, or
+    /// press a handover revoked. Both its recognition and its callback use this
+    /// rule, so a late callback can neither press twice nor arm a committed finger.
+    private var longPressAdmissible: Bool {
+        (owner == .none || owner == .pointer) && !dragging && pendingPress == nil
+            && sequence.live <= 1 && !sequence.pressRevoked
+    }
     /// The current sequence: its direct touches in landing order (UIKit lets a
     /// view keep them until the sequence ends), when the first one landed, the
     /// pair's two touches, whether a touch stopped momentum, whether the pan saw
-    /// every finger lift, the pointer finger's last position, how many touches
-    /// the pan reported last, and the pair's positions at the last zoom step.
+    /// every finger lift, the pointer finger's last sample, how many touches
+    /// the pan reported last, the pair's positions at the last zoom step, and
+    /// whether a pointer handover revoked its press.
     @MainActor private struct TouchSequence {
         var touches: [UITouch] = []
         var start: TimeInterval?
         var pair: [UITouch] = []
         var stoppedMomentum = false
         var lifted = false
-        var pointer: CGPoint?
+        /// The pointer finger's last position and, when its own touch reported
+        /// it, that touch's timestamp: always taken from one and the same sample.
+        var pointer: (location: CGPoint, time: TimeInterval?)?
         var panTouches = 0
         var zoomed: (CGPoint, CGPoint)?
+        /// A handover released or cancelled the press this sequence held, held
+        /// back or armed: until every finger lifts it never presses again.
+        var pressRevoked = false
         var live: Int { touches.filter { !$0.hasLifted }.count }
         var allLifted: Bool { lifted || touches.allSatisfy { $0.hasLifted } }
     }
@@ -261,12 +275,18 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         else { insertText(item.title ?? "") }
     }
     /// External cancellation (focus loss, mode or geometry change, view removal,
-    /// session and input-epoch events): what the Mac holds is released and the
+    /// session and input-epoch events): everything the Mac holds from this view
+    /// is released at once, held keys included, because their key-up may never
+    /// arrive; they are forgotten locally, so a later key-up sends nothing. The
     /// current touch sequence is over, so none of its later callbacks acts.
-    func cancelInput() { endTouchOwnership(); releaseInput() }
-    /// Releases everything the Mac holds from this view. A takeover within a
+    func cancelInput() { endTouchOwnership(); physicalKeys.removeAll(); resetPointerState(); emit(.release) }
+    /// Releases what touches hold on the Mac: the button they pressed and the
+    /// scroll they opened. Keys held on the physical keyboard are independent
+    /// of touches and stay down until their own key-up. A takeover within a
     /// gesture uses it alone, so the gesture keeps its owner.
-    private func releaseInput() { dragging = false; holdDragging = false; mouseButtons = 0; physicalKeys.removeAll(); scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero; emit(.release) }
+    private func releaseTouchInput() { resetPointerState(); emit(.pointerRelease) }
+    /// The local pointer and touch state that a release ends.
+    private func resetPointerState() { dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero }
     private func endTouchOwnership() { if sequence.live > 0 { owner = .spent } else { resetSequence() } }
     private func resetSequence(start: TimeInterval? = nil) {
         sequence = TouchSequence(start: start)
@@ -282,7 +302,11 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// full barrier in `cancelInput()`. The touch sequence keeps its owner: the handover follows the
     /// toolbar hiding after a remote action, which is often the gesture still in progress. An armed
     /// long press is dropped with the drag state: its finger stays the pointer, without a button.
+    /// A press the sequence held, held back or armed is revoked for the rest of the sequence: the
+    /// finger may still move the pointer but never presses again, whatever UIKit reports later. A
+    /// finger that owned no press keeps its later long press.
     func cancelPointer() {
+        if dragging || owner == .armed || pendingPress != nil { sequence.pressRevoked = true }
         if owner == .armed { owner = .committed }
         dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero; emit(.pointerRelease)
     }
@@ -403,7 +427,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     private func localPinch(_ g: UIPinchGestureRecognizer) {
         switch g.state {
         case .began:
-            releaseInput()
+            releaseTouchInput()
             pinchCentroid = g.location(in: self)
             g.scale = 1
         case .changed:
@@ -446,7 +470,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         guard !panEnabled else { return }
         switch g.state {
         case .began:
-            guard singleFinger, owner != .armed, !dragging, sequence.live <= 1 else { return }
+            guard longPressAdmissible else { return }
             if trackpad { owner = .armed; return }
             owner = .committed
             dragging = true; holdDragging = true
@@ -512,8 +536,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         let finger = sequence.touches.first
         if let finger, finger.hasLifted, !finished { endPointer(); return }
         let location = finger?.location(in: self) ?? g.location(in: self)
-        let previous = sequence.pointer ?? location
-        sequence.pointer = location
+        let previous = sequence.pointer ?? (location: location, time: nil)
+        sequence.pointer = (location, finger?.timestamp)
         if owner == .armed, !finished {
             // The armed finger starts to drag: the press goes out once, where the
             // pointer still is, before any of the drag's motion. The button is
@@ -525,29 +549,34 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         if owner == .none { owner = .pointer }
         if owner == .pointer, !secondFingerMayLand { owner = .committed }
         if trackpad {
-            let delta = finger == nil ? translation : CGPoint(x: location.x - previous.x, y: location.y - previous.y)
+            var delta = finger == nil ? translation : CGPoint(x: location.x - previous.location.x, y: location.y - previous.location.y)
+            // A quick stroke moves the pointer farther than the finger, by the
+            // speed between the finger's own consecutive samples; slow movement,
+            // and a sample without usable timing, keep the exact motion.
+            if let now = finger?.timestamp, let then = previous.time { delta = PointerAcceleration.scaled(delta, over: now - then) }
             if g.state == .changed, finger == nil || delta != .zero { emit(.relative(delta), at: touchTime) }
             return
         }
-        if g.state == .began, !dragging { pendingPress = location }
+        if g.state == .began, !dragging, !sequence.pressRevoked { pendingPress = location }
         if let origin = pendingPress, finished || !secondFingerMayLand {
             pendingPress = nil
             dragging = true
             owner = .committed
             emit(.button(origin, 1, false), at: touchTime)
             if location != origin { emit(.absolute(location), at: touchTime) }
-        } else if g.state == .changed, pendingPress == nil, finger == nil || location != previous {
+        } else if g.state == .changed, pendingPress == nil, finger == nil || location != previous.location {
             emit(.absolute(location), at: touchTime)
         }
     }
     private var secondFingerMayLand: Bool {
         sequence.start.map { uptime() - $0 < Self.secondFingerWindow } ?? false
     }
-    /// The single finger's interaction is over: what it holds is released once
-    /// and nothing more happens until every finger lifts.
+    /// The single finger's interaction is over: what it holds on the Mac is
+    /// released once, held keys aside, and nothing more happens until every
+    /// finger lifts.
     private func endPointer() {
         owner = .spent
-        releaseInput()
+        releaseTouchInput()
     }
     /// A second finger landed on an uncommitted sequence: whatever the first one
     /// started ends without a click, and the pair does nothing until it is
@@ -589,7 +618,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             // Local zoom takes the fingers from the Mac, as a pinch always has.
             owner = .zoom
             let focal = pinchCentroid
-            releaseInput()
+            releaseTouchInput()
             if owner == .zoom { pinchCentroid = focal; sequence.zoomed = (pair.a, pair.b) }
         }
     }
@@ -685,7 +714,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         return g !== hold || sequence.touches.first === touch
     }
     private func fingerLanded(_ touch: UITouch) {
-        if sequence.allLifted { resetSequence(start: uptime()); sequence.pointer = touch.location(in: self) }
+        if sequence.allLifted { resetSequence(start: uptime()); sequence.pointer = (touch.location(in: self), touch.timestamp) }
         if momentum != nil { stopMomentum(carry: true); sequence.stoppedMomentum = true }
         if owner == .pointer, !secondFingerMayLand { owner = .committed }
         let first = sequence.touches.first { !$0.hasLifted }
@@ -699,7 +728,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard !panEnabled else { return super.gestureRecognizerShouldBegin(g) }
         if g === pinch { return pairUndecided || owner == .zoom }
-        if g === hold { return singleFinger && !dragging && sequence.live <= 1 }
+        if g === hold { return longPressAdmissible }
         return super.gestureRecognizerShouldBegin(g)
     }
     /// A two-finger tap becomes a right-click only after it can no longer be
@@ -715,7 +744,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         if t.type == .pencil {
             emit(.absolute(t.location(in: self)), at: t.timestamp)
             if t.phase == .began { emit(.button(t.location(in: self), 1, false), at: t.timestamp) }
-            if ended { emit(.release) }
+            // The lift releases the Pencil's button, never keys held on the keyboard.
+            if ended { emit(.pointerRelease) }
         } else if t.type == .indirectPointer {
             guard window?.windowScene?.pointerLockState?.isLocked != true else { return }
             let m = event?.buttonMask ?? []

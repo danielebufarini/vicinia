@@ -225,6 +225,72 @@ struct TouchOwnershipTests {
     }
 }
 
+/// The cursor is redrawn on its own, without a new desktop picture, but only
+/// when its position, image or visibility actually changes.
+@Suite("Cursor redraw requests")
+struct CursorRedrawTests {
+    /// A renderer whose last frame has been drawn, the cursor visible at (100, 100).
+    @MainActor private func drawn() throws -> DesktopRenderer {
+        let renderer = try DesktopRenderer(layer: CAMetalLayer(), mailbox: DesktopUpdateMailbox(),
+                                           stats: RenderStats(), evidence: EvidenceLog())
+        let layout = StripeLayout(rule: .codedStack, stripeCount: 4, canvasWidth: 1600, canvasHeight: 800,
+                                  pictureWidth: 1600, pictureHeight: 200, cropTop: 0, visibleHeight: 200)
+        renderer.shown = DesktopSnapshot(updateSequence: 1, rtpTimestamp: 1, generation: 1, layout: layout,
+                                        stripes: [nil, nil, nil, nil], changedStripes: [], newestSubmitNanos: 0)
+        renderer.viewportPixels = CGRect(x: 0, y: 0, width: 800, height: 400)
+        renderer.moveCursor(to: CGPoint(x: 100, y: 100))
+        renderer.setCursor(nil, visible: true)
+        renderer.needsRedraw = false
+        return renderer
+    }
+    private let dot = CursorImage(width: 1, height: 1, hotspot: .zero, bgra: [0, 0, 0, 255])
+
+    /// Moving the cursor to where it already is (as the controller does after
+    /// a key, a scroll step or a move clamped at an edge) and setting the same
+    /// image and visibility again request nothing.
+    @MainActor @Test func anUnchangedCursorRequestsNoRedraw() throws {
+        let renderer = try drawn()
+        renderer.moveCursor(to: CGPoint(x: 100, y: 100))
+        #expect(!renderer.needsRedraw)
+        renderer.setCursor(nil, visible: true)
+        #expect(!renderer.needsRedraw)
+        renderer.setCursor(dot, visible: true)
+        renderer.needsRedraw = false
+        renderer.setCursor(dot, visible: true)
+        #expect(!renderer.needsRedraw)
+    }
+
+    /// A real movement requests a redraw of the desktop already shown.
+    @MainActor @Test func aMovedCursorIsRedrawnWithoutANewDesktop() throws {
+        let renderer = try drawn()
+        renderer.moveCursor(to: CGPoint(x: 100.5, y: 100))
+        #expect(renderer.needsRedraw && renderer.cursorPoint == CGPoint(x: 100.5, y: 100) && renderer.shown != nil)
+    }
+
+    /// A new image, or the same image shown or hidden, requests a redraw.
+    @MainActor @Test func aChangedImageOrVisibilityIsRedrawn() throws {
+        let renderer = try drawn()
+        renderer.setCursor(dot, visible: true)
+        #expect(renderer.needsRedraw)
+        renderer.needsRedraw = false
+        renderer.setCursor(dot, visible: false)
+        #expect(renderer.needsRedraw)
+        renderer.needsRedraw = false
+        renderer.setCursor(dot, visible: true)
+        #expect(renderer.needsRedraw)
+    }
+
+    /// A redundant cursor update never cancels a redraw already requested.
+    @MainActor @Test func aPendingRedrawSurvivesRedundantCursorUpdates() throws {
+        let renderer = try drawn()
+        renderer.changeZoom(by: 2)
+        #expect(renderer.needsRedraw)
+        renderer.moveCursor(to: CGPoint(x: 100, y: 100))
+        renderer.setCursor(nil, visible: true)
+        #expect(renderer.needsRedraw)
+    }
+}
+
 @Suite("Local viewport navigation")
 struct LocalViewportTests {
     @MainActor private func renderer() throws -> DesktopRenderer {

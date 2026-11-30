@@ -117,9 +117,11 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     #endif
     private(set) var cursorPoint: CGPoint?
     /// `eventTime`: timestamp of the UIKit event that caused the movement.
+    /// Only a real movement requests a redraw: the controller calls this after
+    /// every input, most of which leave the cursor where it is.
     func moveCursor(to point: CGPoint, eventTime: TimeInterval = 0) {
-        needsRedraw = true
         guard point != cursorPoint else { return }
+        needsRedraw = true
         cursorPoint = point
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         if cursorPending == nil { cursorPending = (eventTime, DispatchTime.now().uptimeNanoseconds, 1) }
@@ -187,8 +189,10 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     private var cursorVisible = true
     func setCursor(_ image: CursorImage?, visible: Bool) {
         let image = image ?? (visible ? CursorImage.arrow : nil)
+        let visibilityChanged = cursorVisible != visible
         cursorVisible = visible
-        guard cursorImage != image else { needsRedraw = true; return }
+        // The same image again redraws only if it was shown or hidden.
+        guard cursorImage != image else { if visibilityChanged { needsRedraw = true }; return }
         cursorImage = image
         cursorTexture = nil
         if let image {
@@ -213,7 +217,8 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     private var color = ColorParams.make(matrix: nil, fullRange: true)
     private var describedGeneration: UInt64?
     private var unsupportedFormat = false
-    private var needsRedraw = true
+    // Internal for deterministic redraw tests without running the display link.
+    var needsRedraw = true
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     private var lastTarget: CFTimeInterval = 0
     #endif

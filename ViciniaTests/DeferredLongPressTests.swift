@@ -29,7 +29,7 @@ struct GeometryZoomTests {
         for _ in 0..<8 { hand.move(1, by: CGPoint(x: step, y: 0)) }
         #expect(!zooms.steps.isEmpty)
         #expect(abs(zooms.product - separation(hand.fingers.points[0], hand.fingers.points[1]) / 220) < 1e-9)
-        #expect(hand.wheels.isEmpty && hand.releases == 1)
+        #expect(hand.wheels.isEmpty && hand.releases == 0 && hand.pointerReleases == 1)
     }
 
     /// Whichever recognizer reports first, and however often both report the
@@ -159,7 +159,7 @@ struct DeferredLongPressTests {
         hand.lift(0)
         hand.sendHold(.ended)
         hand.report(.ended)
-        #expect(hand.releases == 1 && clicks(hand) == 0)
+        #expect(hand.releases == 0 && hand.pointerReleases == 1 && clicks(hand) == 0)
     }
 
     /// A second finger landing while the long press is only armed cancels it
@@ -177,7 +177,7 @@ struct DeferredLongPressTests {
         hand.report(.ended)
         #expect(!zooms.steps.isEmpty)
         #expect(hand.presses.isEmpty && clicks(hand) == 0 && hand.wheels.isEmpty)
-        #expect(hand.releases == 1)                                                   // the zoom's takeover barrier only
+        #expect(hand.releases == 0 && hand.pointerReleases == 1)                      // the zoom's takeover barrier only
     }
 
     /// Once the movement has pressed, a second finger is ignored: no pinch,
@@ -192,7 +192,7 @@ struct DeferredLongPressTests {
         hand.move(1, by: CGPoint(x: -8, y: 0))
         hand.move(0, by: CGPoint(x: 3, y: 0))
         #expect(hand.since(mark).relatives == [CGPoint(x: 3, y: 0)])
-        #expect(hand.since(mark).releases == 0 && hand.wheels.isEmpty)
+        #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 0 && hand.wheels.isEmpty)
     }
 
     /// Lifting the armed finger without moving it clicks exactly once.
@@ -200,7 +200,7 @@ struct DeferredLongPressTests {
         let hand = armed()
         hand.lift(0)
         hand.sendHold(.ended)
-        #expect(clicks(hand) == 1 && hand.presses.isEmpty && hand.releases == 0)
+        #expect(clicks(hand) == 1 && hand.presses.isEmpty && hand.releases == 0 && hand.pointerReleases == 0)
         #expect(hand.inputs.count == 1)
     }
 
@@ -353,5 +353,201 @@ struct TouchDragIndicatorTests {
         hand.sendHold(.changed)
         #expect(!renderer.showsPressIndicator)
         if how != "stop" { controller.stop() }
+    }
+}
+
+/// The barriers among `inputs` that end what the Mac holds, whether they also
+/// release held keys or only the pointer.
+private func endBarriers(_ inputs: [ViewInput]) -> Int {
+    inputs.filter { switch $0 { case .release, .pointerRelease: true; default: false } }.count
+}
+
+/// A pointer-lock handover releases what the current contact sequence holds on
+/// the Mac. Whatever it pressed, held back or armed is then revoked until every
+/// finger lifts: the finger may still move the pointer, but it never acquires
+/// the primary button again. A sequence that owned nothing keeps its later long
+/// press, and the next sequence starts afresh.
+@Suite("Pointer handover during a touch")
+struct PointerHandoverTouchTests {
+    @MainActor private func watched(trackpad: Bool) -> (Hand, () -> [Bool]) {
+        let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300), CGPoint(x: 100, y: 100)])
+        var states: [Bool] = []
+        hand.view.onTouchDrag = { states.append($0) }
+        return (hand, { states })
+    }
+    @MainActor private func clicks(_ hand: Hand) -> Int { hand.inputs.filter { if case .click = $0 { true } else { false } }.count }
+
+    /// A Direct long press released by a handover is not pressed again when the
+    /// same finger then starts to pan: it moves the pointer without the button.
+    @MainActor @Test func aReleasedDirectLongPressNeverPressesAgain() {
+        let (hand, states) = watched(trackpad: false)
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        #expect(hand.presses == [1])
+        hand.view.cancelPointer()
+        let mark = hand.inputs.count
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        var expected: [CGPoint] = []
+        for _ in 0..<2 {
+            hand.move(0, by: CGPoint(x: 4, y: 0))
+            expected.append(hand.fingers.points[0])
+        }
+        let lift = hand.inputs.count
+        hand.lift(0)
+        hand.sendHold(.ended)
+        hand.report(.ended)
+        #expect(hand.presses == [1])
+        #expect(states() == [true, false])
+        #expect(hand.since(mark).absolutes == expected)
+        #expect(endBarriers(Array(hand.inputs.dropFirst(lift))) == 1)
+    }
+
+    /// A Direct drag whose press a handover released admits no long press that
+    /// UIKit recognizes afterwards.
+    @MainActor @Test func aReleasedDirectDragAdmitsNoLateLongPress() {
+        let (hand, states) = watched(trackpad: false)
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.clock.now += DesktopView.secondFingerWindow
+        hand.move(0, by: CGPoint(x: 2, y: 0))
+        #expect(hand.presses == [1])
+        hand.view.cancelPointer()
+        #expect(!hand.mayBegin(hand.view.longPressRecognizer))
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        #expect(hand.presses == [1])
+        #expect(states() == [true, false])
+    }
+
+    /// A Direct press still held back for a possible second finger is revoked
+    /// by a handover: neither the pan nor a later long press sends it.
+    @MainActor @Test func aRevokedHeldBackDirectPressIsNeverSent() {
+        let (hand, states) = watched(trackpad: false)
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.view.cancelPointer()
+        #expect(!hand.mayBegin(hand.view.longPressRecognizer))
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 4, y: 0))
+        let moved = hand.fingers.points[0]
+        hand.lift(0)
+        hand.sendHold(.ended)
+        hand.report(.ended)
+        #expect(hand.presses.isEmpty && states().isEmpty)
+        #expect(hand.absolutes == [moved])
+    }
+
+    /// A Trackpad stroke that has committed its finger, with or without a
+    /// handover, is never taken over by a long press UIKit recognizes late:
+    /// nothing arms, presses or clicks, and the finger keeps moving the pointer.
+    @MainActor @Test(arguments: [false, true])
+    func aCommittedTrackpadStrokeNeverArms(_ handover: Bool) {
+        let (hand, states) = watched(trackpad: true)
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.clock.now += DesktopView.secondFingerWindow
+        hand.move(0, by: CGPoint(x: 2, y: 0))
+        if handover { hand.view.cancelPointer() }
+        #expect(!hand.mayBegin(hand.view.longPressRecognizer))
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 3, y: 0))
+        hand.lift(0)
+        hand.sendHold(.ended)
+        hand.report(.ended)
+        #expect(hand.presses.isEmpty && clicks(hand) == 0 && states().isEmpty)
+        #expect(hand.relatives == [CGPoint(x: 2, y: 0), CGPoint(x: 3, y: 0)])
+    }
+
+    /// Without any handover: a Direct pan that began while a second finger
+    /// could still land holds its press back, and a long press recognized on
+    /// the same still finger adds no second press. The drag presses once,
+    /// where it began.
+    @MainActor @Test func aHeldBackDirectPressIsNotDoubledByALongPress() {
+        let (hand, _) = watched(trackpad: false)
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+        let origin = hand.fingers.points[0]
+        #expect(!hand.mayBegin(hand.view.longPressRecognizer))
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.move(0, by: CGPoint(x: 4, y: 0))
+        hand.lift(0)
+        hand.sendHold(.ended)
+        hand.report(.ended)
+        let pressed = hand.inputs.compactMap { if case .button(let p, 1, _) = $0 { p } else { nil } }
+        #expect(pressed == [origin])
+        #expect(hand.presses == [1])
+    }
+
+    /// After a handover and a full lift, the next sequence long-presses as
+    /// usual: Direct presses once; Trackpad arms and its drag presses once.
+    @MainActor @Test(arguments: [false, true])
+    func theNextSequenceLongPressesAsUsual(_ trackpad: Bool) {
+        let (hand, _) = watched(trackpad: trackpad)
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        hand.view.cancelPointer()
+        hand.lift(0)
+        hand.sendHold(.ended)
+        let mark = hand.inputs.count
+        hand.land(2)
+        #expect(hand.mayBegin(hand.view.longPressRecognizer))
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        if trackpad { hand.move(2, by: CGPoint(x: 12, y: 0), pan: .began) }
+        #expect(hand.since(mark).presses == 1)
+    }
+
+    /// A handover over a resting finger that owns nothing keeps its later long
+    /// press: Direct presses; Trackpad arms, then presses when the finger moves.
+    @MainActor @Test(arguments: [false, true])
+    func aHandoverOverARestingFingerKeepsItsLongPress(_ trackpad: Bool) {
+        let (hand, states) = watched(trackpad: trackpad)
+        hand.land(0)
+        hand.clock.now += 0.2
+        hand.view.cancelPointer()
+        #expect(hand.mayBegin(hand.view.longPressRecognizer))
+        hand.clock.now += 0.2
+        hand.sendHold(.began)
+        #expect(states() == [true])
+        #expect(hand.presses == (trackpad ? [] : [1]))
+        if trackpad {
+            hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+            #expect(hand.presses == [1])
+        }
+    }
+
+    /// A handover over an uncommitted Trackpad pointer leaves pair admission
+    /// unchanged: a second finger within the window still makes a pair.
+    @MainActor @Test func aHandoverKeepsPairAdmission() {
+        let (hand, _) = watched(trackpad: true)
+        hand.land(0)
+        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+        hand.view.cancelPointer()
+        hand.land(1)
+        #expect(hand.mayBegin(hand.view.pinchRecognizer))
+        hand.move(1, by: CGPoint(x: -6, y: 0))
+        #expect(hand.relatives.isEmpty && hand.presses.isEmpty)
+    }
+
+    /// Repeated handovers during and after a press each release the pointer
+    /// once and press nothing.
+    @MainActor @Test func repeatedHandoversReleaseOnceEachAndPressNothing() {
+        let (hand, _) = watched(trackpad: false)
+        hand.land(0)
+        hand.clock.now += 0.4
+        hand.sendHold(.began)
+        let mark = hand.inputs.count
+        for _ in 0..<3 { hand.view.cancelPointer() }
+        hand.lift(0)
+        hand.sendHold(.ended)
+        for _ in 0..<2 { hand.view.cancelPointer() }
+        let after = hand.since(mark).inputs
+        #expect(after.count == 5)
+        #expect(after.allSatisfy { if case .pointerRelease = $0 { true } else { false } })
+        #expect(hand.presses == [1])
     }
 }
