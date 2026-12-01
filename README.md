@@ -176,18 +176,17 @@ in the 2.0 Alpha branch, with further improvements planned.
 
 ### Next priorities
 
-- **Pointer and gesture interaction:** further refinements to pointer behavior
-  and transitions between touch and external pointing devices.
 - **Frame pacing and ProMotion:** more consistent desktop updates and better
   use of high-refresh-rate displays.
 - **File transfer:** sending and receiving files, with a transfer shelf.
 - **Drag and drop:** moving content between your device and the remote Mac.
 
-Further pointer and gesture work and frame pacing take priority over file
-transfer and drag and drop.
+Frame pacing takes priority over file transfer and drag and drop.
 
 ### Planned features
 
+- **Pointer and gesture interaction:** further refinements to pointer behavior
+  and transitions between touch and external pointing devices.
 - Bonjour discovery, saved Macs and local desktop previews.
 - Face ID and Keychain integration.
 - Improved keyboard accessory controls.
