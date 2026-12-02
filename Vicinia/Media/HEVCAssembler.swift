@@ -5,7 +5,9 @@
 // header of single NALs and APs, no DOND in APs, a DONL in every FU fragment,
 // with (SSRC, RTP timestamp) grouping, wrap-aware ordering and incomplete-AU
 // rejection. AU-level CMSampleBuffer input, reorder wait only on a sequence
-// gap, bounded groups/bytes, typed outputs.
+// gap, bounded groups/bytes, typed outputs. The HPSS update trailer is
+// classified by a pure type here; MediaPipeline applies it where the SPS in
+// effect for the picture is known.
 
 import Foundation
 
@@ -61,6 +63,67 @@ struct AccessUnit: Sendable {
 
     var containsIRAP: Bool { nalUnits.contains { HEVCNAL.isIRAP(HEVCNAL.type($0[$0.startIndex])) } }
     var byteCount: Int { nalUnits.reduce(0) { $0 + $1.count } }
+}
+
+/// The HPSS update trailer. With `EOD:1` in the offer's codec parameters, the
+/// RBSP of a stripe picture ends with eight bytes
+/// `stop 00 00 originHigh originLow 00 00 flags`: a non-zero stop byte, the
+/// stripe's first row in the stack of coded pictures (stripe index × the coded
+/// picture height of the SPS in effect) and flags 0x10 (always set), 0x02 (this
+/// picture ends its desktop update) and 0x08 (parameter sets precede it in its
+/// access unit). The bytes stay in the slice data handed to the decoder; they
+/// are only read here. Only a `valid` trailer is ever interpreted, and only its
+/// end flag affects finality; the parameter-set flag is informational.
+enum UpdateTrailer: Equatable, Sendable {
+    enum Invalid: Equatable, Sendable { case framing, flags, foreignOrigin }
+    enum Unsupported: Equatable, Sendable { case origin, layout }
+    case valid(end: Bool, parameterSets: Bool)
+    case missing
+    case invalid(Invalid)
+    case unsupported(Unsupported)
+
+    var declaresEnd: Bool { if case .valid(end: true, _) = self { true } else { false } }
+    var isValid: Bool { if case .valid = self { true } else { false } }
+
+    /// Carried bytes read from the end of a NAL payload. An emulation-prevention
+    /// byte follows two zero bytes and resets the zero run, so at most one in three
+    /// of them is removed: at least ten RBSP bytes remain, more than the trailer.
+    static let carriedTail = 16
+
+    /// The last (up to) eight RBSP bytes of a NAL unit (2-byte header, then the
+    /// emulation-prevented payload), reading only the last `carriedTail + 2`
+    /// payload bytes. Whether a 0x03 is an emulation-prevention byte depends only
+    /// on the zero bytes right before it; any non-zero byte ends a zero run, so the
+    /// two bytes before the window give the window the same zero-run state as a
+    /// scan from the payload start. Those two bytes can only affect output before
+    /// the window's, never the last eight bytes.
+    static func rbspTail(_ nal: Data) -> [UInt8] {
+        Array(hevcRBSP(nal.dropFirst(2).suffix(carriedTail + 2)).suffix(8))
+    }
+
+    /// Classifies the trailer of stripe `k` of `stripeCount` whose picture has the
+    /// VCL NAL units `vclNALs`; `codedHeight` is `pic_height_in_luma_samples` of
+    /// the SPS in effect (nil: none). Tested in this order: one VCL NAL unit;
+    /// `missing` (fewer than eight bytes, T[5] or T[6] non-zero, or no 0x10 flag);
+    /// framing (T[1] or T[2] non-zero, or T[0] zero); flags outside 0x1A; the
+    /// big-endian origin T[3]T[4], valid only when it is exactly k × codedHeight.
+    init(vclNALs: [Data], stripe k: Int, stripeCount n: Int, codedHeight h: Int?) {
+        guard vclNALs.count == 1 else { self = .unsupported(.layout); return }
+        let t = Self.rbspTail(vclNALs[0])
+        guard t.count == 8, t[5] == 0, t[6] == 0, t[7] & 0x10 != 0 else { self = .missing; return }
+        guard t[0] != 0, t[1] == 0, t[2] == 0 else { self = .invalid(.framing); return }
+        guard t[7] & ~0x1A == 0 else { self = .invalid(.flags); return }
+        let origin = Int(t[3]) << 8 | Int(t[4])
+        guard let h, h > 0, n > 0, (0..<n).contains(k) else { self = .unsupported(.origin); return }
+        let (expected, overflow) = k.multipliedReportingOverflow(by: h)
+        if !overflow, origin == expected {
+            self = .valid(end: t[7] & 0x02 != 0, parameterSets: t[7] & 0x08 != 0)
+        } else if origin % h == 0, origin / h < n {
+            self = .invalid(.foreignOrigin)          // the origin of another stripe of this geometry
+        } else {
+            self = .unsupported(.origin)
+        }
+    }
 }
 
 enum AssemblerOutput {

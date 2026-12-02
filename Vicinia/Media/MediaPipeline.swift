@@ -4,7 +4,9 @@
 // Parameter-set harvesting (VPS/SPS/PPS keyed by pps id, accumulated across
 // groups) and IRAP gating use one decoder generation per parameter-set
 // change, random access before decode, global DONL decode order across
-// stripes and update membership in decode order.
+// stripes and update membership in decode order. Update finality follows the
+// HPSS end declarations once a generation has proved them (`UpdateFinality`);
+// otherwise the 5 ms settle rule applies.
 
 import CoreMedia
 import Foundation
@@ -58,6 +60,155 @@ struct DecoderRebuildPolicy {
         guard rebuilds.count < Self.maxRebuilds else { return .giveUp }
         rebuilds.append(now)
         return .rebuild
+    }
+}
+
+/// When an update's membership is final beyond the rules the mailbox applies
+/// itself (last stripe index, L; newer timestamp, N). Pure generation-scoped
+/// state with injected time; owned by the media queue.
+/// - `observing` (start of every generation): an update without the last
+///   stripe settles (S) `MediaPipeline.updateSettleNanos` after its last member
+///   with nothing of it still arriving. The stream proves its end declarations
+///   when an update that L or N closed (complete in decode order; S proves
+///   nothing) had a valid trailer on every member and exactly one end
+///   declaration, on its final member, no member lost, skipped or settled
+///   before, and no other trailer class was seen in the generation.
+/// - `established`: every update opened from then on is protected. A valid end
+///   declaration makes it final at once (E). It never settles: a later member
+///   may still follow a pause. A non-valid trailer, an update closed by L or N
+///   without a declaration, or a member after its update was already ended
+///   contradicts the proof and revokes it.
+/// - `revoked` (until the next generation, never re-established): new updates
+///   settle again (S). A protected update keeps waiting for L, N, loss, reset or
+///   the horizon — losing trust does not make it complete — and its later end
+///   declarations are ignored. A member that arrives after a declaration already
+///   ended its update cannot undo a desktop that may have been presented; it
+///   commits as a later part of that timestamp, like a member after S.
+/// A protected update still open `horizonNanos` after its first submission is
+/// abandoned through recovery, never presented incomplete.
+struct UpdateFinality {
+    enum Mode: Equatable, Sendable { case observing, established, revoked }
+    enum Contradiction: Equatable, Sendable { case trailer, missingEnd, lateMember }
+    /// What a member just registered in the mailbox leaves to do.
+    enum Step: Equatable {
+        case closed                         // last stripe: the mailbox made it final (L)
+        case ended                          // its end declaration makes it final now (E)
+        case open(settles: Bool)            // still open; true: the settle rule applies
+    }
+    /// Bounds how long a protected update may withhold the previous desktop
+    /// before it is abandoned and a random-access picture requested.
+    static let horizonNanos: UInt64 = 1_000_000_000
+
+    private(set) var mode = Mode.observing
+    private(set) var contradiction: Contradiction?
+    private struct Open {
+        let timestamp: UInt32
+        let firstSubmit: UInt64
+        var lastSubmit: UInt64
+        let protected: Bool
+        /// It began as a whole update: no member before it was lost, skipped, settled or ended.
+        let whole: Bool
+        var allValid = true
+        var ends = 0
+        var lastEnds = false
+    }
+    private var open: Open?
+    private var sawNonValid = false
+    /// The update last settled, abandoned or partly skipped, and the update last
+    /// ended by its declaration: a later member of either begins a trailing part.
+    /// One of each suffices because the host numbers pictures (DONL) in (RTP
+    /// timestamp, stripe) order and decode order releases them strictly by DONL,
+    /// so every member of a timestamp comes before any member of a newer one.
+    /// A host that interleaved timestamps would fall outside this precondition.
+    private var unfinished: UInt32?
+    private var ended: UInt32?
+
+    var openTimestamp: UInt32? { open?.timestamp }
+    var openIsProtected: Bool { open?.protected == true }
+
+    /// A member of update `ts` was registered in the mailbox, in decode order.
+    /// A newer timestamp first closes the open update (N), so it is resolved
+    /// under its own policy before the new update opens under the current mode.
+    mutating func submitted(timestamp ts: UInt32, trailer: UpdateTrailer, lastStripe: Bool, now: UInt64) -> Step {
+        var o: Open
+        if let current = open, current.timestamp == ts {
+            o = current
+        } else {
+            if let previous = open { close(previous) }
+            if ts == ended { revoke(.lateMember) }
+            o = Open(timestamp: ts, firstSubmit: now, lastSubmit: now, protected: mode == .established,
+                     whole: ts != unfinished && ts != ended)
+            unfinished = nil
+            ended = nil
+        }
+        o.lastSubmit = now
+        if case .valid(let end, _) = trailer {
+            if end { o.ends += 1 }
+            o.lastEnds = end
+        } else {
+            o.allValid = false
+            sawNonValid = true
+            revoke(.trailer)
+        }
+        if lastStripe {
+            open = nil
+            close(o)
+            return .closed
+        }
+        if mode == .established, o.protected, trailer.declaresEnd {
+            open = nil
+            ended = ts
+            return .ended
+        }
+        open = o
+        return .open(settles: !o.protected)
+    }
+
+    /// The open update the settle rule may close now, if nothing of it is still arriving.
+    func settleCandidate(now: UInt64) -> UInt32? {
+        guard let o = open, !o.protected, now &- o.lastSubmit >= MediaPipeline.updateSettleNanos else { return nil }
+        return o.timestamp
+    }
+
+    /// The settle rule closed the open update (S).
+    mutating func settle() {
+        unfinished = open?.timestamp
+        open = nil
+    }
+
+    /// A protected update is still open at or after `horizonNanos` from its first
+    /// submission. Later members never extend it, and revocation keeps it.
+    func horizonExpired(now: UInt64) -> Bool {
+        guard let o = open, o.protected else { return false }
+        return now >= o.firstSubmit && now - o.firstSubmit >= Self.horizonNanos
+    }
+
+    /// Update `ts` (nil: the open one) lost or skipped a member. Returns the open
+    /// update's timestamp when this ended it; a later member is a trailing part.
+    mutating func abandon(_ ts: UInt32? = nil) -> UInt32? {
+        if let ts { unfinished = ts }
+        guard let o = open, ts == nil || o.timestamp == ts else { return nil }
+        open = nil
+        unfinished = o.timestamp
+        return o.timestamp
+    }
+
+    /// L or N closed `o`: both prove that no further member of it can follow.
+    private mutating func close(_ o: Open) {
+        switch mode {
+        case .observing:
+            if o.whole, o.allValid, o.ends == 1, o.lastEnds, !sawNonValid { mode = .established }
+        case .established:
+            if o.ends == 0 { revoke(.missingEnd) }  // an end declaration would have ended it (E)
+        case .revoked:
+            break
+        }
+    }
+
+    private mutating func revoke(_ reason: Contradiction) {
+        guard mode == .established else { return }
+        mode = .revoked
+        contradiction = reason
     }
 }
 
@@ -135,10 +286,14 @@ final class MediaPipeline: @unchecked Sendable {
         if lastPictureNanos == 0 || now >= lastPictureNanos + MediaTransport.stallIndicatorNanos { pictureRunNanos = now }
         lastPictureNanos = now
     }
-    /// The update (RTP timestamp) whose stripes are being submitted; it is final
-    /// when its last stripe index or a newer timestamp is submitted (mailbox),
-    /// or after `updateSettleNanos` without any of its stripes still arriving.
-    private var openUpdate: (timestamp: UInt32, lastSubmit: UInt64)?
+    /// The update (RTP timestamp) whose stripes are being submitted. The mailbox
+    /// makes it final when its last stripe index or a newer timestamp is
+    /// submitted; `finality` adds end declarations, the settle rule and the
+    /// horizon of a protected update. Generation-scoped.
+    private var finality = UpdateFinality()
+    /// `pic_height_in_luma_samples` of the SPS this generation's layout and
+    /// decoder were built from: trailer origins count rows of coded pictures.
+    private var codedStripeHeight: Int?
     /// The update closed last (whatever closed it), to measure a stripe that still arrives for it.
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     private var lastSubmitted: (timestamp: UInt32, lastSubmit: UInt64)?
@@ -209,6 +364,13 @@ final class MediaPipeline: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         return (referenceAcknowledgment.active, referenceAcknowledgment.counters)
     }
+
+    var updateFinalityState: (generation: UInt64, codedStripeHeight: Int?, mode: UpdateFinality.Mode,
+                              contradiction: UpdateFinality.Contradiction?, open: UInt32?, protected: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return (generation, codedStripeHeight, finality.mode, finality.contradiction,
+                finality.openTimestamp, finality.openIsProtected)
+    }
     #endif
 
     /// An access unit handed to the decoder (`submit`): only stripe 0 with a DONL can be confirmed.
@@ -223,16 +385,26 @@ final class MediaPipeline: @unchecked Sendable {
         onReferenceAcknowledgment?(donl)
     }
 
-    /// Expires assembler gaps/markers and decode-order gaps and closes settled
-    /// updates when no packet arrives (replay pump, live `startPolling`).
+    /// Expires assembler gaps/markers and decode-order gaps, closes settled
+    /// updates and abandons a protected update at its horizon when no packet
+    /// arrives (replay pump, live `startPolling`).
     func poll(now: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
         for output in assembler.poll(now: now) { handle(output, now: now) }
         for event in order.poll(now: now) { handle(event, now: now) }
-        if let open = openUpdate, now &- open.lastSubmit >= Self.updateSettleNanos,
-           !assembler.isAssembling(timestamp: open.timestamp), !order.holds(timestamp: open.timestamp) {
-            mailbox.noteFinal(rtpTimestamp: open.timestamp, generation: generation)
-            openUpdate = nil
+        if let ts = finality.settleCandidate(now: now),
+           !assembler.isAssembling(timestamp: ts), !order.holds(timestamp: ts) {
+            finality.settle()
+            mailbox.noteFinal(rtpTimestamp: ts, generation: generation)
+        }
+        if finality.horizonExpired(now: now) {
+            // Never presented incomplete: abandoned (`abandonOpenUpdate`) and
+            // re-rooted at a random-access picture, which comes on the first stripe.
+            // As after any other loss, decode order drops its anchor: the DONL it
+            // still awaits belongs to the abandoned update, and the random-access
+            // picture must be released on arrival, not after another gap.
+            beginRecovery(stripe: 0, now: now)
+            for event in order.realign(now: now) { handle(event, now: now) }
         }
         switch recovery.poll(now: now) {
         case .none: break
@@ -294,7 +466,8 @@ final class MediaPipeline: @unchecked Sendable {
         assembler.reset()
         order.reset()
         referenceAcknowledgment.drop()
-        openUpdate = nil
+        finality = UpdateFinality()
+        codedStripeHeight = nil
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         lastSubmitted = nil
         #endif
@@ -374,7 +547,7 @@ final class MediaPipeline: @unchecked Sendable {
             counters.update { $0.orderSkips[reason, default: 0] += 1 }
             if reason == "before random access" {
                 mailbox.noteAbandoned(rtpTimestamp: au.rtpTimestamp, generation: generation)
-                if openUpdate?.timestamp == au.rtpTimestamp { openUpdate = nil }
+                _ = finality.abandon(au.rtpTimestamp)
             }
         case .gap:
             // A whole picture is missing in decode order (the order buffer has
@@ -396,9 +569,8 @@ final class MediaPipeline: @unchecked Sendable {
     }
 
     private func abandonOpenUpdate() {
-        guard let open = openUpdate else { return }
-        mailbox.noteAbandoned(rtpTimestamp: open.timestamp, generation: generation)
-        openUpdate = nil
+        guard let ts = finality.abandon() else { return }
+        mailbox.noteAbandoned(rtpTimestamp: ts, generation: generation)
     }
 
     /// Decoder output failure (VideoToolbox thread → queue). Only the current
@@ -451,7 +623,9 @@ final class MediaPipeline: @unchecked Sendable {
         if awaitingRandomAccess {
             guard au.containsIRAP else {
                 counters.update { $0.skippedBeforeRandomAccess += 1 }
-                if openUpdate?.timestamp == au.rtpTimestamp { abandonOpenUpdate() }
+                if finality.abandon(au.rtpTimestamp) != nil {
+                    mailbox.noteAbandoned(rtpTimestamp: au.rtpTimestamp, generation: generation)
+                }
                 return
             }
             awaitingRandomAccess = false
@@ -490,16 +664,35 @@ final class MediaPipeline: @unchecked Sendable {
         }
         // Update membership in decode order, recorded before the (possibly
         // synchronous) failure report of `decode`.
-        mailbox.noteSubmitted(stripe: au.stripe, rtpTimestamp: au.rtpTimestamp, generation: generation)
+        noteSubmitted(au, vclNALs: vcl, now: now)
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         lastSubmitted = (au.rtpTimestamp, now)
         #endif
-        openUpdate = au.stripe == stripeCount - 1 ? nil : (au.rtpTimestamp, now)
-        if openUpdate != nil { armSettleCheck(lastSubmit: now) }
         // Confirmed on hand-over to the decoder; a decode failure
         // arrives later on this queue and begins recovery (FIR) as for any other loss.
         noteHandedToDecoding(stripe: au.stripe, donl: au.donl)
         decoder.decode(au, vclNALs: vcl, now: DispatchTime.now().uptimeNanoseconds)
+    }
+
+    /// Membership and finality of a picture handed to the decoder (`submit`), in
+    /// decode order: its trailer is classified against the SPS in effect, it is
+    /// registered in the mailbox, and only then can its end declaration make the
+    /// update final. Kept apart from the hand-over so it can run without a
+    /// hardware decoder.
+    func noteSubmitted(_ au: AccessUnit, vclNALs vcl: [Data], now: UInt64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let trailer = UpdateTrailer(vclNALs: vcl, stripe: au.stripe, stripeCount: stripeCount, codedHeight: codedStripeHeight)
+        guard mailbox.noteSubmitted(stripe: au.stripe, rtpTimestamp: au.rtpTimestamp, generation: generation) else {
+            _ = finality.abandon(au.rtpTimestamp)       // its update was already abandoned: not a member
+            return
+        }
+        let step = finality.submitted(timestamp: au.rtpTimestamp, trailer: trailer,
+                                      lastStripe: au.stripe == stripeCount - 1, now: now)
+        switch step {
+        case .ended: mailbox.noteFinal(rtpTimestamp: au.rtpTimestamp, generation: generation, how: .endOfUpdate)
+        case .open(settles: true): armSettleCheck(lastSubmit: now)
+        case .open(settles: false), .closed: break
+        }
     }
 
     private func retireGeneration() {
@@ -516,7 +709,8 @@ final class MediaPipeline: @unchecked Sendable {
         decoder = nil
         awaitingRandomAccess = true
         referenceAcknowledgment.drop()          // a unit handed to the retired decoder generation is not confirmed
-        openUpdate = nil
+        finality = UpdateFinality()
+        codedStripeHeight = nil
         let sets = [vps, sps] + pps.keys.sorted().compactMap { pps[$0] }
         let parsed: HEVCSequenceParameters
         do { parsed = try HEVCSequenceParameters(spsNAL: sps) } catch {
@@ -537,6 +731,7 @@ final class MediaPipeline: @unchecked Sendable {
             evidence.set("media.geometryMismatch", "offer \(offerID): \(layout.summary); SPS \(parsed.summary)")
             return
         }
+        codedStripeHeight = parsed.codedHeight
         mailbox.reset(generation: generation, layout: layout)
         let counters = self.counters, mailbox = self.mailbox, queue = self.queue
         let sink: @Sendable (DecoderEvent) -> Void = { [weak self] event in

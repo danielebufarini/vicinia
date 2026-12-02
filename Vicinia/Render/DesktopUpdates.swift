@@ -3,14 +3,15 @@
 //
 // Update-completeness rule: all stripes of one desktop update carry the same
 // RTP timestamp; the host is done with an update when its last stripe index
-// arrived, a newer timestamp started, or no further stripe came for 5 ms.
-// Membership is taken at decoder submission, in global decode (DONL) order,
-// and the 5 ms rule waits
-// while a stripe of that timestamp is still being received (MediaPipeline); an
-// update is committed only when its membership is final and every member was
-// decoded, strictly in submission order; a lost/failed member discards it (no
-// mixed-epoch desktop). Partial updates keep the previous valid content of the
-// stripes they do not carry.
+// arrived (L), a newer timestamp started (N), a member declared the end of the
+// update in a valid HPSS trailer once the stream has proved those declarations
+// (E), or — only for an update outside that proof — no further stripe came for
+// 5 ms (S). Membership is taken at decoder submission, in global decode (DONL)
+// order; E and S are decided by MediaPipeline, and S waits while a stripe of
+// that timestamp is still being received. An update is committed only when its
+// membership is final and every member was decoded, strictly in submission
+// order; a lost/failed member discards it (no mixed-epoch desktop). Partial
+// updates keep the previous valid content of the stripes they do not carry.
 
 import Foundation
 import Synchronization
@@ -76,7 +77,9 @@ struct DesktopSnapshot: Sendable {
 /// record, so `source = presented + each loss category` can be reconciled.
 /// Times are `DispatchTime` uptime nanoseconds (0 = stage not reached).
 struct UpdateRecord: Sendable, Equatable {
-    enum Finality: String, Sendable { case open = "-", lastStripe = "L", newerTimestamp = "N", settled = "S" }
+    enum Finality: String, Sendable {
+        case open = "-", lastStripe = "L", newerTimestamp = "N", settled = "S", endOfUpdate = "E"
+    }
     enum Outcome: String, Sendable {
         case presented = "P"            // new coherent desktop actually presented
         case repeated = "R"             // split commit of the update shown last: presented, not a new desktop
@@ -144,8 +147,8 @@ final class DesktopUpdateMailbox: Sendable {
         let timestamp: UInt32
         var members: Set<Int>
         var decoded: [Int: DecodedStripe] = [:]
-        /// No further stripe can join: its last index or a newer timestamp was
-        /// submitted, or it settled with nothing of it still arriving.
+        /// No further stripe can join: its last index, a newer timestamp or its
+        /// end declaration was submitted, or it settled with nothing of it still arriving.
         var finality = UpdateRecord.Finality.open
         var finalNanos: UInt64 = 0
         var final: Bool { finality != .open }
@@ -238,10 +241,13 @@ final class DesktopUpdateMailbox: Sendable {
     }
 
     /// Media queue, in decode order: `stripe` of update `ts` went to the decoder.
-    func noteSubmitted(stripe: Int, rtpTimestamp ts: UInt32, generation: UInt64, now: UInt64 = uptime) {
+    /// Returns false when it is not a member of any update (other generation, no
+    /// layout, stripe out of range, or its update was already abandoned).
+    @discardableResult
+    func noteSubmitted(stripe: Int, rtpTimestamp ts: UInt32, generation: UInt64, now: UInt64 = uptime) -> Bool {
         state.withLock { s in
             guard generation == s.generation, let layout = s.layout,
-                  stripe >= 0, stripe < layout.stripeCount, !s.abandoned.contains(ts) else { return }
+                  stripe >= 0, stripe < layout.stripeCount, !s.abandoned.contains(ts) else { return false }
             if let i = s.updates.indices.last, s.updates[i].timestamp == ts, !s.updates[i].final {
                 s.updates[i].members.insert(stripe)
             } else {
@@ -252,15 +258,17 @@ final class DesktopUpdateMailbox: Sendable {
             }
             if stripe == layout.stripeCount - 1 { s.updates[s.updates.count - 1].finalize(.lastStripe, now) }
             Self.drain(&s, now)
+            return true
         }
     }
 
-    /// Media queue: the update settled (no stripe of it submitted or arriving for 5 ms).
-    func noteFinal(rtpTimestamp ts: UInt32, generation: UInt64, now: UInt64 = uptime) {
+    /// Media queue: the update settled (S: no stripe of it submitted or arriving
+    /// for 5 ms), or its member just submitted declared its end (E).
+    func noteFinal(rtpTimestamp ts: UInt32, generation: UInt64, how: UpdateRecord.Finality = .settled, now: UInt64 = uptime) {
         state.withLock { s in
             guard generation == s.generation,
                   let i = s.updates.lastIndex(where: { $0.timestamp == ts && !$0.final }) else { return }
-            s.updates[i].finalize(.settled, now)
+            s.updates[i].finalize(how, now)
             Self.drain(&s, now)
         }
     }
