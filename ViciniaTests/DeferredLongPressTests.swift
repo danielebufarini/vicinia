@@ -1,134 +1,10 @@
-// Vicinia — a classified pinch zooms from its own two fingers, a Trackpad long
-// press arms a drag without pressing until the finger moves, and the drag
-// indicator follows every touch drag.
+// Vicinia — a Trackpad long press arms a drag without pressing until the
+// finger moves, a second finger can still pinch or scroll over it, and the
+// drag indicator follows every touch drag.
 // SPDX-License-Identifier: MIT
 import Testing
 import UIKit
 @testable import Vicinia
-
-/// Zoom steps as the view reports them: scale, focal point before, focal point after.
-@MainActor private final class ZoomSteps {
-    var steps: [(scale: CGFloat, from: CGPoint, to: CGPoint)] = []
-    init(_ view: DesktopView) { view.onZoom = { [weak self] s, f, t in self?.steps.append((s, f, t)) } }
-    var product: CGFloat { steps.map(\.scale).reduce(1, *) }
-}
-
-private func separation(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
-private func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
-
-@Suite("Geometry zoom")
-struct GeometryZoomTests {
-    /// An asymmetric pinch reported by the pan alone zooms by the fingers' own
-    /// separation since they landed: the pinch recognizer never has to begin.
-    @MainActor @Test(arguments: [CGFloat(-4), CGFloat(4)])
-    func aPairZoomsWithoutThePinchRecognizer(_ step: CGFloat) {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.move(1, by: CGPoint(x: step, y: 0), pan: .began)
-        for _ in 0..<8 { hand.move(1, by: CGPoint(x: step, y: 0)) }
-        #expect(!zooms.steps.isEmpty)
-        #expect(abs(zooms.product - separation(hand.fingers.points[0], hand.fingers.points[1]) / 220) < 1e-9)
-        #expect(hand.wheels.isEmpty && hand.releases == 0 && hand.pointerReleases == 1)
-    }
-
-    /// Whichever recognizer reports first, and however often both report the
-    /// same positions, each position of the fingers is applied exactly once.
-    @MainActor @Test(arguments: [true, false])
-    func eachPositionZoomsOnceWhicheverRecognizerReports(_ pinchFirst: Bool) {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.pinchDown()
-        var positions = 0
-        for step in 0..<10 {
-            hand.fingers.points[1].x -= 4
-            let state: UIGestureRecognizer.State = step == 0 ? .began : .changed
-            if pinchFirst { hand.sendPinch(state); hand.report(state); hand.sendPinch(.changed) }
-            else { hand.report(state); hand.sendPinch(state); hand.report(.changed) }
-            if !zooms.steps.isEmpty { positions += 1 }
-        }
-        #expect(zooms.steps.count == positions)
-        #expect(abs(zooms.product - 180.0 / 220) < 1e-9)
-    }
-
-    /// The focal points chain without gaps: each step starts where the last
-    /// ended, the first at the fingers' landing midpoint, and the last ends at
-    /// their current midpoint.
-    @MainActor @Test func theFocalPointFollowsTheFingers() {
-        let hand = Hand(trackpad: false, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.move(1, by: CGPoint(x: -5, y: 2), pan: .began)
-        for i in 0..<8 { hand.move(i % 2 == 0 ? [1] : [0, 1], by: CGPoint(x: -5, y: 3)) }
-        #expect(zooms.steps.count > 2)
-        #expect(zooms.steps.first?.from == CGPoint(x: 410, y: 300))
-        for (previous, next) in zip(zooms.steps, zooms.steps.dropFirst()) { #expect(previous.to == next.from) }
-        #expect(zooms.steps.last?.to == midpoint(hand.fingers.points[0], hand.fingers.points[1]))
-    }
-
-    /// An oblique approach and a slightly rolling anchor zoom too.
-    @MainActor @Test(arguments: [(CGPoint(x: -3, y: 4), CGPoint.zero), (CGPoint(x: -4, y: 1), CGPoint(x: -1, y: 0))])
-    func obliqueAndRollingPinchesZoom(_ mover: CGPoint, _ anchor: CGPoint) {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        for step in 0..<10 {
-            hand.fingers.points[0].x += anchor.x; hand.fingers.points[0].y += anchor.y
-            hand.move(1, by: mover, pan: step == 0 ? .began : .changed)
-        }
-        #expect(!zooms.steps.isEmpty && hand.wheels.isEmpty)
-        #expect(abs(zooms.product - separation(hand.fingers.points[0], hand.fingers.points[1]) / 220) < 1e-9)
-    }
-
-    /// Fingers almost on top of each other give no scale at all, never an
-    /// infinite or undefined one.
-    @MainActor @Test func coincidingFingersGiveNoScale() {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 320, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.move(1, by: CGPoint(x: -10, y: 0), pan: .began)
-        hand.move(1, by: CGPoint(x: -9.6, y: 0))
-        hand.move(1, by: CGPoint(x: 0.2, y: 0))
-        hand.move(1, by: CGPoint(x: 5, y: 0))
-        #expect(zooms.steps.allSatisfy { $0.scale.isFinite && $0.scale > 0 })
-    }
-
-    /// A third finger pauses the zoom; once it lifts, zooming resumes from
-    /// where the pair then is, without a jump.
-    @MainActor @Test func aThirdFingerPausesTheZoom() {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300), CGPoint(x: 700, y: 560)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.move(1, by: CGPoint(x: -6, y: 0), pan: .began)
-        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -6, y: 0)) }
-        let before = zooms.steps.count
-        #expect(before > 0)
-        hand.land(2)
-        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -6, y: 0)) }
-        #expect(zooms.steps.count == before)
-        hand.lift(2)
-        let paused = separation(hand.fingers.points[0], hand.fingers.points[1])
-        hand.move(1, by: CGPoint(x: -6, y: 0))
-        hand.move(1, by: CGPoint(x: -6, y: 0))
-        #expect(abs(zooms.steps.dropFirst(before).map(\.scale).reduce(1, *)
-                    - separation(hand.fingers.points[0], hand.fingers.points[1]) / paused) < 1e-9)
-    }
-
-    /// A lifted finger or an external cancellation ends the zoom for good.
-    @MainActor @Test(arguments: [true, false])
-    func theZoomEndsWithItsPair(_ cancelled: Bool) {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        let zooms = ZoomSteps(hand.view)
-        hand.land(0); hand.land(1)
-        hand.move(1, by: CGPoint(x: -6, y: 0), pan: .began)
-        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -6, y: 0)) }
-        let count = zooms.steps.count
-        if cancelled { hand.view.cancelInput() } else { hand.lift(1) }
-        for _ in 0..<3 { hand.move(0, by: CGPoint(x: 6, y: 2), pinch: .changed) }
-        #expect(zooms.steps.count == count)
-    }
-}
 
 @Suite("Deferred long press")
 struct DeferredLongPressTests {
@@ -163,21 +39,27 @@ struct DeferredLongPressTests {
     }
 
     /// A second finger landing while the long press is only armed cancels it
-    /// with nothing sent, and the pair can zoom: the delayed asymmetric pinch.
-    @MainActor @Test func aSecondFingerBeforeTheMovementMakesAPairWithoutAClick() {
+    /// with nothing sent, and the pair is UIKit's: its pinch zooms (the delayed
+    /// asymmetric pinch) or its pan scrolls. Neither ever clicks.
+    @MainActor @Test(arguments: [true, false])
+    func aSecondFingerBeforeTheMovementMakesAPairWithoutAClick(_ pinch: Bool) {
         let hand = armed()
-        let zooms = ZoomSteps(hand.view)
         hand.land(1)
         #expect(hand.mayBegin(hand.view.pinchRecognizer))
-        hand.move(1, by: CGPoint(x: -4, y: 0), pan: .began)
-        for _ in 0..<6 { hand.move(1, by: CGPoint(x: -4, y: 0)) }
+        if pinch {
+            hand.pinchDown()
+            for step in 0..<7 { hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: step == 0 ? .began : .changed) }
+        } else {
+            hand.move([0, 1], by: CGPoint(x: 0, y: 12), pan: .began)
+            for _ in 0..<6 { hand.move([0, 1], by: CGPoint(x: 0, y: 4)) }
+        }
         hand.sendHold(.changed)
         hand.lift(0); hand.lift(1)
         hand.sendHold(.ended)
-        hand.report(.ended)
-        #expect(!zooms.steps.isEmpty)
-        #expect(hand.presses.isEmpty && clicks(hand) == 0 && hand.wheels.isEmpty)
-        #expect(hand.releases == 0 && hand.pointerReleases == 1)                      // the zoom's takeover barrier only
+        if pinch { hand.sendPinch(.ended) } else { hand.report(.ended) }
+        #expect(pinch ? !hand.zooms.isEmpty && hand.wheels.isEmpty : hand.zooms.isEmpty && !hand.wheels.isEmpty)
+        #expect(hand.presses.isEmpty && clicks(hand) == 0 && hand.relatives.isEmpty)
+        #expect(hand.releases == 0 && hand.pointerReleases == (pinch ? 1 : 0))        // the zoom's takeover barrier only
     }
 
     /// Once the movement has pressed, a second finger is ignored: no pinch,
@@ -328,9 +210,9 @@ struct TouchDragIndicatorTests {
         for _ in 0..<4 { pair.move([0, 1], by: CGPoint(x: 0, y: 10)); watch() }
         pair.lift(0); pair.lift(1); pair.report(.ended); watch()
         let pinch = Hand(trackpad: true, [CGPoint(x: 300, y: 200), CGPoint(x: 520, y: 200)], view: hand.view)
-        pinch.land(0); pinch.land(1)
-        pinch.move(1, by: CGPoint(x: -6, y: 0), pan: .began)
-        for _ in 0..<4 { pinch.move(1, by: CGPoint(x: -6, y: 0)); watch() }
+        pinch.land(0); pinch.land(1); pinch.pinchDown()
+        for step in 0..<5 { pinch.move(1, by: CGPoint(x: -6, y: 0), pan: nil, pinch: step == 0 ? .began : .changed); watch() }
+        #expect(!pinch.zooms.isEmpty)
         #expect(!shown)
     }
 

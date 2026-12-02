@@ -149,15 +149,20 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// - `committed`: the one finger owns the sequence until every finger lifts:
     ///   it moved the pointer past the window, pressed in Direct mode or holds a
     ///   long-press drag. Other fingers are ignored; only the first one is the pointer.
-    /// - `undecided`, `scroll`, `zoom`: a pair. It does nothing until
-    ///   `TwoFingerArbiter` classifies it as remote scroll or local zoom, and
-    ///   then keeps that owner.
+    /// - `pair`: a second finger landed on an uncommitted sequence. Nothing
+    ///   reaches the Mac until UIKit recognizes the pair's pinch or its pan.
+    /// - `scroll`, `zoom`: UIKit recognized the pair's pan (remote scroll) or
+    ///   its pinch (local zoom) first; the pair keeps that owner.
     /// - `spent`: a finger of the pair or the pointer's finger lifted, or input
     ///   was cancelled. Nothing happens until every finger has lifted.
-    private enum TouchOwner: Equatable { case none, pointer, armed, committed, undecided(TwoFingerArbiter), scroll, zoom, spent }
+    private enum TouchOwner: Equatable { case none, pointer, armed, committed, pair, scroll, zoom, spent }
     private var owner = TouchOwner.none { didSet { updateTouchDrag() } }
-    private var pairUndecided: Bool { if case .undecided = owner { true } else { false } }
     private var singleFinger: Bool { owner == .none || owner == .pointer || owner == .armed || owner == .committed }
+    /// The pinch may act on any sequence that no single finger has committed:
+    /// nothing yet, an uncommitted or armed finger, or a pair. A committed
+    /// pointer or drag, a scroll and a spent sequence keep their owner. Both
+    /// its recognition and its callback use this rule.
+    private var pinchAdmissible: Bool { owner == .none || owner == .pointer || owner == .armed || owner == .pair }
     /// The long press may act only on a single finger that owns nothing yet: no
     /// committed or armed sequence, held button, held-back Direct press, or
     /// press a handover revoked. Both its recognition and its callback use this
@@ -170,8 +175,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// view keep them until the sequence ends), when the first one landed, the
     /// pair's two touches, whether a touch stopped momentum, whether the pan saw
     /// every finger lift, the pointer finger's last sample, how many touches
-    /// the pan reported last, the pair's positions at the last zoom step, and
-    /// whether a pointer handover revoked its press.
+    /// the pan and the pinch reported last, and whether a pointer handover
+    /// revoked its press.
     @MainActor private struct TouchSequence {
         var touches: [UITouch] = []
         var start: TimeInterval?
@@ -182,7 +187,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         /// it, that touch's timestamp: always taken from one and the same sample.
         var pointer: (location: CGPoint, time: TimeInterval?)?
         var panTouches = 0
-        var zoomed: (CGPoint, CGPoint)?
+        var pinchTouches = 0
         /// A handover released or cancelled the press this sequence held, held
         /// back or armed: until every finger lifts it never presses again.
         var pressRevoked = false
@@ -194,8 +199,6 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// once neither is and every finger has lifted.
     private var panActive = false
     private var pinchActive = false
-    /// Pair travel while unclassified, scrolled once it is classified as a scroll.
-    private var unclassifiedScroll = CGPoint.zero
     /// A Direct one-finger press held back while a second finger may still land.
     private var pendingPress: CGPoint?
     /// A second finger landing this soon after the first makes a two-finger
@@ -293,11 +296,11 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// gesture uses it alone, so the gesture keeps its owner.
     private func releaseTouchInput() { resetPointerState(); emit(.pointerRelease) }
     /// The local pointer and touch state that a release ends.
-    private func resetPointerState() { dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero; tapClicks = 0 }
+    private func resetPointerState() { dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; tapClicks = 0 }
     private func endTouchOwnership() { if sequence.live > 0 { owner = .spent } else { resetSequence() } }
     private func resetSequence(start: TimeInterval? = nil) {
         sequence = TouchSequence(start: start)
-        owner = .none; pendingPress = nil; unclassifiedScroll = .zero
+        owner = .none; pendingPress = nil
     }
     /// Pointer-lock handover (toolbar-driven hide/show): the pointer changes owner, so local
     /// drag/button state is dropped and remotely held buttons are released. Physically held keys
@@ -315,7 +318,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     func cancelPointer() {
         if dragging || owner == .armed || pendingPress != nil { sequence.pressRevoked = true }
         if owner == .armed { owner = .committed }
-        dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; unclassifiedScroll = .zero; emit(.pointerRelease)
+        dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; emit(.pointerRelease)
     }
 
     override init(frame: CGRect) {
@@ -372,33 +375,37 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         return resigned
     }
 
-    /// Local pan keeps the first recognizer as owner. Otherwise the pinch only
-    /// follows a pair: it joins the pair's arbitration, or adopts the zoom the
-    /// pan already chose. A pair whose touches the view follows zooms from
-    /// their own positions (`zoomPair`), from whichever recognizer reports, so
-    /// it never waits for the pinch to begin. A pair taken from the pinch's own
-    /// touches zooms from the pinch's scale, while both fingers and no third
-    /// are down: the scale reported at `.began` is UIKit's recognition travel
-    /// and is dropped, and after that it accumulates until the pair is classified.
+    /// Local pan keeps the first recognizer as owner. Otherwise UIKit's own
+    /// recognition decides too: a pinch it recognizes before the pan, on a
+    /// sequence that no single finger has committed, takes the fingers from
+    /// the Mac and zooms locally by the pinch's own scale about its centroid.
+    /// The scale reported at `.began` is UIKit's recognition travel and is
+    /// dropped. While the pinch does not follow just the pair (a third finger
+    /// is down, or a finger has just joined or left), nothing is applied and
+    /// the next step starts afresh, so the zoom never jumps.
     @objc private func pinchChanged(_ g: UIPinchGestureRecognizer) {
         pinchActive = g.state == .began || g.state == .changed
         guard !panEnabled else { localPinch(g); return }
         switch g.state {
         case .began:
-            adoptUnreportedPair(g)
-            guard pairUndecided || owner == .zoom else { return }
+            guard pinchAdmissible else { return }
+            // One of the pair's own fingers already lifted: the pair is over.
+            guard !pairBroken(g) else { owner = .spent; return }
+            // Local zoom takes the fingers from the Mac, as a pinch always has.
+            // The owner changes before `emit`, which may re-enter this view (`cancelInput`).
+            owner = .zoom
+            releaseTouchInput()
+            guard owner == .zoom else { return }
+            sequence.pinchTouches = pinchContacts(g)
             pinchCentroid = g.location(in: self)
             g.scale = 1
-            arbitrate(g)
-            zoomPair()
         case .changed:
-            if pairUndecided || owner == .zoom, pairBroken(g) { owner = .spent }
-            arbitrate(g)
+            if owner == .zoom, pairBroken(g) { owner = .spent }
             guard owner == .zoom else { return }
-            guard sequence.pair.isEmpty else { zoomPair(); return }
-            // A third finger moves the pinch's centroid and scale without the
-            // pair doing so: skip its samples and start again from the next one.
-            guard g.numberOfTouches == 2 else { pinchCentroid = nil; g.scale = 1; return }
+            let contacts = pinchContacts(g)
+            let touchesChanged = contacts != sequence.pinchTouches
+            sequence.pinchTouches = contacts
+            guard contacts == 2, !touchesChanged else { pinchCentroid = nil; g.scale = 1; return }
             let point = g.location(in: self)
             onZoom?(g.scale, pinchCentroid ?? point, point)
             pinchCentroid = point
@@ -406,30 +413,10 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         case .ended, .cancelled, .failed:
             pinchCentroid = nil
             g.scale = 1
-            // A followed pair does not need the pinch: a lifted finger or the
-            // end of the sequence ends it.
-            if owner == .zoom || pairUndecided, sequence.pair.isEmpty { owner = .spent }
+            if owner == .zoom { owner = .spent }
             finishSequence()
         default: break
         }
-    }
-    /// The followed pair zooms by how its own two fingers moved since the last
-    /// step: the ratio of their separations, about their midpoints. Each step
-    /// is applied once, whichever recognizer reports it. The first one starts
-    /// where the fingers landed, so the movement that classified the pair is
-    /// kept. While a third finger is down nothing is applied, and the next step
-    /// starts where the pair then is.
-    private func zoomPair() {
-        guard owner == .zoom, sequence.pair.count == 2 else { return }
-        let a = sequence.pair[0].location(in: self), b = sequence.pair[1].location(in: self)
-        let from = sequence.zoomed ?? (a, b)
-        sequence.zoomed = (a, b)
-        guard sequence.live == 2, a != from.0 || b != from.1 else { return }
-        let before = hypot(from.0.x - from.1.x, from.0.y - from.1.y), after = hypot(a.x - b.x, a.y - b.y)
-        // Fingers almost on top of each other give no usable scale.
-        guard before >= 1, after >= 1, before.isFinite, after.isFinite else { return }
-        onZoom?(after / before, CGPoint(x: (from.0.x + from.1.x) / 2, y: (from.0.y + from.1.y) / 2),
-                CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2))
     }
     private func localPinch(_ g: UIPinchGestureRecognizer) {
         switch g.state {
@@ -520,20 +507,17 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         switch owner {
         case .none, .pointer, .armed, .committed:
             pointerMoved(g, delta, finished: finished)
-        case .undecided, .scroll, .zoom:
+        case .pair, .scroll:
             if finished || pairBroken(g) {
                 if owner == .scroll { endScroll(.touch, cancelled: finished && g.state != .ended) }
                 owner = .spent
             } else {
+                // UIKit recognized the pair's pan, not its pinch: the pair scrolls.
                 // The began translation is recognition travel and is never scrolled.
-                if g.state == .changed, g.numberOfTouches == 2, !touchesChanged {
-                    if owner == .scroll { scroll(delta, from: .touch) }
-                    if pairUndecided { unclassifiedScroll.x += delta.x; unclassifiedScroll.y += delta.y }
-                }
-                arbitrate(g)
-                zoomPair()
+                owner = .scroll
+                if g.state == .changed, g.numberOfTouches == 2, !touchesChanged { scroll(delta, from: .touch) }
             }
-        case .spent: break
+        case .zoom, .spent: break
         }
         if finished {
             // Only the single finger can hold a button at the end; a pair ends
@@ -596,49 +580,27 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         releaseTouchInput()
     }
     /// A second finger landed on an uncommitted sequence: whatever the first one
-    /// started ends without a click, and the pair does nothing until it is
-    /// classified. Each finger is followed by its own touch.
+    /// started ends without a click, and the pair does nothing until UIKit
+    /// recognizes its pinch or its pan. Each finger is followed by its own touch.
     private func pairLanded(_ a: UITouch, _ b: UITouch) {
         pendingPress = nil
-        unclassifiedScroll = .zero
         sequence.pair = [a, b]
-        owner = .undecided(TwoFingerArbiter(a.location(in: self), b.location(in: self)))
+        owner = .pair
     }
-    /// A pair whose landing the delegate never saw is taken from the
-    /// recognizer's two touches, under the same rule: only an uncommitted sequence.
+    /// A pair whose landing the delegate never saw is taken from the pan's two
+    /// touches, under the same rule: only an uncommitted sequence.
     private func adoptUnreportedPair(_ g: UIGestureRecognizer) {
-        guard owner == .none || owner == .pointer, sequence.pair.isEmpty, sequence.live < 2, let p = pairPoints(g) else { return }
+        guard owner == .none || owner == .pointer, sequence.pair.isEmpty, sequence.live < 2, g.numberOfTouches == 2 else { return }
         pendingPress = nil
-        unclassifiedScroll = .zero
-        owner = .undecided(TwoFingerArbiter(p.0, p.1))
-    }
-    private func pairPoints(_ g: UIGestureRecognizer) -> (CGPoint, CGPoint)? {
-        if sequence.pair.count == 2 { return (sequence.pair[0].location(in: self), sequence.pair[1].location(in: self)) }
-        return g.numberOfTouches == 2 ? (g.location(ofTouch: 0, in: self), g.location(ofTouch: 1, in: self)) : nil
+        owner = .pair
     }
     /// One of the pair's fingers lifted.
     private func pairBroken(_ g: UIGestureRecognizer) -> Bool {
         g.numberOfTouches < 2 || sequence.pair.contains { $0.hasLifted }
     }
-    /// Once classified, the pair keeps its owner until it is spent. Owners
-    /// change before `emit`, which may re-enter this view (`cancelInput`).
-    private func arbitrate(_ g: UIGestureRecognizer) {
-        guard case .undecided(let pair) = owner, !pairBroken(g), let p = pairPoints(g),
-              let decision = pair.decide(p.0, p.1) else { return }
-        let travel = unclassifiedScroll
-        unclassifiedScroll = .zero
-        switch decision {
-        case .scroll:
-            owner = .scroll
-            scroll(travel, from: .touch)
-        case .zoom:
-            // Local zoom takes the fingers from the Mac, as a pinch always has.
-            owner = .zoom
-            let focal = pinchCentroid
-            releaseTouchInput()
-            if owner == .zoom { pinchCentroid = focal; sequence.zoomed = (pair.a, pair.b) }
-        }
-    }
+    /// The fingers on the pinch: UIKit's pinch may follow only two of them,
+    /// while the sequence counts every direct finger that landed and has not lifted.
+    private func pinchContacts(_ g: UIGestureRecognizer) -> Int { max(g.numberOfTouches, sequence.live) }
     /// Once neither recognizer follows the sequence and every finger has
     /// lifted, the next finger starts afresh. A recognizer that stopped while
     /// fingers are still down leaves the sequence spent until they lift.
@@ -714,11 +676,13 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         guard window?.windowScene?.pointerLockState?.isLocked != true else { return }
         emit(.absolute(g.location(in: self)))
     }
-    /// Outside local pan, the pan and the pinch follow the same two fingers,
-    /// so that their arbitration, not recognition order, decides the owner.
+    /// The pan and the pinch never recognize together: whichever UIKit
+    /// recognizes first owns the fingers. The long press follows the pan's
+    /// finger, and outside local pan it does not keep a pinch from being
+    /// recognized, so a second finger can still pinch over an armed long press.
     func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool {
         (a === motion && b === hold) || (a === hold && b === motion)
-            || (!panEnabled && ((a === motion && b === pinch) || (a === pinch && b === motion)))
+            || (!panEnabled && ((a === hold && b === pinch) || (a === pinch && b === hold)))
     }
     /// Every direct finger that lands joins the sequence and stops scroll
     /// momentum; the first one after every finger lifted starts a new sequence.
@@ -739,12 +703,12 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         // An armed long press has sent nothing yet, so the pair takes over cleanly.
         if let first, sequence.live == 2, owner == .none || owner == .pointer || owner == .armed { pairLanded(first, touch) }
     }
-    /// Outside local pan the pinch may begin only for a pair, and the long press
-    /// only on a single uncommitted finger: a pointer that owns its sequence is
-    /// never taken over, and a pending long press never blocks a pinch.
+    /// Outside local pan the pinch may begin on any sequence that no single
+    /// finger has committed, and the long press only on a single uncommitted
+    /// finger: a pointer that owns its sequence is never taken over.
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard !panEnabled else { return super.gestureRecognizerShouldBegin(g) }
-        if g === pinch { return pairUndecided || owner == .zoom }
+        if g === pinch { return pinchAdmissible }
         if g === hold { return longPressAdmissible }
         return super.gestureRecognizerShouldBegin(g)
     }

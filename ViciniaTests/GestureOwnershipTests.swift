@@ -262,7 +262,7 @@ struct FingerTransitionTests {
         #expect(!hand.mayBegin(hand.view.longPressRecognizer))
         #expect(hand.mayBegin(hand.view.pinchRecognizer))
         hand.pinchDown()
-        for step in 0..<6 { hand.move(1, by: CGPoint(x: -4, y: 0), pinch: step == 0 ? .began : .changed) }
+        for step in 0..<6 { hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: step == 0 ? .began : .changed) }
         #expect(!hand.zooms.isEmpty)
         #expect(hand.presses.isEmpty && hand.wheels.isEmpty)
     }
@@ -317,9 +317,8 @@ struct FingerTransitionTests {
         #expect(hand.since(mark).inputs.isEmpty)
     }
 
-    /// A third finger does not join the pair: the pair is classified by its own
-    /// two fingers, its output pauses while the third is down and resumes
-    /// without a jump when it lifts.
+    /// A third finger does not join the pair: the pair's scroll pauses while
+    /// the third is down and resumes without a jump when it lifts.
     @MainActor @Test func aThirdFingerNeitherClassifiesNorJumps() {
         let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 420, y: 300), CGPoint(x: 700, y: 560)])
         hand.land(0); hand.land(1); hand.land(2)
@@ -336,70 +335,19 @@ struct FingerTransitionTests {
 
 @Suite("Asymmetric pinch")
 struct AsymmetricPinchTests {
-    /// Fingers start `s0` apart along x; the second moves `d` at `angle` degrees
-    /// from the line between them, the first by `share` of that along `anchor` degrees.
-    private func decide(s0: CGFloat = 120, angle: Double, d: CGFloat, share: CGFloat = 0, anchor: Double = 0) -> TwoFingerArbiter.Decision? {
-        let a0 = CGPoint(x: 0, y: 0), b0 = CGPoint(x: s0, y: 0)
-        let b1 = CGPoint(x: b0.x + d * cos(angle * .pi / 180), y: d * sin(angle * .pi / 180))
-        let a1 = CGPoint(x: share * d * cos(anchor * .pi / 180), y: share * d * sin(anchor * .pi / 180))
-        return TwoFingerArbiter(a0, b0).decide(a1, b1)
-    }
-
-    @Test func aStillFingerAndAMovingOneArePinches() {
-        #expect(decide(angle: 0, d: 10) == .zoom)                          // outwards
-        #expect(decide(angle: 180, d: 10) == .zoom)                        // inwards
-        #expect(decide(angle: 65, d: 20) == .zoom)                         // oblique, outwards
-        #expect(decide(s0: 60, angle: 125, d: 16.5) == .zoom)              // oblique, inwards, close fingers
-    }
-
-    @Test func aSlightlyMovingAnchorIsStillAPinch() {
-        #expect(decide(angle: 35, d: 14, share: 0.25, anchor: 35) == .zoom)      // rolls along with the other
-        #expect(decide(angle: 0, d: 12, share: 0.25) == .zoom)
-        #expect(decide(angle: 180, d: 12, share: 0.3, anchor: 0) == .zoom)       // closes towards the other
-    }
-
-    @Test func fingersTravellingTogetherScroll() {
-        #expect(decide(angle: 0, d: 12, share: 0.4) == .scroll)                  // one lags behind
-        #expect(decide(angle: 90, d: 12, share: 0.9, anchor: 90) == .scroll)
-        #expect(decide(angle: 45, d: 12, share: 1, anchor: 45) == .scroll)
-    }
-
-    /// One finger circling a still one changes neither the separation nor
-    /// moves both fingers: nothing is decided yet.
-    @Test func oneFingerCirclingAStillOneIsUndecided() {
-        #expect(decide(angle: 90, d: 20) == nil)
-    }
-
-    /// Whichever recognizer reports first, an asymmetric pinch zooms, the Mac
-    /// sees one takeover release and no scroll.
+    /// One finger still, the other moving: once UIKit recognizes the pinch, it
+    /// zooms, the Mac sees one takeover release and no scroll.
     @MainActor @Test(arguments: [true, false])
-    func anAsymmetricPinchZoomsWithOneRelease(_ pinchFirst: Bool) {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
+    func anAsymmetricPinchZoomsWithOneRelease(_ trackpad: Bool) {
+        let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
         hand.land(0)
         hand.clock.now += 0.2
         hand.land(1)
         hand.pinchDown()
-        for step in 0..<10 {
-            let early: UIGestureRecognizer.State? = step == 0 ? .began : .changed
-            let late: UIGestureRecognizer.State? = step < 3 ? nil : step == 3 ? .began : .changed
-            hand.move(1, by: CGPoint(x: -4, y: 0), pan: pinchFirst ? late : early, pinch: pinchFirst ? early : late)
-        }
-        #expect(!hand.zooms.isEmpty)
+        for step in 0..<10 { hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: step == 0 ? .began : .changed) }
+        #expect(hand.zooms.count == 9)
         #expect(hand.releases == 0 && hand.pointerReleases == 1)
-        #expect(hand.wheels.isEmpty)
-    }
-
-    /// The movement gathered while the pair was still undecided, from where the
-    /// fingers landed, is applied in full once it is classified.
-    @MainActor @Test func movementGatheredWhileUndecidedIsApplied() {
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
-        hand.land(0); hand.land(1)                                                    // separation 220
-        hand.pinchDown()
-        hand.move(1, by: CGPoint(x: -2, y: 0), pan: nil, pinch: .began)
-        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -2, y: 0), pan: nil, pinch: .changed) }
-        #expect(hand.zooms.count == 1 && abs(hand.zooms[0] - 212.0 / 220) < 1e-9)
-        hand.move(1, by: CGPoint(x: -2, y: 0), pan: nil, pinch: .changed)
-        #expect(abs(hand.zooms.reduce(1, *) - 210.0 / 220) < 1e-9)
+        #expect(hand.wheels.isEmpty && hand.presses.isEmpty)
     }
 
     /// A zoom needs both of the pair's fingers: once one lifts, the pinch's
@@ -420,12 +368,13 @@ struct AsymmetricPinchTests {
 
 @Suite("Gesture lifecycle")
 struct GestureLifecycleTests {
+    /// A pair whose pinch UIKit recognized, which zooms.
     @MainActor private func zoomingPair(trackpad: Bool = true) -> Hand {
         let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300), CGPoint(x: 100, y: 100)])
         hand.land(0); hand.land(1)
         hand.pinchDown()
-        hand.move(1, by: CGPoint(x: -6, y: 0), pan: .began, pinch: .began)
-        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -6, y: 0), pinch: .changed) }
+        hand.move(1, by: CGPoint(x: -6, y: 0), pan: nil, pinch: .began)
+        for _ in 0..<3 { hand.move(1, by: CGPoint(x: -6, y: 0), pan: nil, pinch: .changed) }
         #expect(!hand.zooms.isEmpty)
         return hand
     }
@@ -623,8 +572,8 @@ struct HeldKeysAcrossTouchesTests {
         #expect(keys(hand.inputs) == ["97↓", "97↑"])
     }
 
-    /// A pair classified as a local zoom, and a pinch in local-pan mode, take
-    /// the fingers from the Mac but leave the held keys down.
+    /// A pinch that zooms locally, in local-pan mode or not, takes the fingers
+    /// from the Mac but leaves the held keys down.
     @MainActor @Test(arguments: ["zoom", "local pan"])
     func aLocalZoomKeepsCommandHeld(_ how: String) {
         let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)])
@@ -633,14 +582,9 @@ struct HeldKeysAcrossTouchesTests {
         hand.view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
         hand.land(0)
         hand.land(1)
-        if how == "zoom" {
-            hand.move(1, by: CGPoint(x: -4, y: 0), pan: .began)
-            for _ in 0..<8 { hand.move(1, by: CGPoint(x: -4, y: 0)) }
-        } else {
-            hand.pinchDown()
-            hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .began)
-            hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .changed)
-        }
+        hand.pinchDown()
+        hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .began)
+        hand.move(1, by: CGPoint(x: -4, y: 0), pan: nil, pinch: .changed)
         #expect(!hand.zooms.isEmpty)
         #expect(hand.since(mark).releases == 0 && hand.since(mark).pointerReleases == 1)
         #expect(keys(hand.inputs) == ["65515↓"])

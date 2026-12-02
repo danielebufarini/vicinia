@@ -99,37 +99,6 @@ struct ScrollVelocityTests {
     }
 }
 
-@Suite("Two-finger classification")
-struct TwoFingerArbiterTests {
-    private let a = CGPoint(x: 300, y: 200), b = CGPoint(x: 420, y: 200)                 // 120 apart
-    private func moved(_ p: CGPoint, _ dx: CGFloat, _ dy: CGFloat) -> CGPoint { CGPoint(x: p.x + dx, y: p.y + dy) }
-
-    @Test func nothingIsDecidedBeforeTheDecisionDistance() {
-        let pair = TwoFingerArbiter(a, b)
-        #expect(pair.decide(moved(a, 0, 7.9), moved(b, 0, 7.9)) == nil)                   // travel 7.9
-        #expect(pair.decide(moved(a, -3.9, 0), moved(b, 3.9, 0)) == nil)                  // spread 7.8
-    }
-
-    @Test func travelWithIncidentalSeparationIsAScroll() {
-        let pair = TwoFingerArbiter(a, b)
-        #expect(pair.decide(moved(a, 0, 12), moved(b, 5, 12)) == .scroll)               // travel 12.3, spread 5
-        #expect(pair.decide(moved(a, -8, 0), moved(b, -8, 0)) == .scroll)                // horizontal
-        #expect(pair.decide(moved(a, 6, 6), moved(b, 6, 6)) == .scroll)                  // diagonal
-    }
-
-    @Test func spreadingOrClosingFingersAreAPinch() {
-        let pair = TwoFingerArbiter(a, b)
-        #expect(pair.decide(moved(a, -4, 0), moved(b, 4, 0)) == .zoom)                   // both outwards
-        #expect(pair.decide(a, moved(b, -10, 0)) == .zoom)                               // one towards the other
-        #expect(pair.decide(a, moved(b, 10, 10)) == .zoom)                               // one at 45°
-    }
-
-    /// Fingers that spread a little while both travel the same way scroll.
-    @Test func aTieIsAScroll() {
-        #expect(TwoFingerArbiter(a, b).decide(moved(a, -5, 10), moved(b, 5, 10)) == .scroll)
-    }
-}
-
 @Suite("Momentum wire form")
 struct MomentumWireTests {
     private let geometry = DesktopGeometry(logical: CGRect(x: 10, y: 20, width: 100, height: 50),
@@ -424,9 +393,9 @@ struct TwoFingerOwnershipTests {
         return (view, InputRecord(view), fingers, pan, pinch, uptime)
     }
 
-    /// Both recognizers follow the pinch; the pan's jitter never scrolls the
-    /// Mac, the takeover barrier is sent once, and the finger left after the
-    /// pinch is not the pointer.
+    /// UIKit recognized the pinch. Even if pan samples arrived as well, their
+    /// jitter never scrolls the Mac, the takeover barrier is sent once, and the
+    /// finger left after the pinch is not the pointer.
     @MainActor @Test func aGenuinePinchZoomsAndNeverScrollsTheMac() {
         let (view, record, fingers, pan, pinch, _) = rig(trackpad: false)
         var zooms: [CGFloat] = []
@@ -441,7 +410,7 @@ struct TwoFingerOwnershipTests {
         pinch.send(to: view, .ended)
         pan.send(to: view, .changed, CGPoint(x: 15, y: 15))
         pan.send(to: view, .ended, touches: 0)
-        #expect(!zooms.isEmpty && abs(zooms.reduce(1, *) - 156.0 / 120) < 1e-9)     // from where the fingers landed
+        #expect(!zooms.isEmpty && abs(zooms.reduce(1, *) - 156.0 / 126) < 1e-9)     // from where UIKit recognized it
         #expect(record.events == ["pointerRelease"])
     }
 
@@ -451,7 +420,7 @@ struct TwoFingerOwnershipTests {
         view.onZoom = { _, _, _ in zooms += 1 }
         land(view, fingers, 0); land(view, fingers, 1); pinch.touchDown()
         pan.send(to: view, .began, CGPoint(x: 0, y: 4))
-        pan.send(to: view, .changed, CGPoint(x: 0, y: 6))                                 // classified: a scroll
+        pan.send(to: view, .changed, CGPoint(x: 0, y: 6))                                 // the pan took the pair: a scroll
         pinch.send(to: view, .began)
         for _ in 0..<5 {
             fingers.points[1].x += 10
@@ -469,16 +438,17 @@ struct TwoFingerOwnershipTests {
         view.onZoom = { _, _, to in focal.append(to) }
         land(view, fingers, 0); land(view, fingers, 1); pinch.touchDown()
         fingers.points[0].x -= 5; fingers.points[1].x += 5
-        pinch.send(to: view, .began)                                                      // classified: a pinch
+        pinch.send(to: view, .began)                                                      // UIKit recognized a pinch
         for _ in 0..<5 {
             pan.send(to: view, .changed, CGPoint(x: 0, y: 20))
             pinch.send(to: view, .changed)
         }
         #expect(record.events == ["pointerRelease"])
-        #expect(focal.count == 6 && focal.last == CGPoint(x: 360, y: 400))                // the classifying spread, then each step
+        #expect(focal.count == 5 && focal.last == CGPoint(x: 360, y: 400))                // each step after recognition
     }
 
-    /// Local pan keeps the first recognizer as owner and zooms at once.
+    /// Local pan keeps the first recognizer as owner and zooms at once; the
+    /// pan and the pinch never recognize together, in local pan or not.
     @MainActor @Test func localPanModeKeepsItsOwnership() {
         let (view, record, fingers, pan, pinch, _) = rig()
         view.panEnabled = true
@@ -493,7 +463,7 @@ struct TwoFingerOwnershipTests {
         #expect(zooms == 1 && pans == 1)
         #expect(record.events == ["release", "pointerRelease"])                     // the mode switch, then the pinch's takeover
         view.panEnabled = false
-        #expect(view.gestureRecognizer(view.panRecognizer, shouldRecognizeSimultaneouslyWith: view.pinchRecognizer))
+        #expect(!view.gestureRecognizer(view.panRecognizer, shouldRecognizeSimultaneouslyWith: view.pinchRecognizer))
     }
 
     /// Once the window for a second finger has passed, a Direct drag presses

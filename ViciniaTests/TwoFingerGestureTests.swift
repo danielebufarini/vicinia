@@ -134,21 +134,22 @@ struct TwoFingerGestureTests {
         return (view, record, fingers, pan)
     }
 
-    /// Two fingers that drift slightly apart while they travel scroll the Mac;
-    /// the local view never zooms, even though the pinch recognizer reports first.
-    @MainActor @Test func incidentalSeparationDuringScrollNeverZooms() {
+    /// Two fingers that drift slightly apart while they travel scroll the Mac
+    /// once UIKit has recognized their pan: the pinch may no longer begin, so
+    /// the local view never zooms.
+    @MainActor @Test func incidentalSeparationDuringAPannedScrollNeverZooms() {
         let (view, record, fingers, pan) = pair()
         var zooms = 0
         view.onZoom = { _, _, _ in zooms += 1 }
         let pinch = FingerPinchSample(); pinch.fingers = fingers
         land(view, fingers, 0); land(view, fingers, 1); pinch.touchDown()
-        fingers.points[1].x += 3
-        pinch.send(to: view, .began)
         for step in 0..<8 {
             fingers.points[1].x += 0.5
             pan.send(to: view, step == 0 ? .began : .changed, CGPoint(x: 0, y: 4))
-            pinch.send(to: view, .changed)
         }
+        #expect(!view.gestureRecognizerShouldBegin(view.pinchRecognizer))
+        pinch.send(to: view, .began)
+        pinch.send(to: view, .changed)
         #expect(zooms == 0)
         let scrolls = record.events.filter { $0.hasPrefix("wheel") }
         #expect(scrolls.first == "wheel began 0.0,4.0")

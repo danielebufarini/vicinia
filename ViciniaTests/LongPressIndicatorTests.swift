@@ -68,7 +68,7 @@ struct LongPressIndicatorTests {
         #expect(hand.inputs.contains { if case .wheel(_, .momentum, _) = $0 { true } else { false } })
         let pinch = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300), CGPoint(x: 520, y: 300)], view: hand.view)
         pinch.land(0); pinch.land(1); pinch.pinchDown()
-        for step in 0..<6 { pinch.move(1, by: CGPoint(x: -6, y: 0), pinch: step == 0 ? .began : .changed) }
+        for step in 0..<6 { pinch.move(1, by: CGPoint(x: -6, y: 0), pan: nil, pinch: step == 0 ? .began : .changed) }
         #expect(!pinch.zooms.isEmpty)
         #expect(states() == drag)
     }

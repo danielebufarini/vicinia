@@ -1,5 +1,5 @@
-// Vicinia — the gesture side of continuous scrolling: release velocity,
-// inertia after release, and telling a two-finger scroll from a pinch.
+// Vicinia — the gesture side of continuous scrolling: release velocity and
+// inertia after release.
 // SPDX-License-Identifier: MIT
 import Foundation
 
@@ -75,46 +75,5 @@ struct ScrollMomentum {
         let decay = CGFloat(exp(-elapsed / Self.timeConstant))
         velocity = CGPoint(x: velocity.x * decay, y: velocity.y * decay)
         return step
-    }
-}
-
-/// Tells a two-finger scroll from a pinch by what each finger did since both
-/// touched. Nothing is decided until the midpoint has travelled, or the
-/// separation has changed, by `decisionDistance`.
-///
-/// A scroll moves both fingers the same way. The travel they share is how far
-/// the slower finger went along the faster one's direction: none when one
-/// finger is held still or the fingers move apart.
-/// - It is a pinch when the separation changed by more than `zoomDominance`
-///   times the shared travel, and by at least `minimumSpreadShare` of the
-///   faster finger's travel.
-/// - Otherwise it is a scroll, unless only the second condition fails, as for
-///   one finger circling a still one; then nothing is decided yet.
-///
-/// Following each finger, rather than only the midpoint and separation, lets
-/// a pinch with one finger held still read as a pinch even when the other
-/// approaches at an angle or the still one rolls slightly. Two fingers that
-/// travel together still scroll, even with one lagging by up to a third.
-struct TwoFingerArbiter: Equatable {
-    enum Decision { case scroll, zoom }
-    /// View points.
-    static let decisionDistance: CGFloat = 8
-    static let zoomDominance: CGFloat = 2
-    static let minimumSpreadShare: CGFloat = 1.0 / 3
-
-    let a: CGPoint
-    let b: CGPoint
-
-    init(_ a: CGPoint, _ b: CGPoint) { self.a = a; self.b = b }
-
-    func decide(_ a: CGPoint, _ b: CGPoint) -> Decision? {
-        let da = CGPoint(x: a.x - self.a.x, y: a.y - self.a.y), db = CGPoint(x: b.x - self.b.x, y: b.y - self.b.y)
-        let travel = hypot((da.x + db.x) / 2, (da.y + db.y) / 2)
-        let spread = abs(hypot(a.x - b.x, a.y - b.y) - hypot(self.a.x - self.b.x, self.a.y - self.b.y))
-        guard max(travel, spread) >= Self.decisionDistance else { return nil }
-        let faster = max(hypot(da.x, da.y), hypot(db.x, db.y))
-        let shared = max(0, da.x * db.x + da.y * db.y) / faster
-        guard spread > shared * Self.zoomDominance else { return .scroll }
-        return spread >= faster * Self.minimumSpreadShare ? .zoom : nil
     }
 }

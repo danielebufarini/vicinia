@@ -423,11 +423,17 @@ final class SessionMenuControl: SessionToolbarControl {
         let pan = UIAction(title: String(localized: "Local pan (one finger)"), state: c.panEnabled ? .on : .off) { [weak c] _ in
             used(); c?.panEnabled.toggle()
         }
+        // Choosing a mode, even the current one, gives one-finger input back to
+        // the Mac: local pan turns off.
         let input = UIMenu(title: String(localized: "Input"),
                            subtitle: c.trackpad ? String(localized: "Trackpad") : String(localized: "Direct"),
                            options: .singleSelection, children: [
-            UIAction(title: String(localized: "Trackpad"), state: c.trackpad ? .on : .off) { [weak c] _ in used(); c?.trackpad = true },
-            UIAction(title: String(localized: "Direct"), state: c.trackpad ? .off : .on) { [weak c] _ in used(); c?.trackpad = false },
+            UIAction(title: String(localized: "Trackpad"), state: c.trackpad ? .on : .off) { [weak c] _ in
+                used(); c?.panEnabled = false; c?.trackpad = true
+            },
+            UIAction(title: String(localized: "Direct"), state: c.trackpad ? .off : .on) { [weak c] _ in
+                used(); c?.panEnabled = false; c?.trackpad = false
+            },
         ])
         var children: [UIMenuElement] = profiles + [fit, pan, input]
         if state.clipboard {

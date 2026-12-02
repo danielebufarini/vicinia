@@ -1103,6 +1103,106 @@ struct RadialControlsLiveViewTests {
         })
         #expect(controller.keyboardShown && desktop.keyboardShown && desktop.isFirstResponder)
     }
+
+    /// Choosing Trackpad or Direct in the Options menu, even the mode already in
+    /// use, turns local pan off, so one-finger input reaches the Mac again. The
+    /// local zoom and pan stay as they were, and the local pan item still
+    /// toggles. The view's own observers end the current input once for each
+    /// setting that changed: local pan, and the mode when it differs.
+    @Test(arguments: [true, false])
+    func choosingAnInputModeTurnsLocalPanOffAndRestoresRemoteInput(_ chooseTrackpad: Bool) async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = SafeAreaTestWindow(windowScene: scene, frame: CGRect(x: 0, y: 0, width: 912, height: 420),
+                                        safeAreaInsets: UIEdgeInsets(top: 0, left: 68, bottom: 20, right: 68))
+        let timers = ManualSchedule(), controller = SessionController(toolbar: makeRadialToolbar(timers))
+        let host = SessionHostingController(rootView: SessionView(
+            source: SessionSource(id: "radial-input-mode", clipURL: nil),
+            controller: controller,
+            onClose: {},
+            onPointerLockPreference: { _ in }
+        ))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try #require(await settleWindow(window) {
+            controller.toolbar.stage == .established
+                && findViews(SessionMenuControl.self, in: host.view).count == 1
+                && findViews(DesktopView.self, in: host.view).count == 1
+        })
+        let desktop = try #require(findViews(DesktopView.self, in: host.view).first)
+        let menuButton = try #require(findViews(SessionMenuControl.self, in: host.view).first)
+        /// The current menu's item with that title, at the top level or in the Input submenu.
+        func item(_ title: String) throws -> UIAction {
+            let items = try #require(menuButton.menu?.children)
+            let input = items.compactMap { $0 as? UIMenu }.first { $0.title == "Input" }?.children ?? []
+            return try #require((items + input).compactMap { $0 as? UIAction }.first { $0.title == title })
+        }
+        func isRelease(_ input: ViewInput) -> Bool { if case .release = input { true } else { false } }
+
+        let renderer = try #require(controller.renderer)
+        let layout = StripeLayout(rule: .codedStack, stripeCount: 4, canvasWidth: 1600, canvasHeight: 800,
+                                  pictureWidth: 1600, pictureHeight: 200, cropTop: 0, visibleHeight: 200)
+        renderer.shown = DesktopSnapshot(updateSequence: 1, rtpTimestamp: 1, generation: 1, layout: layout,
+                                         stripes: [nil, nil, nil, nil], changedStripes: [], newestSubmitNanos: 0)
+        renderer.viewportPixels = CGRect(x: 0, y: 0, width: 912, height: 420)
+        renderer.zoom = 2
+        var remote: [ViewInput] = []
+        let wired = desktop.onInput
+        desktop.onInput = { event in remote.append(event); wired?(event) }
+        #expect(controller.trackpad && !controller.panEnabled)
+
+        // Local pan, switched on through its own menu item: a finger pans the
+        // zoomed view and a tap does nothing on the Mac.
+        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        try #require(await settleWindow(window) { desktop.panEnabled })
+        remote.removeAll()
+        let pan = PanGestureSample()
+        pan.sampleState = .changed; pan.fingers = 1; pan.delta = CGPoint(x: 30, y: 20)
+        _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
+        let tap = TapSample()
+        tap.point = CGPoint(x: 160, y: 300)
+        tap.send(to: desktop, "tapped:")
+        let zoom = renderer.zoom, panned = renderer.pan
+        #expect(panned != .zero && remote.isEmpty)
+
+        // Choosing an input mode turns local pan off and keeps the viewport.
+        try item(chooseTrackpad ? "Trackpad" : "Direct").performWithSender(nil, target: nil)
+        try #require(await settleWindow(window) { !desktop.panEnabled && desktop.trackpad == chooseTrackpad })
+        #expect(!controller.panEnabled && controller.trackpad == chooseTrackpad)
+        #expect(renderer.zoom == zoom && renderer.pan == panned)
+        #expect(remote.filter(isRelease).count == (chooseTrackpad ? 1 : 2) && remote.allSatisfy(isRelease))
+
+        // A tap clicks and a one-finger stroke reaches the Mac instead of panning the view.
+        remote.removeAll()
+        tap.send(to: desktop, "tapped:")
+        #expect(remote.contains { if case .click = $0 { true } else { false } })
+        remote.removeAll()
+        pan.point = CGPoint(x: 160, y: 300)
+        let finger = FingerSet([pan.point])
+        pan.finger = finger
+        let touch = land(desktop, finger, 0)
+        pan.sampleState = .began; pan.delta = .zero
+        _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
+        pan.sampleState = .changed; pan.point = CGPoint(x: 175, y: 310); pan.delta = CGPoint(x: 15, y: 10)
+        _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
+        pan.sampleState = .ended; pan.delta = .zero
+        _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
+        touch.touchPhase = .ended
+        #expect(renderer.pan == panned)
+        if chooseTrackpad {
+            #expect(remote.contains { if case .relative = $0 { true } else { false } })
+        } else {
+            #expect(remote.contains { if case .button(_, 1, false, _) = $0 { true } else { false } })
+        }
+
+        // The local pan item still toggles local pan on and off, and leaves the mode alone.
+        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        try #require(await settleWindow(window) { desktop.panEnabled })
+        #expect(controller.trackpad == chooseTrackpad)
+        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        try #require(await settleWindow(window) { !desktop.panEnabled })
+        #expect(controller.trackpad == chooseTrackpad && desktop.trackpad == chooseTrackpad)
+    }
 }
 
 /// Four-command radial controls and Mac audio coexistence:
