@@ -8,7 +8,9 @@ mouse or trackpad.
 
 ## Vicinia 2.0 Alpha
 
-This experimental branch introduces remote audio playback, bidirectional clipboard synchronization and more precise scrolling and touch gestures.
+This experimental branch introduces remote audio playback, bidirectional
+clipboard synchronization, more precise scrolling and touch gestures, and
+more coherent desktop updates.
 
 Vicinia 2.0 is under active development. Features and behavior may change before the stable release.
 
@@ -23,10 +25,13 @@ For the current stable version, see the `main` branch.
   movement, and a fallback for connections without precision scrolling support.
 - Scroll momentum, allowing a two-finger flick to continue scrolling after you
   lift your fingers when native precision scrolling is available.
-- Improved local pinch-to-zoom, including gestures where one finger stays still,
-  with zoom anchored to the gesture's focal point.
+- Native pinch-to-zoom recognition, with zoom anchored to the gesture's focal
+  point. Adding a third finger pauses the zoom; lifting it allows zooming
+  to resume without a jump.
 - More consistent switching between pointer movement, scrolling, zooming and
   dragging in Trackpad and Direct input modes.
+- Selecting **Trackpad** or **Direct** turns off one-finger local pan, returning
+  control to the remote Mac without resetting the local view.
 - A high-contrast pointer indicator when preparing a drag in Trackpad mode or
   dragging to move windows, resize them or select text.
 - Pointer acceleration for relative finger movement in virtual Trackpad mode.
@@ -35,12 +40,18 @@ For the current stable version, see the `main` branch.
 - More consistent button handling as touch gestures change or are cancelled.
   When a pointer-lock change releases or cancels a touch's button press, the
   same touch sequence cannot press it again.
+- Consecutive Trackpad long-press drags work at the same pointer position,
+  without requiring an intervening pointer movement.
 - Held physical keyboard modifiers stay active through ordinary touch releases
   and gesture transitions. Losing focus or disconnecting can still release
   held input.
 - The cursor updates independently of incoming desktop frames. When its
   position, image and visibility stay the same, it avoids another redraw
   request.
+- More coherent incremental desktop updates. When the stream provides reliable
+  end-of-update information, Vicinia waits for all the pictures belonging to
+  the update before displaying it together, rather than presenting parts
+  of the same update separately. No additional playback buffer is used.
 
 Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications. File transfers are not yet supported.
 
@@ -56,12 +67,16 @@ The observed HPSS clipboard exchange does not provide a confirmed request/reply 
 - In **Direct** mode, a long press still presses the remote mouse button. Once
   the drag has started, adding a second finger does not turn it into a pinch.
   The drag indicator may also be obscured by your finger.
+- Asymmetric pinch-to-zoom, where one finger remains still, may not work
+  in **Direct** mode. This limitation was also observed in Vicinia 1.1.1.
+  In **Trackpad** mode, place the stationary finger first, or place both fingers
+  together before moving one. Adding a second finger after a pointer gesture
+  has begun may not start a pinch.
 - Some two-finger gestures can still be interpreted as scrolling rather than
-  zooming, or vice versa. A delayed pinch whose center stays perfectly still
-  may occasionally fail to update the zoom.
-- Earlier alpha builds could require ordinary pointer movement between
-  consecutive **Trackpad** long-press window drags. This alpha supports
-  consecutive drags at the same pointer position.
+  zooming, or vice versa.
+- Horizontal stripe artifacts can still occur on the Mac lock screen. The
+  improvements to desktop update coherence do not resolve every lock-screen
+  rendering issue.
 - Physical mouse, physical trackpad and Apple Pencil behavior remain
   unverified for these changes, including pointer-lock transitions with
   external pointing devices.
@@ -173,15 +188,14 @@ in the 2.0 Alpha branch, with further improvements planned.
 - Native precision scrolling and scroll momentum.
 - Refined touch gestures, local zoom and drag feedback.
 - Touch Trackpad pointer acceleration and improved button and modifier handling.
+- More coherent desktop updates and frame pacing improvements.
+- Native pinch recognition, third-finger handling and more consistent input-mode
+  switching.
 
 ### Next priorities
 
-- **Frame pacing and ProMotion:** more consistent desktop updates and better
-  use of high-refresh-rate displays.
 - **File transfer:** sending and receiving files, with a transfer shelf.
 - **Drag and drop:** moving content between your device and the remote Mac.
-
-Frame pacing takes priority over file transfer and drag and drop.
 
 ### Planned features
 

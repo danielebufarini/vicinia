@@ -545,7 +545,10 @@ FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;AR:16/9,5/8;XR:16/9,5/8;
 
 The individual tokens in this string are not fully understood. The bank was
 selected because it produces the required HEVC profile, not on the basis of a
-complete codec negotiation specification.
+complete codec negotiation specification. The `EOD:1` token is consistent with
+the end-of-update declarations observed in the HEVC stream (see
+[End of update](#end-of-update)). Its presence in the offer does not by itself
+establish that the host provides usable declarations.
 
 The audio description uses field 1 for the viewer's audio SSRC, fields 2 and 3
 set to zero, field 4 for the requested bitrate, and fields 5 and 6 set to zero.
@@ -610,8 +613,10 @@ flowchart TD
     G --> N[Reassemble HEVC NAL units]
     N --> D[Order access units by global DONL]
     D --> Q[Shared HEVC decoder and reference state]
-    Q --> U[Group decoded stripes by timestamp]
-    U --> F[Update desktop canvas]
+    D --> U[Register update members and determine finality]
+    Q --> F[Commit final update when all its members are decoded]
+    U --> F
+    F --> C[Update desktop canvas]
     D -.->|Eligible stripe zero, LTRP enabled| ACK[RTCP reference acknowledgment]
 ```
 
@@ -647,9 +652,162 @@ stripe heights when the SPS contains a conformance window, otherwise stacking
 coded heights and clipping at the canvas bottom. That is a rendering rule for
 its observed streams, not a separate HPSS wire field.
 
+#### End of update
+
+The RTP marker identifies the end of one stripe's access unit, not necessarily
+the end of the desktop update. The update may include more stripe pictures
+with the same timestamp, even if the remaining pictures arrive much later.
+
+In the observed HEVC profile, a VCL NAL unit carries an eight-byte tail in
+its raw byte sequence payload (RBSP). The tail is read after reconstructing the
+NAL unit, excluding the two-byte NAL header and removing HEVC emulation
+prevention bytes. The tail offsets refer to the unescaped bytes, not to the
+last eight bytes of an RTP packet or of the escaped NAL unit.
+
+```text
+T[0] | 00 00 | u16 vertical_origin | 00 00 | u8 flags
+```
+
+| Tail offset | Format | Value or meaning |
+| --- | --- | --- |
+| 0 | `u8` | Nonzero byte preceding the remaining tail fields; exact syntax unknown |
+| 1, 2 | bytes[2] | Zero in the observed layout |
+| 3, 4 | `u16` | Vertical origin of the coded stripe, in luma samples |
+| 5, 6 | bytes[2] | Zero in the observed layout |
+| 7 | `u8` | Flags |
+
+The vertical origin is not the stripe index. For stripe `k`, numbered from
+zero, and coded stripe height `H` from the applicable SPS
+(`pic_height_in_luma_samples`), the observed relationship is:
+
+```text
+vertical_origin = k * H
+```
+
+The coded height is used here, before applying the conformance window or
+clipping to the visible canvas. This is distinct from the visible stripe
+height used in rendering.
+
+| Stripe | Origin, H = 512 | Origin, H = 304 |
+| ---: | --- | --- |
+| 0 | `0x0000` (0) | `0x0000` (0) |
+| 1 | `0x0200` (512) | `0x0130` (304) |
+| 2 | `0x0400` (1024) | `0x0260` (608) |
+| 3 | `0x0600` (1536) | `0x0390` (912) |
+
+Both coded heights have been observed. The high byte of the origin alone
+cannot be used to identify a stripe independently of the negotiated geometry.
+
+| Flag mask | Observed meaning |
+| --- | --- |
+| `0x02` | End of Update (EOD): this picture is the final member of its desktop update |
+| `0x08` | Associated with the presence of VPS, SPS or PPS in the access unit |
+| `0x10` | Set in all observed tails of this form; exact meaning unknown |
+
+The observed flag values are `0x10`, `0x12`, `0x18` and `0x1A`. The association
+of `0x08` with parameter sets does not make it a prerequisite for EOD.
+The remaining flag bits and the complete syntax of this extension are not
+established.
+
+For example, the following schematic unescaped tail declares the end of an
+update on stripe 3 with a coded stripe height of 512. `xx` stands for the
+nonzero byte at offset 0.
+
+```text
+xx 00 00 06 00 00 00 12
+```
+
+The observed complete updates have one EOD declaration, on the last picture
+in global DONL order for that timestamp. The last picture need not belong
+to the bottom stripe. A partial update containing only stripes 0 and 1,
+for example, can end on stripe 1.
+
+```mermaid
+sequenceDiagram
+    participant H as Mac
+    participant C as Client
+    H-->>C: Timestamp t, stripe 0, DONL d, no EOD
+    Note over C: Decode stripe 0, keep update open
+    H-->>C: Timestamp t, stripe 1, DONL d+1, EOD
+    Note over C: Final membership known
+    Note over C: Commit when both pictures are decoded
+    Note over C: Stripes 2 and 3 retain their previous images
+```
+
+These observations describe the supported profile, not a guarantee that every
+HEVC stream or HPSS mode uses this layout. Vicinia currently interprets the
+tail only for pictures with one VCL NAL unit. It checks the fixed bytes,
+the supported flag pattern (including `0x10`) and the full origin against the
+SSRC-derived stripe index and the current coded SPS height. A missing,
+malformed or unsupported tail is not treated as an end declaration. The
+original NAL bytes are passed unchanged to the decoder.
+
+#### Desktop update finalization
+
+The following describes Vicinia's receiver policy, rather than additional
+wire fields. The receiver registers pictures in global DONL order, separately
+from their asynchronous decoder completion.
+
+At the start of a media generation, Vicinia observes EOD declarations without
+using them to finalize partial updates. It can establish trust in the
+declarations when an update is independently known to be complete (the last
+stripe was submitted, or a newer timestamp was submitted in decode order),
+all its members have valid tails, and exactly one declaration occurs on its
+last member. The update must have been observed from its beginning, and no
+invalid, missing or unsupported tail may have been encountered in the
+generation.
+
+Once established, a valid EOD declaration can finalize the membership of a
+partial update without waiting for a newer timestamp. The last stripe and a
+newer timestamp remain independent finalization boundaries. Finalization alone
+does not make the desktop ready to display: the receiver waits until every
+registered member has decoded successfully. Unchanged stripes retain their
+previous valid images.
+
+If a stream does not establish reliable declarations, Vicinia retains its
+previous finalization rules. These include a short settle interval (5 ms after
+the last submission, with no pending assembly or decode-order wait for that
+timestamp). That heuristic can mistake a gap between pictures for the end of
+an update. It is not used to finalize updates opened with EOD trust established.
+
+If a declaration contradicts the observed membership, or the tail becomes
+unusable, Vicinia revokes EOD trust for the remainder of that media generation.
+An update already opened under the established policy remains protected from
+the settle rule. It must reach an independent finalization boundary or be
+abandoned. Subsequent updates can use the fallback rules. A late picture
+following a premature declaration cannot undo a presentation that has already
+occurred; revocation prevents further reliance on those declarations.
+
+Vicinia uses a one-second safety horizon for a protected update, measured
+from the recorded time associated with its first submitted picture. Buffered
+packets replayed at stream startup can consume part of that interval before
+actual submission. If the horizon expires while final membership is still
+unknown, the update is abandoned through the existing random-access recovery
+path, rather than displayed incomplete. This is a client safety limit, not a
+protocol timeout or a guarantee of recovery within one second. It does not
+apply to an update that is already final and awaiting decoder completion.
+
+```mermaid
+flowchart TD
+    O[Observing: use fallback rules] -->|Independently verified complete update| E[Established: use EOD]
+    E -->|Contradiction or unusable tail| R[Revoked: no further EOD trust]
+    R -->|After resolving the protected update| L[Fallback for subsequent updates]
+    E -->|Stream or decoder generation reset| O
+    R -->|Stream or decoder generation reset| O
+    L -->|Stream or decoder generation reset| O
+```
+
 When a compressed picture is irrecoverably lost, Vicinia requests a fresh
 random-access picture and does not decode dependent pictures until the stream
 is realigned. The IRAP NAL types used by its recovery path are 16 through 21.
+
+The observed EOD behavior allows coherent incremental updates without adding
+a presentation buffer. It does not establish a fixed frame rate: source
+picture production, decode completion, desktop commits and local display
+refresh are separate events. In particular, a high-refresh-rate client
+display does not imply a matching host video rate. Cursor and viewport redraws
+can occur without new video pictures. Differences in the host's stripe update
+cadence, including on the lock screen, remain incompletely understood.
 
 ### Audio
 
@@ -1064,6 +1222,8 @@ In particular, it does not establish:
 - Full Unicode keyboard input, IME composition or all login-window transitions.
 - The host's internal click-count reconstruction and the complete meaning of
   the pointer and precision-scroll fields whose semantics remain unknown.
+- The complete HEVC trailer syntax, end-of-update support in other profiles,
+  host stripe scheduling and the causes of remaining lock-screen artifacts.
 - Host encoder internals, all reference-picture modes or later control-channel
   key rotation behavior on a real host.
 - Compatibility with every macOS release or the security properties of all
@@ -1073,12 +1233,12 @@ In particular, it does not establish:
 
 The description is based on the protocol and media implementation in Vicinia,
 its regression tests and the observations recorded in their comments. The
-source snapshot includes HEVC LTRP, AAC-ELD and clipboard code; implementation
-coverage does not by itself establish release availability or full physical
-interoperability for every feature.
+source snapshot includes HEVC LTRP and end-of-update handling, AAC-ELD and
+clipboard code; implementation coverage does not by itself establish release
+availability or full physical interoperability for every feature.
 
-The relevant source files are under `Vicinia/Session/`, `Vicinia/Media/` and
-`Vicinia/Input/`. The tests under `ViciniaTests/` include fixed wire vectors,
+The relevant source files are under `Vicinia/Session/`, `Vicinia/Media/`,
+`Vicinia/Render/` and `Vicinia/Input/`. The tests under `ViciniaTests/` include fixed wire vectors,
 synthetic messages, encrypted records, media fixtures and simulated host
 exchanges. Useful starting points are:
 
@@ -1090,6 +1250,7 @@ exchanges. Useful starting points are:
 | Click counts | `InputState.swift`, `DesktopView.swift`, `SessionController.swift` | `InputTests.swift`, `SessionControlTests.swift` |
 | Precision scrolling | `HPSSSession.swift`, `PrecisionScroll.swift`, `InputState.swift`, `DisplayGeometry.swift` | `PrecisionScrollTests.swift`, `ScrollMomentumTests.swift`, `SessionControlTests.swift` |
 | Media negotiation and HEVC | `MediaOffer.swift`, `HEVCAssembler.swift`, `MediaTransport.swift`, `MediaPipeline.swift` | `MediaPathTests.swift`, `RecoveryTests.swift`, `HEVC444Fixture.swift` |
+| HEVC update finality | `HEVCAssembler.swift`, `MediaPipeline.swift`, `DesktopUpdates.swift` | `UpdateFinalityTests.swift` |
 | LTRP and rate control | `ReferenceAcknowledgment.swift`, `MediaFeedback.swift` | `ReferenceAcknowledgmentTests.swift`, `TransportSecurityTests.swift` |
 | Audio | `AudioStream.swift`, `AudioPipeline.swift`, `AVClockCorrelator.swift` | `AudioTests.swift`, `AVClockCorrelatorTests.swift` |
 | Clipboard | `ClipboardWire.swift`, `ClipboardFormats.swift`, `ClipboardBridge.swift` | `ClipboardWireTests.swift`, `ClipboardFormatsTests.swift`, `ClipboardSessionTests.swift` |
