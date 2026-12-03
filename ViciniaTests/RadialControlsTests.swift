@@ -1476,10 +1476,12 @@ struct RadialAudioCoexistenceTests {
         #expect((container.accessibilityElements as? [NSObject]) == [optionsButton, audioButton, keyboardButton, closeButton, dismissButton])
 
         // Options contains Retina, More Space, Fit, Local pan, Input — NO Audio, NO Keyboard.
-        // A live session adds the Clipboard submenu last, with explicit send and receive commands.
+        // A live session adds the Clipboard submenu, with explicit send and receive commands,
+        // and the Files submenu last, with an explicit send and the transfer list.
         let optionItems = try #require(optionsButton.menu?.children)
-        #expect(optionItems.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input", "Clipboard"])
-        #expect((optionItems.last as? UIMenu)?.children.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Sync Automatically"])
+        #expect(optionItems.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input", "Clipboard", "Files"])
+        #expect((optionItems[5] as? UIMenu)?.children.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Sync Automatically"])
+        #expect((optionItems.last as? UIMenu)?.children.map(\.title) == ["Send Files to Mac Desktop…", "Transfers"])
         #expect((optionItems[0] as? UIAction)?.state == .on && (optionItems[1] as? UIAction)?.state == .off)
         #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("audio") })
         #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("keyboard") })

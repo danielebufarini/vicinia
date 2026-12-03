@@ -5,5 +5,10 @@
 	<!-- iPhone ProMotion: allow CAMetalDisplayLink above 60 Hz (merged with generated keys). -->
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<!-- Files shows Documents, where only completed downloads (Download) are kept. -->
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 </dict>
 </plist>

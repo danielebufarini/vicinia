@@ -342,6 +342,7 @@ Some opcodes have different meanings in different directions or protocol phases.
 | `0x1D` | SetDisplayConfiguration | Virtual display request |
 | `0x1F` | Pasteboard data | Compressed pasteboard archive |
 | `0x21` | ViewerInfo | Viewer identity and capabilities during setup |
+| `0x22` | File copy | Transfer commands and item data; see File copy |
 
 ### Mac to client
 
@@ -351,7 +352,10 @@ Some opcodes have different meanings in different directions or protocol phases.
 | `0x02` | Bell | One byte |
 | `0x03` | ServerCutText | `u8 type, bytes[3] pad, u32 length, bytes[length]` |
 | `0x14` | MiscStatus | `u8 type, u8 pad, u16 body_length, body` |
+| `0x1E` | Drop destination | `u8 type, bytes[3] pad, u32 drag, u32 length, path`; see File copy |
 | `0x1F` | Pasteboard data | Compressed pasteboard archive |
+| `0x20` | Drag | `u8 type, bytes[3] pad, u32 drag, u32 uncompressed, u32 compressed`, archive |
+| `0x22` | File copy | Item records, item data and transfer results; see File copy |
 
 The MiscStatus command is the big-endian `u16` at body offset 2, when the body
 contains at least four bytes. Command 2 indicates a pasteboard change. Command
@@ -1207,6 +1211,106 @@ archive, among other item and representation limits). A message over the client
 buffer limit but within the native framing limit is discarded without buffering
 its entire payload. These bounds are not advertised protocol capabilities.
 
+## File copy
+
+Regular files travel over the encrypted control channel as message `0x22`, in
+both directions. The Mac declares the message in the ServerInit bitmap (type
+`0x22`); Vicinia uses it only when bit 0 of the ServerInit flags, which it
+treats as an observe-only restriction, is clear. Every message has a 14-byte
+header:
+
+| Offset | Format | Meaning |
+| --- | --- | --- |
+| 0 | `u8` | `0x22` |
+| 1 | `u8` | Zero |
+| 2 | `u32` | Length of the rest of the message (8 plus the body) |
+| 6 | `u16` | Version, 1 |
+| 8 | `u16` | Command |
+| 10 | `u32` | Transfer number, chosen by the client: nonzero and distinct among its open transfers |
+| 14 | bytes | Body |
+
+| Command | Sender | Body |
+| --- | --- | --- |
+| 1 | Client | Start send: `u32 flags (1), u32 0, u16 length, path, u8 0`; the Mac sends the item at an absolute path |
+| 2 | Client | Start receive: same layout, flags 0; the Mac receives one item into the folder path |
+| 5 | Client | Stop: no body; the Mac answers nothing |
+| 100 | Sender | Item totals: `u32 flags (bit 0: one file), u32 0, u64 bytes, u64 allocated bytes, u64 files, u64 0, u64 folders, u32 0` |
+| 101 | Sender | Item record: 104 fixed bytes, then the name and a NUL |
+| 102 | Sender | Data: `u32 length, bytes` |
+| 103 | Sender | Compressed data: `u16 method (1, zlib), u32 inflated length, u32 length, bytes` |
+| 104 | Sender | End: `u32` status, little-endian, exactly four bytes; 0 is complete, otherwise an OSStatus |
+| 200 | Receiver | Result: `i16 status, u16 length, name`; status 0 with the name the item was saved under |
+
+The item record holds `u8 kind (1 file, 2 folder, 3 link)`, `u8` access,
+32 bytes of Finder information, `u64` resource-fork and data-fork sizes at
+offsets 34 and 42, five dates at offset 50 (created, modified, attributes
+modified, accessed, backed up; each `u16` high and `u32` low seconds since
+1904 and a `u16` fraction), then `u16` node flags, `u16` level (0 for the top
+item), `u16` POSIX mode, `u32` text encoding, `u16` name length and `u16` link
+length. Names travel in their HFS form: `:` and `/` are exchanged with the
+POSIX name. A sender's data carries the data fork, then the resource fork.
+Compressed data messages of one transfer share one zlib stream, each ending at
+a sync flush.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Mac
+    C->>M: 0x22 start receive (folder)
+    C->>M: 0x22 item totals, item record
+    C->>M: 0x22 data … end (0)
+    M->>C: 0x22 result (status, saved name)
+    C->>M: 0x22 start send (absolute path)
+    M->>C: 0x22 item totals, item record
+    M->>C: 0x22 data or compressed data … end (status)
+```
+
+The Mac's messages are accepted with a length field from 8 to 4 MiB; outside
+that range the message is a protocol violation. Records of a stopped or
+unknown transfer can still arrive and are ignored. Vicinia sends one file per
+transfer to the Mac's Desktop (`~/Desktop`), each data message filling at most
+one encrypted record (65,480 data bytes), and counts an upload as saved only
+on the Mac's result with status 0 to an end it has sent; a result that arrives
+while its end is still being sent is held until that send completes, and counts
+only if that send sealed the end. A result held for a send that was never sealed
+is discarded, never carried to a retry: after a full send queue the transfer ends
+as a protocol failure with a stop. It receives
+one regular file per transfer, keeps the data fork only, bounds each compressed
+message to the bytes still announced (and 16 MiB), refuses folders, packages, links and
+multiple items with a stop, and keeps a file only when every announced byte of
+both forks arrived and the stored data fork has exactly the announced length.
+Vicinia streams one active file at a time with a bounded queue. It stages
+incoming data privately and publishes complete downloads in `Documents/Download`,
+with an explicit choice on a local name conflict.
+Messages of the other direction or of an unknown command are ignored and do not
+count as activity of the transfer. A transfer the Mac has not finished when it
+is stopped or the connection ends has an unknown result on the Mac.
+
+The Mac reports a drag in progress with message `0x20`: a 16-byte header (type,
+three zero bytes, `u32` drag number, `u32` uncompressed and `u32` compressed
+lengths) and a compressed archive in the Clipboard format. Its
+`public.file-url` flavors name the dragged items; a trailing `/` marks a
+folder. Vicinia ignores drag 0 and interprets an empty report as the end of
+the drag. Third-party research describes reuse of the drag number and empty
+end reports, as detailed in [Acknowledgements](#acknowledgements). Vicinia
+uses the end to delimit consecutive drags. It offers the dragged files for
+an explicit copy. A drag copied or dismissed while still active stays hidden
+until its end or session revocation.
+Message `0x1E` answers a drag that the client started on the Mac with the folder
+it was dropped in; Vicinia starts no drags and delimits it only. A `0x20`
+archive longer than 100 MiB or a `0x1E` path longer than 64 KiB is a protocol
+violation; within those bounds an archive above the clipboard's inbound limit
+and a path above 1,023 bytes are skipped.
+
+The layouts above are covered by synthetic tests. Native uploads to the
+Desktop, downloads following Finder drags and consecutive downloads in one
+session were exercised on an iPad with a Mac. This confirms the user-visible
+workflow. There is no direct wire observation here of drag-number reuse or
+end reports. A Mac-side upload name collision was checked functionally. Its
+exact naming rule, original-file byte preservation and behavior on other
+hosts remain unspecified, along with the general destination-path and
+permission rules and the host's treatment of stopped transfers.
+
 ## What is not covered
 
 This document describes one interoperable Adaptive-mode configuration. It does
@@ -1218,7 +1322,8 @@ In particular, it does not establish:
 - The payload grammar of encodings 1100 and 1101, or the full semantics of
   the metadata encodings that Vicinia only delimits.
 - Second-video, multiple-display, HDR or other HPSS modes.
-- File transfer, drag-and-drop or fulfillment of pasteboard promises.
+- Folder or link transfers, pause and continue, client-started drags,
+  the complete drag pasteboard, or fulfillment of pasteboard promises.
 - Full Unicode keyboard input, IME composition or all login-window transitions.
 - The host's internal click-count reconstruction and the complete meaning of
   the pointer and precision-scroll fields whose semantics remain unknown.
@@ -1254,16 +1359,7 @@ exchanges. Useful starting points are:
 | LTRP and rate control | `ReferenceAcknowledgment.swift`, `MediaFeedback.swift` | `ReferenceAcknowledgmentTests.swift`, `TransportSecurityTests.swift` |
 | Audio | `AudioStream.swift`, `AudioPipeline.swift`, `AVClockCorrelator.swift` | `AudioTests.swift`, `AVClockCorrelatorTests.swift` |
 | Clipboard | `ClipboardWire.swift`, `ClipboardFormats.swift`, `ClipboardBridge.swift` | `ClipboardWireTests.swift`, `ClipboardFormatsTests.swift`, `ClipboardSessionTests.swift` |
-
-Vicinia builds on prior public reverse-engineering work on HPSS. Published
-Open Screen Sharing research informed the click-count flags and the
-precision-scroll capability and wire layouts. The upstream implementation is
-licensed GPL-3.0-or-later. Vicinia's implementation and test vectors were
-developed independently. [Open Screen Sharing v1.0.11, source revision](https://github.com/nekohasekai/open-screen-sharing/tree/d759656204e5370eca75dccce858ed8cab311683).
-
-The source also credits the remotex rate-control notes for the RCTL layout.
-These references acknowledge the provenance of the protocol knowledge.
-Third-party source code remains subject to its respective license.
+| File copy and drag | `FileCopyWire.swift`, `FileTransfers.swift`, `FileTransferStorage.swift` | `FileTransferTests.swift`, `ClipboardSessionTests.swift` |
 
 Related public standards:
 
@@ -1278,3 +1374,24 @@ Related public standards:
 
 The standards describe the underlying building blocks. Apple's extensions and
 its deviations from those standards are described separately above.
+
+## Acknowledgements
+
+Vicinia's understanding of HPSS draws on its own protocol analysis,
+interoperability testing and publicly available reverse-engineering research.
+
+- Open Screen Sharing informed the click-count flags, precision-scroll
+  capability and layouts, clipboard zlib flush behavior, and file copy, drag
+  and drop-destination layouts. Its upstream implementation is licensed
+  GPL-3.0-or-later. [Repository](https://github.com/nekohasekai/open-screen-sharing)
+  · [v1.0.11 revision](https://github.com/nekohasekai/open-screen-sharing/tree/d759656204e5370eca75dccce858ed8cab311683)
+  · [Drag report notes at `fb92466`](https://github.com/nekohasekai/open-screen-sharing/blob/fb92466a36aee9c6efd85a0838b6f8290860c949/internal/rfb/drag.go#L109-L144)
+- iShareScreen informed the AAC-ELD wire analysis and clipboard zlib flush
+  handling. The iShareScreen oracle also informed reference test vectors.
+  [Protocol notes, including §§10.3–10.5](https://github.com/renegadelink/iShareScreen/blob/9ab40d3a3151524f954cff9d6239d891197c1705/docs/apple_vnc_rfc.md)
+  · [AAC-ELD source](https://github.com/renegadelink/iShareScreen/blob/9ab40d3a3151524f954cff9d6239d891197c1705/src/isharescreen/proxy/media/aac_eld.py)
+  · [Oracle revision](https://github.com/madmalkav/iShareScreen/tree/143e755329c62ee81c9ddcf2d01394bc0a113d77)
+- The remotex rate-control notes informed the RCTL layout.
+
+Third-party source code remains subject to its respective license.
+[Third-party notices](../THIRD_PARTY_NOTICES.md)

@@ -30,7 +30,7 @@ struct InstrumentationTests {
         let host = "evidence-test-\(UUID()).invalid"
         let prefix = "evidence-live-\(host)-"
         let fm = FileManager.default
-        let docs = URL.documentsDirectory
+        let docs = DiagnosticsStorage.directory
         try fm.createDirectory(at: docs, withIntermediateDirectories: true)
         func evidenceFiles() throws -> [URL] {
             try fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)
@@ -64,11 +64,14 @@ struct InstrumentationTests {
         #expect(EvidenceLog.measurementEnabled)
         let output = try #require(controller.evidence?.output)
         let deadline = ContinuousClock.now + .seconds(2)
-        while !fm.fileExists(atPath: output.fileURL.path()), ContinuousClock.now < deadline {
+        while !fm.fileExists(atPath: output.fileURL.path(percentEncoded: false)), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(controller.hud.first?.hasPrefix("Vicinia — ") == true)
-        #expect(fm.fileExists(atPath: output.fileURL.path()))
+        #expect(fm.fileExists(atPath: output.fileURL.path(percentEncoded: false)))
+        // Private diagnostics: never in Documents, which the Files app shows.
+        #expect(output.fileURL.deletingLastPathComponent().standardizedFileURL == docs.standardizedFileURL)
+        #expect(output.fileURL.path().hasPrefix(URL.documentsDirectory.path()) == false)
         controller.stop()
         output.queue.sync {}
         let facts = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: output.fileURL)) as? [String: String])

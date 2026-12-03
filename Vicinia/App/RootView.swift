@@ -64,9 +64,9 @@ struct RootView: View {
                     }
                 }
                 #if DEBUG && VICINIA_DEVELOPER_TOOLS
-                Section("Recorded HPSS clips (Documents)") {
+                Section("Recorded HPSS clips (Diagnostics)") {
                     if clips.isEmpty {
-                        Text("No .vclip files. Copy one into the app's Documents folder.")
+                        Text("No .vclip files. Copy one into Library/Application Support/Diagnostics of the app container.")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(clips, id: \.self) { url in
@@ -148,12 +148,12 @@ struct RootView: View {
     private var developerToolsBox: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Recorded HPSS clips (Documents)").font(.headline)
+                Text("Recorded HPSS clips (Diagnostics)").font(.headline)
                 Spacer()
                 Button("Refresh", action: reload)
             }
             if clips.isEmpty {
-                Text("No .vclip files. Copy one into the app's Documents folder.")
+                Text("No .vclip files. Copy one into Library/Application Support/Diagnostics of the app container.")
                     .foregroundStyle(.secondary)
             }
             ForEach(clips, id: \.self) { url in
@@ -229,10 +229,10 @@ struct RootView: View {
     }
 
     #if DEBUG && VICINIA_DEVELOPER_TOOLS
-    /// Sample discovery for the developer-tools documents section and Refresh button.
+    /// Sample discovery for the developer-tools samples section and Refresh button.
     private func reload() {
-        let docs = URL.documentsDirectory
-        let files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
+        let folder = DiagnosticsStorage.directory
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         clips = files.filter { $0.pathExtension == "vclip" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
     #endif
@@ -246,7 +246,7 @@ struct RootView: View {
         if name == "measure" {
             present(SessionSource(id: "measure", clipURL: nil))
         } else {
-            let url = URL.documentsDirectory.appending(path: name)
+            let url = DiagnosticsStorage.directory.appending(path: name)
             present(SessionSource(id: url.path(), clipURL: url))
         }
     }

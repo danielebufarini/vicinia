@@ -1,7 +1,6 @@
-// Vicinia tests — clipboard through the real controller, lifetime and
-// HPSSSession writer against the loopback fake host: revocation and
-// saturation at the decrypted peer, the inbound and bounded-discard path, and
-// single-session ownership.
+// Vicinia tests — clipboard and file copy through the real controller,
+// session lifetime and HPSSSession writer against the loopback fake host.
+// Covers revocation, saturation, bounded discard and single-session ownership.
 // SPDX-License-Identifier: MIT
 
 import Foundation
@@ -29,7 +28,9 @@ final class SendFault: Sendable {
 final class FakePeerPool: Sendable {
     let peers: [FakeControlPeer]
     private let next = Mutex(0)
-    init(_ count: Int) { peers = (0..<count).map { _ in FakeControlPeer() } }
+    init(_ count: Int, serverName: [UInt8] = Array("fake".utf8)) {
+        peers = (0..<count).map { _ in FakeControlPeer(serverName: serverName) }
+    }
     func take() -> FakeControlPeer { next.withLock { i in defer { i += 1 }; return peers[min(i, peers.count - 1)] } }
 }
 
@@ -47,6 +48,8 @@ struct ClipboardSessionTests {
         let gate: SendGate
         /// Parks only sends of 64 KiB or more: a bulk accessory write held in flight.
         let bulkGate: SendGate
+        /// Parks only sends of one full-size record (60 KiB up to 64 KiB): a file chunk held in flight.
+        let recordGate: SendGate
         let fault: SendFault
         let channel: ControlChannel
         let base: Int
@@ -54,7 +57,8 @@ struct ClipboardSessionTests {
         init(controller: SessionController, view: DesktopView, session: HPSSSession, peer: FakeControlPeer,
              wiring: Wiring, base: Int, toolbarDefaults: TestDefaults) {
             self.controller = controller; self.view = view; self.session = session; self.peer = peer
-            self.gate = wiring.gate; self.bulkGate = wiring.bulkGate; self.fault = wiring.fault; self.channel = wiring.channel
+            self.gate = wiring.gate; self.bulkGate = wiring.bulkGate; self.recordGate = wiring.recordGate
+            self.fault = wiring.fault; self.channel = wiring.channel
             self.base = base; self.toolbarDefaults = toolbarDefaults
         }
     }
@@ -79,16 +83,18 @@ struct ClipboardSessionTests {
         let channel: ControlChannel
         let gate: SendGate
         let bulkGate: SendGate
+        let recordGate: SendGate
         let fault: SendFault
     }
 
     private func controller(port: UInt16, pasteboard: FakePasteboard, slot: LiveSessionSlot,
                             defaults: TestDefaults) async -> (SessionController, Wiring) {
-        let gate = SendGate(), bulkGate = SendGate(), fault = SendFault()
+        let gate = SendGate(), bulkGate = SendGate(), recordGate = SendGate(), fault = SendFault()
         let channel = ControlChannel(host: Self.pinHost, port: port)
         await channel.gateSends(bySize: { size in
             await gate.pass()
             if size >= 64 << 10 { await bulkGate.pass() }
+            if (60 << 10) <= size && size < 64 << 10 { await recordGate.pass() }
             try fault.check(size)
         })
         let audioSession = FakeAudioSession()
@@ -97,7 +103,7 @@ struct ClipboardSessionTests {
             toolbar: SessionToolbar(defaults: defaults.defaults, assistiveTechnologyRunning: { false }, schedule: ManualSchedule().schedule),
             makeAudio: { AudioPipeline(enabled: $0, session: audioSession, output: .offline) },
             pasteboard: pasteboard, slot: slot)
-        return (controller, Wiring(channel: channel, gate: gate, bulkGate: bulkGate, fault: fault))
+        return (controller, Wiring(channel: channel, gate: gate, bulkGate: bulkGate, recordGate: recordGate, fault: fault))
     }
 
     private func source(automatic: Bool, claim: LiveSessionSlot.Claim? = nil) -> SessionSource {
@@ -363,6 +369,146 @@ struct ClipboardSessionTests {
         #expect(await eventually { await rig.peer.keyEvents(from: rig.base) == [.init(key: 0x62, down: true), .init(key: 0x62, down: false)] })
         #expect(rig.controller.phase == .streaming && rig.controller.session === session)
         #expect(rig.controller.evidence?.value("session.failure") == nil)
+        await finish(rig)
+    }
+
+    // MARK: File copy through the shared writer and reader
+
+    /// The declaration observed from a Mac: flags 0x52 (bit 0, observe-only, clear), file copy 0x22 accepted.
+    static let fileCopyHost: [UInt8] = [0, 0, 0, 0, 0, 0x52, 0xBF, 0xF6, 0xE7, 0x2F, 0xEC]
+        + [UInt8](repeating: 0, count: 11) + Array("Mac".utf8)
+
+    private func fileMessages(_ peer: FakeControlPeer, from index: Int = 0) async -> [FileCopyWire.Message] {
+        await peer.received.dropFirst(index).filter { $0.first == 0x22 }.compactMap { try? FileCopyWire.Message($0) }
+    }
+
+    @Test(arguments: Revocation.allCases)
+    func revocationStopsARealFileUploadAndTheReleaseStillCompletes(_ revocation: Revocation) async throws {
+        let peers = FakePeerPool(1, serverName: Self.fileCopyHost), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot())
+        let session = rig.session
+        let files = try #require(rig.controller.files)
+        #expect(await eventually { files.macAccepts == true })
+        let token = try #require(rig.controller.lifetime?.authorization).accessoryToken
+
+        await session.dispatchInput(.key(0x61, true), epoch: rig.controller.inputEpoch)
+        #expect(await eventually { await rig.peer.keyEvents(from: rig.base) == [.init(key: 0x61, down: true)] })
+        let mark = await rig.peer.received.count
+
+        // File chunks fill one full-size record each: the first one parks in the network send.
+        rig.recordGate.close()
+        files.upload([try FileCopyFixture.pickedFile("revoked.bin", FileCopyFixture.bytes(4 * FileCopyWire.chunkSize))])
+        #expect(await eventually { rig.recordGate.waiting == 1 })
+        #expect(await session.queuedAccessories == 0)                         // one chunk in flight, none queued
+
+        switch revocation {
+        case .deviceLock: rig.controller.sceneSignal(.protectedDataWillBecomeUnavailable)
+        case .background:
+            rig.controller.sceneSignal(.didEnterBackground)
+            rig.controller.sceneSignal(.didActivate)                         // a new grant at once: the upload keeps the old one
+            #expect(rig.controller.lifetime?.authorization?.accessoryToken != token)
+        case .close: rig.controller.stop()
+        case .featureCancel:
+            session.accessoryGate.revoke()
+            await session.purgeAccessories()
+        }
+        if revocation != .close { rig.view.cancelInput() }
+        rig.recordGate.open()                                                // the chunk in flight: possibly delivered, never recalled
+        #expect(await eventually { files.transfers.first?.isFinished == true })
+        #expect(files.transfers.first?.state == .done(.unconfirmed(cancelled: false)))
+        #expect(await eventually { await rig.peer.keyEvents(from: mark) == [.init(key: 0x61, down: false)] })
+
+        // At the peer: the start, totals, record and the chunk in flight; nothing after it but the stop.
+        if revocation != .close {
+            #expect(await eventually { await fileMessages(rig.peer, from: mark).last?.command == 5 })
+        }
+        let sent = await fileMessages(rig.peer, from: mark)
+        #expect(Array(sent.map(\.command).prefix(4)) == [2, 100, 101, 102])
+        #expect(sent.filter { $0.command == 102 }.count == 1 && !sent.contains { $0.command == 104 })
+        #expect(Set(sent.map(\.transfer)).count == 1)
+        // On close the session may end before the stop is written; the connection's end stops the copy.
+        #expect(revocation == .close ? [4, 5].contains(sent.count) : sent.count == 5)
+        await finish(rig)
+        #expect(await fileMessages(rig.peer, from: mark).filter { $0.command == 102 }.count == 1)
+    }
+
+    @Test func fileChunksUnderSaturationNeverFailTheSessionOrDelayInputForever() async throws {
+        let peers = FakePeerPool(1, serverName: Self.fileCopyHost), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot())
+        let session = rig.session, epoch = rig.controller.inputEpoch
+        let files = try #require(rig.controller.files)
+        #expect(await eventually { files.macAccepts == true })
+        let token = try #require(rig.controller.lifetime?.authorization).accessoryToken
+
+        rig.gate.close()
+        let poll = Task { await session.pollCursor() }
+        #expect(await eventually { rig.gate.waiting == 1 })
+        // Most of the accessory budget is taken: file chunks wait their turn, never past the budget.
+        let queued = Task { await session.sendAccessory([UInt8](repeating: 0x1F, count: 700 << 10), token: token, producer: .init(name: "bulk-1")) }
+        #expect(await eventually { await session.queuedAccessories == 1 })
+        let bytes = FileCopyFixture.bytes(3 * FileCopyWire.chunkSize + 999)
+        files.upload([try FileCopyFixture.pickedFile("saturated.bin", bytes)])
+        #expect(await eventually { await session.queuedAccessories == 2 })    // the small start is admitted
+
+        let down = Task { await session.dispatchInput(.key(0x62, true), epoch: epoch) }
+        let up = Task { await session.dispatchInput(.key(0x62, false), epoch: epoch) }
+        let release = Task { await session.releaseInputForOverflow(epoch: epoch) }
+        #expect(await eventually { await session.pendingWrites >= 5 })
+        #expect(rig.controller.phase == .streaming && rig.controller.evidence?.value("session.failure") == nil)
+
+        rig.gate.open()
+        await poll.value; await down.value; await up.value
+        let queuedOutcome = await queued.value, released = await release.value
+        #expect(queuedOutcome == .submitted && released)
+        #expect(await eventually { await rig.peer.keyEvents(from: rig.base) == [.init(key: 0x62, down: true), .init(key: 0x62, down: false)] })
+        #expect(await eventually { await fileMessages(rig.peer).last?.command == 104 })
+        let bodies = await rig.peer.received.filter { $0.first == 0x22 }
+        #expect(bodies.allSatisfy { $0.count <= RecordLayer.maxRecordBody })    // each message complete in one record
+        let messages = await fileMessages(rig.peer)
+        #expect(messages.filter { $0.command == 102 }.flatMap { $0.body.dropFirst(4) } == bytes)
+        #expect(files.transfers.first?.state == .finishing)                     // sent, not yet confirmed
+        try await rig.peer.send(FileCopyFixture.receiverDone(transfer: messages[0].transfer, status: 0, name: "saturated.bin"))
+        #expect(await eventually { files.transfers.first?.state == .done(.completed(savedName: "saturated.bin")) })
+        #expect(rig.controller.phase == .streaming && rig.controller.session === session)
+        #expect(rig.controller.evidence?.value("session.failure") == nil)
+        await finish(rig)
+    }
+
+    @Test func aMacFileArrivesThroughTheRealReaderAndIsPublishedOnlyWhenComplete() async throws {
+        let peers = FakePeerPool(1, serverName: Self.fileCopyHost), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot())
+        let files = try #require(rig.controller.files)
+        #expect(await eventually { files.macAccepts == true })
+        let name = "vicinia-test-\(UUID().uuidString).bin"
+        let published = FileTransferStorage.shared.downloads.appending(path: name)
+        defer { try? FileManager.default.removeItem(at: published) }
+
+        // The Mac's drag is only a selection: nothing is requested until the user asks.
+        try await rig.peer.send(FileCopyFixture.drag(3, urls: ["file:///Users/x/\(name)"]))
+        #expect(await eventually { files.macSelection?.items.map(\.name) == [name] })
+        #expect(await fileMessages(rig.peer).isEmpty)
+        #expect(files.downloadMacSelection(try #require(files.macSelection)))
+        #expect(await eventually { await fileMessages(rig.peer).first?.command == 1 })
+        let t = try #require(await fileMessages(rig.peer).first).transfer
+        let data = FileCopyFixture.bytes(150_000)                               // one message across three records
+        try await rig.peer.send(FileCopyFixture.itemInfo(transfer: t))
+        try await rig.peer.send(FileCopyFixture.newItem(transfer: t, name: name, dataBytes: 150_000))
+        try await rig.peer.send(FileCopyFixture.data(transfer: t, data))
+        #expect(await eventually { files.transfers.first?.transferred == 150_000 })
+        #expect(!FileManager.default.fileExists(atPath: published.path(percentEncoded: false)))   // not before the Mac's end
+        try await rig.peer.send(FileCopyFixture.end(transfer: t, status: 0))
+        #expect(await eventually { files.transfers.first?.state == .done(.completed(savedName: name)) })
+        #expect(try Data(contentsOf: published) == Data(data))
+        // A late record of the finished transfer changes nothing.
+        try await rig.peer.send(FileCopyFixture.data(transfer: t, [1]))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(rig.controller.phase == .streaming && rig.controller.evidence?.value("session.failure") == nil)
         await finish(rig)
     }
 

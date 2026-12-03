@@ -90,8 +90,22 @@ struct SessionView: View {
                         .font(.caption).multilineTextAlignment(.center)
                         .padding(8).background(.regularMaterial, in: .capsule).padding()
                 }
+                if source.live != nil, ![.idle, .disconnecting, .failed].contains(controller.phase), let files = controller.files,
+                   let line = files.notice ?? files.activeSummary {
+                    Text(line)
+                        .font(.caption).lineLimit(1).truncationMode(.middle)
+                        .padding(8).background(.regularMaterial, in: .capsule).padding()
+                }
             }
             .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if source.live != nil, controller.phase == .streaming, let files = controller.files, let selection = files.macSelection {
+                MacSelectionChip(items: selection.items, onCopy: {
+                    // Exactly the selection on screen; a replaced one is refused with a notice.
+                    if files.downloadMacSelection(selection) { controller.presentTransfers() }
+                }, onDismiss: { files.dismissMacSelection() })
+            }
         }
         .overlay {
             SessionRadialControlsOverlay(controller: controller, showsAudio: source.live != nil, onClose: onClose)
@@ -129,6 +143,29 @@ struct SessionView: View {
         .sheet(isPresented: Bindable(controller).clipboardSendShown) {
             ClipboardSendPanel(onPaste: { controller.sendClipboard($0) }, onCancel: { controller.clipboardSendShown = false })
         }
+        .sheet(isPresented: Bindable(controller).filePickerShown) {
+            FileSendPicker(onPick: { controller.sendFiles($0) }, onCancel: { controller.filePickerShown = false })
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: Bindable(controller).transfersShown) {
+            if let files = controller.files {
+                FileTransferList(files: files, onPick: { controller.sendFiles($0) },
+                                 onDone: { controller.transfersShown = false })
+            }
+        }
+        .alert(Text("“\(controller.files?.conflict?.name ?? "")” is already in Download"),
+               // While a sheet covers the session, the choice is made in the transfer list instead.
+               isPresented: Binding(get: { controller.files?.conflict != nil && !controller.transfersShown
+                                               && !controller.filePickerShown }, set: { _ in }),
+               presenting: controller.files?.conflict) { conflict in
+            Button("Keep Both") { controller.files?.resolveConflict(.keepBoth) }
+            if conflict.canReplace {
+                Button("Replace", role: .destructive) { controller.files?.resolveConflict(.replace) }
+            }
+            Button("Don't Save", role: .cancel) { controller.files?.resolveConflict(nil) }
+        } message: { _ in
+            Text("Keep both files, replace the existing file, or don't save the received one.")
+        }
         .sheet(item: Bindable(controller).trustPrompt) { prompt in
             HostKeyVerificationView(prompt: prompt) { controller.resolveTrust($0) }
                 .interactiveDismissDisabled()
@@ -145,6 +182,9 @@ struct SessionView: View {
         }
         .onChange(of: controller.clipboard?.notice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice.message).post() }
+        }
+        .onChange(of: controller.files?.notice) { _, notice in
+            if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
         .onChange(of: controller.toolbar.prefersPointerLock, initial: true) { _, locked in onPointerLockPreference(locked) }
         .onDisappear { controller.stop() }

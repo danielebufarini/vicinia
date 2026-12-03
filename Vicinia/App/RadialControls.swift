@@ -378,12 +378,15 @@ final class SessionDismissButton: SessionToolbarControl {
 }
 
 /// The session options menu (display mode, Fit, local pan, input mode and,
-/// for a live session, the clipboard commands):
+/// for a live session, the clipboard and file commands):
 /// UIKit reports when the menu opens and closes, which SwiftUI's `Menu` does not.
 final class SessionMenuControl: SessionToolbarControl {
     private weak var controller: SessionController?
-    private var shown: (profile: DisplayProfile, pan: Bool, trackpad: Bool,
-                        clipboard: Bool, clipboardReady: Bool, clipboardAutomatic: Bool)?
+    private struct MenuState: Equatable {
+        let profile: DisplayProfile
+        let pan, trackpad, clipboard, clipboardReady, clipboardAutomatic, files, filesReady: Bool
+    }
+    private var shown: MenuState?
 
     init(controller: SessionController) {
         self.controller = controller
@@ -402,8 +405,9 @@ final class SessionMenuControl: SessionToolbarControl {
     func refresh() {
         guard let c = controller else { return }
         let clipboard = c.clipboard
-        let state = (profile: c.profile, pan: c.panEnabled, trackpad: c.trackpad, clipboard: clipboard != nil,
-                     clipboardReady: clipboard?.isAuthorized == true, clipboardAutomatic: clipboard?.automaticSync == true)
+        let state = MenuState(profile: c.profile, pan: c.panEnabled, trackpad: c.trackpad, clipboard: clipboard != nil,
+                              clipboardReady: clipboard?.isAuthorized == true, clipboardAutomatic: clipboard?.automaticSync == true,
+                              files: c.files != nil, filesReady: c.files?.isAuthorized == true && c.files?.macAccepts != false)
         if let shown, shown == state { return }
         shown = state
         let used: @MainActor () -> Void = { [weak c] in c?.toolbar.controlUsed() }
@@ -448,6 +452,17 @@ final class SessionMenuControl: SessionToolbarControl {
                 },
                 UIAction(title: String(localized: "Sync Automatically"), state: state.clipboardAutomatic ? .on : .off) { [weak c] _ in
                     used(); c?.setClipboardAutomaticSync(!state.clipboardAutomatic)
+                },
+            ]))
+        }
+        if state.files {
+            children.append(UIMenu(title: String(localized: "Files"), image: UIImage(systemName: "doc.on.doc"), children: [
+                UIAction(title: String(localized: "Send Files to Mac Desktop…"),
+                         attributes: state.filesReady ? [] : .disabled) { [weak c] _ in
+                    used(); c?.presentFilePicker()
+                },
+                UIAction(title: String(localized: "Transfers")) { [weak c] _ in
+                    used(); c?.presentTransfers()
                 },
             ]))
         }
@@ -919,6 +934,7 @@ private struct RadialMenuRepresentable: UIViewRepresentable {
     let audioMuted: Bool
     let clipboardReady: Bool
     let clipboardAutomatic: Bool
+    let filesReady: Bool
     let canDismiss: Bool
 
     func makeUIView(context: Context) -> RadialMenuContainerView {
@@ -1021,6 +1037,7 @@ struct SessionRadialControlsOverlay: View {
                 audioMuted: showsAudio ? controller.audioMuted : false,
                 clipboardReady: controller.clipboard?.isAuthorized == true,
                 clipboardAutomatic: controller.clipboard?.automaticSync == true,
+                filesReady: controller.files?.isAuthorized == true && controller.files?.macAccepts != false,
                 canDismiss: controller.toolbar.canDismiss
             )
             .frame(width: layout.diameter, height: layout.diameter)

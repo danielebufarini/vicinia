@@ -40,8 +40,10 @@ final class EvidenceLog: Sendable {
     }
     let output: Output?
 
-    init(name: String, directory: URL = .documentsDirectory) {
+    /// Writes into the private diagnostics folder (never Documents, which Files shows).
+    init(name: String, directory: URL = DiagnosticsStorage.directory) {
         recordsFacts = true
+        try? DiagnosticsStorage.prepare(directory)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         output = Output(fileURL: directory.appending(path: "evidence-\(name)-\(stamp).json"),
                         traceURL: directory.appending(path: "evidence-\(name)-\(stamp).trace.csv"))
@@ -86,8 +88,9 @@ final class EvidenceLog: Sendable {
         dispatchPrecondition(condition: .onQueue(output.queue))
         let traceURL = output.traceURL
         let fm = FileManager.default
-        if !fm.fileExists(atPath: traceURL.path()) {
-            fm.createFile(atPath: traceURL.path(), contents: Data((UpdateRecord.csvHeader + "\n").utf8))
+        let path = traceURL.path(percentEncoded: false)     // the diagnostics folder's path has a space
+        if !fm.fileExists(atPath: path) {
+            fm.createFile(atPath: path, contents: Data((UpdateRecord.csvHeader + "\n").utf8))
         }
         guard let handle = try? FileHandle(forWritingTo: traceURL) else { return }
         defer { try? handle.close() }

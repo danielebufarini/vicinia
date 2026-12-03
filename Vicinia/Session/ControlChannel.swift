@@ -2,6 +2,12 @@
 // based reads. Exactly one receive is outstanding; the next is issued only
 // after the previous chunk has been appended, so byte order is preserved.
 // SPDX-License-Identifier: MIT
+//
+// Receive backpressure: once `highWater` unread bytes are buffered, no further
+// receive is issued, so TCP's window holds the sender back while the reader
+// catches up; receiving resumes when reads drain the buffer below `lowWater`,
+// or at once when a read waits for more bytes than are buffered. A pause
+// therefore never stalls a read, and `maxBuffered` remains the hard limit.
 
 import Foundation
 import Network
@@ -31,6 +37,10 @@ actor ControlChannel {
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private(set) var lastStateDescription = "setup"
     static let maxBuffered = 16 << 20
+    static let highWater = 4 << 20
+    static let lowWater = 1 << 20
+    /// No receive is outstanding because the buffer is above `highWater`.
+    private var paused = false
 
     init(host: String, port: UInt16) {
         let tcp = NWProtocolTCP.Options()
@@ -113,6 +123,19 @@ actor ControlChannel {
         if let error { markClosed("receive error: \(error)"); return }
         if complete { markClosed("peer closed"); return }
         wake()
+        if available >= Self.highWater { paused = true; return }
+        pump()
+    }
+
+    /// Consumes `n` buffered bytes; receiving resumes once the buffer drains below `lowWater`.
+    private func consume(_ n: Int) {
+        head += n
+        if paused, available < Self.lowWater { resume() }
+    }
+
+    private func resume() {
+        guard paused else { return }
+        paused = false
         pump()
     }
 
@@ -123,6 +146,7 @@ actor ControlChannel {
     /// Suspends until new bytes arrive, the connection closes, or `deadline`.
     private func waitForData(until deadline: ContinuousClock.Instant) async {
         guard closedReason == nil, ContinuousClock.now < deadline else { return }
+        resume()                                    // a reader waits for more than is buffered
         nextWaiterID += 1
         let id = nextWaiterID
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -145,8 +169,9 @@ actor ControlChannel {
             if ContinuousClock.now >= deadline { throw ChannelError.timeout(what) }
             await waitForData(until: deadline)
         }
-        defer { head += n }
-        return Array(buffer[head ..< head + n])
+        let bytes = Array(buffer[head ..< head + n])
+        consume(n)
+        return bytes
     }
 
     /// Returns the next `n` bytes without consuming them, or nil if they don't arrive in time.
@@ -176,8 +201,9 @@ actor ControlChannel {
         let deadline = ContinuousClock.now + timeout
         while available < max, closedReason == nil, ContinuousClock.now < deadline { await waitForData(until: deadline) }
         let n = min(max, available)
-        defer { head += n }
-        return Array(buffer[head ..< head + n])
+        let bytes = Array(buffer[head ..< head + n])
+        consume(n)
+        return bytes
     }
 
     /// Test seam, never set by the app: awaited before every send so

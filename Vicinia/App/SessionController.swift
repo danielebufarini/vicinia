@@ -128,6 +128,12 @@ final class SessionController {
     private(set) var clipboard: ClipboardBridge?
     /// The explicit Send panel (system paste control) is shown.
     var clipboardSendShown = false
+    /// Native file copy of a live session (nil for local sources).
+    private(set) var files: FileTransfers?
+    /// The system document picker for sending files is shown.
+    var filePickerShown = false
+    /// The list of file transfers is shown.
+    var transfersShown = false
     @ObservationIgnored private let pasteboard: any LocalPasteboard
     /// The app's single-session owner (`.shared` unless a test injects its own).
     @ObservationIgnored let slot: LiveSessionSlot
@@ -554,6 +560,8 @@ final class SessionController {
         // teardown below are unchanged.
         lifetime?.end(.voluntaryClose)
         clipboardSendShown = false
+        filePickerShown = false
+        transfersShown = false
         toolbar.sessionEnded()
         inputReady = false
         inputRecovery = nil
@@ -704,11 +712,15 @@ final class SessionController {
             self.session = session
             liveSessionCreated = true
             let clipboard = startClipboard(session)
+            let fileReader = startFiles(session).map {
+                FileTransfers.reader(engine: $0.engine, owner: $0, gate: session.accessoryGate)
+            }
             let claim = liveClaim, slot = self.slot
             Task { [weak self, weak clipboard, session] in
                 await session.bindClipboard { [weak clipboard] event in
                     Task { @MainActor in clipboard?.handle(event) }
                 }
+                if let fileReader { await session.bindFiles(fileReader) }
                 await session.bindInput(epoch: { [weak self, weak session] epoch, ready in
                     Task { @MainActor in
                         guard let self, let session, !self.stopped, self.session === session,
@@ -742,6 +754,7 @@ final class SessionController {
         if [.idle, .disconnecting, .failed].contains(p) {
             lifetime?.end(.sessionEnded)
             clipboardSendShown = false
+            filePickerShown = false
             if let liveClaim {
                 slot.beginTeardown(liveClaim)                  // freed once teardown completes
                 if !liveSessionCreated { slot.finish(liveClaim) } // failed before any session: nothing to tear down
@@ -841,6 +854,47 @@ final class SessionController {
         })
         clipboard = bridge
         return bridge
+    }
+
+    // MARK: file copy
+
+    /// One owner per live session, registered with the lifetime like the
+    /// clipboard: it shares the session's accessory gate and revocation path.
+    private func startFiles(_ session: HPSSSession) -> FileTransfers? {
+        guard let lifetime else { return nil }
+        let gate = session.accessoryGate
+        let files = FileTransfers(port: .session(session))
+        lifetime.register("files", grant: { authorization in
+            gate.grant(authorization.accessoryToken)
+            files.grant(authorization)
+        }, revoke: { [weak session] reason in
+            gate.revoke()
+            files.revoke(reason)
+            Task { await session?.purgeAccessories() }
+        }, end: { [weak session] in
+            gate.revoke()
+            files.end()
+            Task { await session?.purgeAccessories() }
+        })
+        self.files = files
+        return files
+    }
+
+    func presentFilePicker() {
+        guard files?.isAuthorized == true, !stopped else { return }
+        filePickerShown = true
+    }
+
+    /// The picker's callback: the system copies exist only until it returns.
+    func sendFiles(_ urls: [URL]) {
+        filePickerShown = false
+        guard !stopped else { return }
+        files?.upload(urls)
+    }
+
+    func presentTransfers() {
+        guard files != nil, !stopped else { return }
+        transfersShown = true
     }
 
     /// An automatic clipboard read may start only while this

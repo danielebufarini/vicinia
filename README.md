@@ -10,7 +10,7 @@ mouse or trackpad.
 
 This experimental branch introduces remote audio playback, bidirectional
 clipboard synchronization, more precise scrolling and touch gestures, and
-more coherent desktop updates.
+more coherent desktop updates, and native file transfer.
 
 Vicinia 2.0 is under active development. Features and behavior may change before the stable release.
 
@@ -18,6 +18,7 @@ For the current stable version, see the `main` branch.
 
 ### What's new in 2.0 Alpha
 
+- Native file transfer between your device and the Mac.
 - Remote audio playback with audio/video synchronization.
 - Manual and opt-in automatic bidirectional clipboard synchronization.
 - Updated radial session controls with dedicated Audio and Keyboard menus.
@@ -53,9 +54,31 @@ For the current stable version, see the `main` branch.
   the update before displaying it together, rather than presenting parts
   of the same update separately. No additional playback buffer is used.
 
-Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications. File transfers are not yet supported.
+Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications.
 
 The observed HPSS clipboard exchange does not provide a confirmed request/reply correlation mechanism. Under certain conditions, a late reply may replace local clipboard content with stale remote data. See [HPSS Protocol Documentation](Docs/HPSS_PROTOCOL.md) for further details.
+
+### File transfer
+
+Vicinia copies files in both directions using macOS Screen Sharing. The Mac
+does not need an additional agent.
+
+- **Send to Mac.** Open **Files › Send Files to Mac Desktop…** in the session
+  controls and select one or more files in the system document picker.
+- **Copy to your device.** Drag one or more files in the remote Finder, then
+  release and tap the explicit **Copy** action in Vicinia. Completed downloads
+  appear in Files under **On My iPad** or **On My iPhone**, then
+  **Vicinia › Download**.
+- **Manage transfers.** Open **Files › Transfers** to see progress, results or
+  cancel a transfer. For a local name conflict, choose **Keep Both**,
+  **Don't Save** or **Replace**. The Mac handles upload name conflicts and
+  Vicinia shows the result it reports.
+
+The Alpha streams regular files, including large files. Folders, packages and
+symbolic links are excluded. Transfers run in the active session and have no
+resume feature. File transfers, including consecutive downloads, were
+checked on an iPad with a Mac. Physical
+end-to-end checksum and session-interruption checks remain outstanding.
 
 ### Known limitations
 
@@ -183,6 +206,7 @@ in the 2.0 Alpha branch, with further improvements planned.
 
 ### Available in 2.0 Alpha
 
+- Native file transfer in both directions.
 - Remote audio playback with audio/video synchronization.
 - Bidirectional clipboard synchronization.
 - Native precision scrolling and scroll momentum.
@@ -194,8 +218,8 @@ in the 2.0 Alpha branch, with further improvements planned.
 
 ### Next priorities
 
-- **File transfer:** sending and receiving files, with a transfer shelf.
-- **Drag and drop:** moving content between your device and the remote Mac.
+- **Drag and drop and the transfer shelf:** dragging files between local apps
+  and the remote Mac, with a shelf for completed transfers.
 
 ### Planned features
 

@@ -132,6 +132,15 @@ enum ServerMessage {
     case clipboardSend([UInt8])
     /// 0x1f beyond the inbound bound: its payload is skipped unread.
     case clipboardOversize(compressed: Int)
+    /// 0x22: one file copy message, handed to the transfer owner.
+    case fileCopy(FileCopyWire.Message)
+    /// 0x20: the Mac's drag (header and still-compressed archive), handed to the transfer owner.
+    case remoteDrag([UInt8])
+    /// 0x20 beyond the inbound bound: its payload is skipped unread.
+    case remoteDragOversize(compressed: Int)
+    /// 0x1e: the Mac folder where a drag started by this client was dropped
+    /// (nil: a path longer than a POSIX path, skipped unread).
+    case dropDestination(drag: UInt32, path: [UInt8]?)
 }
 
 enum ParseResult {
@@ -178,6 +187,36 @@ enum ServerMessageParser {
                 return .discard(.clipboardOversize(compressed: n), consumed: ClipboardWire.headerLength, skip: n)
             }
             return b.count >= total ? .complete(.clipboardSend(Array(b[0 ..< total])), consumed: total) : .needMore
+        case FileCopyWire.messageType:                  // file copy: pad, u32 length of the rest
+            guard b.count >= FileCopyWire.prefixLength else { return .needMore }
+            let n = Int(b[2]) << 24 | Int(b[3]) << 16 | Int(b[4]) << 8 | Int(b[5])
+            guard (FileCopyWire.minimumLength...FileCopyWire.maximumLength).contains(n) else {
+                throw WireError.invalid("file copy length")
+            }
+            let total = FileCopyWire.prefixLength + n
+            guard b.count >= total else { return .needMore }
+            return .complete(.fileCopy(try FileCopyWire.Message(Array(b[0 ..< total]))), consumed: total)
+        case DragWire.dragType:                         // drag: pad×3, u32 drag, u32 inflated, u32 compressed
+            guard b.count >= DragWire.dragHeaderLength else { return .needMore }
+            let n = Int(b[12]) << 24 | Int(b[13]) << 16 | Int(b[14]) << 8 | Int(b[15])
+            // The drag archive has the pasteboard's native framing bound; beyond it, a violation.
+            guard n <= ClipboardWire.nativeMaximum else { throw WireError.invalid("drag length") }
+            let total = DragWire.dragHeaderLength + n
+            guard n <= inboundClipboard else {
+                return .discard(.remoteDragOversize(compressed: n), consumed: DragWire.dragHeaderLength, skip: n)
+            }
+            return b.count >= total ? .complete(.remoteDrag(Array(b[0 ..< total])), consumed: total) : .needMore
+        case DragWire.dropDestinationType:              // drop destination: pad×3, u32 drag, u32 length, path
+            guard b.count >= DragWire.dropHeaderLength else { return .needMore }
+            let drag = UInt32(b[4]) << 24 | UInt32(b[5]) << 16 | UInt32(b[6]) << 8 | UInt32(b[7])
+            let n = Int(b[8]) << 24 | Int(b[9]) << 16 | Int(b[10]) << 8 | Int(b[11])
+            guard n <= DragWire.maximumDropLength else { throw WireError.invalid("drop destination length") }
+            guard n <= FileCopyWire.maximumPath else {
+                return .discard(.dropDestination(drag: drag, path: nil), consumed: DragWire.dropHeaderLength, skip: n)
+            }
+            let total = DragWire.dropHeaderLength + n
+            guard b.count >= total else { return .needMore }
+            return .complete(.dropDestination(drag: drag, path: Array(b[DragWire.dropHeaderLength ..< total])), consumed: total)
         default:
             throw WireError.invalid(String(format: "undelimitable server message type 0x%02x", type))
         }

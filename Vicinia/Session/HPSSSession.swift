@@ -69,6 +69,7 @@ struct AccessoryToken: Hashable, Sendable {
 struct AccessoryProducer: Hashable, Sendable {
     let name: String
     static let clipboard = AccessoryProducer(name: "clipboard")
+    static let files = AccessoryProducer(name: "files")
 }
 
 /// Result of one accessory write. Three stages are kept apart: sealing (the
@@ -100,6 +101,8 @@ final class AccessoryGate: Sendable {
     private let current = Mutex<AccessoryToken?>(nil)
     func grant(_ token: AccessoryToken) { current.withLock { $0 = token } }
     func revoke() { current.withLock { $0 = nil } }
+    /// The grant in force now (nil while revoked).
+    var token: AccessoryToken? { current.withLock { $0 } }
     func isValid(_ token: AccessoryToken) -> Bool { current.withLock { $0 == token } }
     /// Seals only while `token` is current, holding the gate meanwhile; nil when it is not.
     func sealing(_ token: AccessoryToken, _ seal: () throws -> [UInt8]) throws -> [UInt8]? {
@@ -117,6 +120,19 @@ enum ClipboardEvent: Sendable {
     case content([UInt8])
     /// A 0x1f message beyond the inbound bound, discarded unread.
     case oversize(compressed: Int)
+}
+
+/// What the control reader hands to the file transfer owner (never logged).
+enum FileEvent: Sendable {
+    /// One 0x22 message: the reader waits until the owner has taken it, so
+    /// received file data is written at the pace it is read, never buffered whole.
+    case copy(FileCopyWire.Message)
+    /// One complete 0x20 message (the Mac's drag), still compressed.
+    case drag([UInt8])
+    /// A 0x20 message beyond the inbound bound, discarded unread.
+    case dragOversize(compressed: Int)
+    /// 0x1e: where a drag started by this client was dropped (raw path, nil if overlong).
+    case dropDestination(drag: UInt32, path: [UInt8]?)
 }
 
 actor HPSSSession {
@@ -166,7 +182,9 @@ actor HPSSSession {
     func bindMediaStall(_ handler: @escaping @Sendable (Double?) -> Void) { onMediaStall = handler }
     private var onClipboard: (@Sendable (ClipboardEvent) -> Void)?
     func bindClipboard(_ handler: @escaping @Sendable (ClipboardEvent) -> Void) { onClipboard = handler }
-    /// Bytes of an oversize clipboard payload still to be skipped as records arrive.
+    private var onFiles: (@Sendable (FileEvent) async -> Void)?
+    func bindFiles(_ handler: @escaping @Sendable (FileEvent) async -> Void) { onFiles = handler }
+    /// Bytes of an oversize clipboard or drag payload still to be skipped as records arrive.
     private var discardRemaining = 0
 
     // MARK: media recovery: bounded, no automatic reconnect
@@ -691,6 +709,23 @@ actor HPSSSession {
         }
     }
 
+    /// The Mac declared native file copy (0x22) for this connection and does
+    /// not restrict it to observing (server flag bit 0).
+    var acceptsFileCopy: Bool {
+        guard !finished, !tearingDown, let hostCommands else { return false }
+        return hostCommands.accepts(FileCopyWire.messageType) && hostCommands.flags & 1 == 0
+    }
+
+    /// Stops one file transfer this client opened. Like the input release it
+    /// ends a remote effect and carries no content, so it is an ordinary
+    /// ordered control write, also sent after a revocation; the Mac answers
+    /// nothing. Never terminal for the session.
+    func stopFileCopy(transfer: UInt32) async {
+        guard transfer != 0, !finished, !tearingDown, records != nil else { return }
+        stats["files.stop", default: 0] += 1
+        try? await sendSealed(FileCopyWire.stop(transfer: transfer))
+    }
+
     /// After a revocation: drops queued accessory writes whose token is no
     /// longer current; their callers learn they were never sent. The write
     /// being sent, if any, is not recalled.
@@ -873,6 +908,18 @@ actor HPSSSession {
         case .clipboardOversize(let compressed):
             stats["clipboard.oversizeDiscarded", default: 0] += 1
             onClipboard?(.oversize(compressed: compressed))
+        case .fileCopy(let message):
+            stats["files.received", default: 0] += 1
+            await onFiles?(.copy(message))
+        case .remoteDrag(let message):
+            stats["drag.received", default: 0] += 1
+            await onFiles?(.drag(message))
+        case .remoteDragOversize(let compressed):
+            stats["drag.oversizeDiscarded", default: 0] += 1
+            await onFiles?(.dragOversize(compressed: compressed))
+        case .dropDestination(let drag, let path):
+            stats["drag.dropDestination", default: 0] += 1
+            await onFiles?(.dropDestination(drag: drag, path: path))
         }
         return [.other]
     }
