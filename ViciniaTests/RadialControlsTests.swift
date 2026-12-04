@@ -128,44 +128,38 @@ private func fireTapRecognizer(_ recognizer: UITapGestureRecognizer,
 
 @Suite("Radial menu layout and placement")
 struct RadialMenuLayoutTests {
-    @Test(arguments: [false, true])
-    func diameterTargets180To220AndAdaptsToAvailableSpace(_ includesAudio: Bool) {
+    @Test
+    func diameterAdaptsToAvailableSpaceAndAccessibilityText() {
         let iPhoneLandscape = RadialMenuLayout(
             containerSize: CGSize(width: 912, height: 420),
             safeAreaInsets: EdgeInsets(top: 0, leading: 68, bottom: 20, trailing: 68),
-            anchor: CGPoint(x: 456, y: 210),
-            includesAudio: includesAudio
+            anchor: CGPoint(x: 456, y: 210)
         )
-        #expect((180...220).contains(iPhoneLandscape.diameter))
-        #expect(iPhoneLandscape.commands.count == (includesAudio ? 4 : 3))
+        #expect(iPhoneLandscape.diameter == 240 && iPhoneLandscape.itemDiameter == 56)
         #expect(iPhoneLandscape.hubDiameter >= 44 && iPhoneLandscape.itemDiameter >= 44)
         #expect(iPhoneLandscape.center == CGPoint(x: 456, y: 210))
 
         let iPadLandscape = RadialMenuLayout(
             containerSize: CGSize(width: 1194, height: 834),
             safeAreaInsets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0),
-            anchor: CGPoint(x: 600, y: 420),
-            includesAudio: includesAudio
+            anchor: CGPoint(x: 600, y: 420)
         )
-        #expect((180...220).contains(iPadLandscape.diameter))
+        #expect(iPadLandscape.diameter == RadialMenuLayout.preferredDiameter)
         #expect(iPadLandscape.center == CGPoint(x: 600, y: 420))
 
         let accessibility = RadialMenuLayout(
             containerSize: CGSize(width: 420, height: 912),
             safeAreaInsets: EdgeInsets(top: 62, leading: 0, bottom: 34, trailing: 0),
             anchor: CGPoint(x: 210, y: 450),
-            includesAudio: includesAudio,
             isAccessibilityTextSize: true
         )
-        #expect((180...220).contains(accessibility.diameter))
-        #expect(accessibility.diameter >= iPhoneLandscape.diameter)
+        #expect(accessibility.diameter == 264 && accessibility.itemDiameter == 62)
 
         // Tight container adapts smoothly without dropping below 44x44 targets.
         let compact = RadialMenuLayout(
             containerSize: CGSize(width: 212, height: 212),
             safeAreaInsets: EdgeInsets(),
-            anchor: CGPoint(x: 106, y: 106),
-            includesAudio: includesAudio
+            anchor: CGPoint(x: 106, y: 106)
         )
         #expect(compact.diameter == 188)
         #expect(compact.hubDiameter >= 44 && compact.itemDiameter >= 44)
@@ -173,15 +167,20 @@ struct RadialMenuLayoutTests {
         let extreme = RadialMenuLayout(
             containerSize: CGSize(width: 160, height: 160),
             safeAreaInsets: EdgeInsets(),
-            anchor: CGPoint(x: 80, y: 80),
-            includesAudio: includesAudio
+            anchor: CGPoint(x: 80, y: 80)
         )
         #expect(extreme.hubDiameter >= 44 && extreme.itemDiameter >= 44)
         #expect(extreme.diameter <= 160)
+
+        let narrow = RadialMenuLayout(safeRect: CGRect(x: 0, y: 0, width: 140, height: 200), anchor: nil)
+        #expect(narrow.safeRect.contains(narrow.menuFrame))
+        #expect(narrow.orbitRadius > (narrow.itemDiameter + narrow.hubDiameter) / 2)
+        let top = narrow.center(for: .display), next = narrow.center(for: .pan)
+        #expect(hypot(top.x - next.x, top.y - next.y) >= narrow.itemDiameter - 0.01)
     }
 
-    @Test(arguments: [false, true])
-    func radialCommandsAreNonOverlappingAndContainedWithinMenuCircle(_ includesAudio: Bool) {
+    @Test
+    func radialCommandsAreNonOverlappingAndContainedWithinMenuCircle() {
         for (size, isAX) in [
             (CGSize(width: 912, height: 420), false),
             (CGSize(width: 420, height: 912), true),
@@ -192,13 +191,16 @@ struct RadialMenuLayoutTests {
                 containerSize: size,
                 safeAreaInsets: EdgeInsets(),
                 anchor: CGPoint(x: size.width / 2, y: size.height / 2),
-                includesAudio: includesAudio,
                 isAccessibilityTextSize: isAX
             )
             #expect(layout.hubDiameter >= 44 && layout.itemDiameter >= 44)
-            let commands = layout.commands
-            #expect(commands == (includesAudio ? [.options, .audio, .keyboard, .close] : [.options, .keyboard, .close]))
-            for command in commands {
+            let commands = RadialMenuLayout.Command.allCases
+            #expect(commands == [.display, .pan, .input, .keyboard, .close, .audio, .clipboard, .files])
+            for (slot, command) in commands.enumerated() {
+                let offset = layout.offset(for: command)
+                let angleFromTop = (atan2(offset.height, offset.width) * 180 / .pi + 450)
+                    .truncatingRemainder(dividingBy: 360)
+                #expect(abs(angleFromTop - CGFloat(slot * 45)) < 0.01)
                 let c = layout.center(for: command)
                 let distFromHub = hypot(c.x - layout.center.x, c.y - layout.center.y)
                 #expect(distFromHub >= (layout.hubDiameter + layout.itemDiameter) / 2 + 3.9)
@@ -208,14 +210,14 @@ struct RadialMenuLayoutTests {
                 for j in (i + 1)..<commands.count {
                     let a = layout.center(for: commands[i]), b = layout.center(for: commands[j])
                     let separation = hypot(a.x - b.x, a.y - b.y)
-                    #expect(separation > layout.itemDiameter + 20)
+                    #expect(separation >= layout.itemDiameter - 0.01)
                 }
             }
         }
     }
 
-    @Test(arguments: [false, true])
-    func clampsEdgeAndCornerAnchorsInsideSafeAreasInPortraitAndLandscape(_ includesAudio: Bool) {
+    @Test
+    func clampsEdgeAndCornerAnchorsInsideSafeAreasInPortraitAndLandscape() {
         let cases: [(CGSize, EdgeInsets)] = [
             (CGSize(width: 912, height: 420), EdgeInsets(top: 0, leading: 68, bottom: 20, trailing: 68)),   // iPhone landscape
             (CGSize(width: 420, height: 912), EdgeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)),   // iPhone portrait
@@ -241,8 +243,7 @@ struct RadialMenuLayoutTests {
                 let layout = RadialMenuLayout(
                     containerSize: size,
                     safeAreaInsets: insets,
-                    anchor: anchor,
-                    includesAudio: includesAudio
+                    anchor: anchor
                 )
                 #expect(safeRect.contains(layout.menuFrame))
                 #expect(layout.menuFrame.minX >= safeRect.minX + RadialMenuLayout.edgeMargin - 0.5)
@@ -253,14 +254,13 @@ struct RadialMenuLayoutTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func orientationRotationReclampsPreviouslyAnchoredMenuInsideNewSafeArea(_ includesAudio: Bool) {
+    @Test
+    func orientationRotationReclampsPreviouslyAnchoredMenuInsideNewSafeArea() {
         let landscapeAnchor = CGPoint(x: 820, y: 200)
         let landscape = RadialMenuLayout(
             containerSize: CGSize(width: 912, height: 420),
             safeAreaInsets: EdgeInsets(top: 0, leading: 68, bottom: 20, trailing: 68),
-            anchor: landscapeAnchor,
-            includesAudio: includesAudio
+            anchor: landscapeAnchor
         )
         #expect(landscape.safeRect.contains(landscape.menuFrame))
 
@@ -268,8 +268,7 @@ struct RadialMenuLayoutTests {
         let portrait = RadialMenuLayout(
             containerSize: CGSize(width: 420, height: 912),
             safeAreaInsets: EdgeInsets(top: 62, leading: 0, bottom: 34, trailing: 0),
-            anchor: landscapeAnchor,
-            includesAudio: includesAudio
+            anchor: landscapeAnchor
         )
         #expect(portrait.safeRect.contains(portrait.menuFrame))
         #expect(portrait.center.x <= 420 - RadialMenuLayout.edgeMargin - portrait.radius + 0.5)
@@ -375,7 +374,7 @@ struct RadialToolbarStateTests {
     }
 
     /// Two-finger touch events over radial buttons
-    /// must never trigger Options, Audio, Keyboard, Close, or Dismiss, while
+    /// must never trigger toolbar actions or open a menu, while
     /// single-finger touches continue activating commands normally.
     @Test func multiTouchOverRadialControlsNeverActivatesCommandsAndSingleTapStillWorks() throws {
         let timers = ManualSchedule()
@@ -384,8 +383,7 @@ struct RadialToolbarStateTests {
         let layout = RadialMenuLayout(
             containerSize: CGSize(width: 800, height: 400),
             safeAreaInsets: EdgeInsets(),
-            anchor: CGPoint(x: 400, y: 200),
-            includesAudio: true
+            anchor: CGPoint(x: 400, y: 200)
         )
         var closes = 0
         let container = RadialMenuContainerView(controller: controller, layout: layout, showsAudio: true) { closes += 1 }
@@ -393,17 +391,22 @@ struct RadialToolbarStateTests {
 
         // Every radial control enables multi-touch so two fingers landing on
         // the same button are both forwarded to the ancestor toggle recognizer.
-        #expect(container.controls.count == 5)
-        let audioButton = try #require(container.audioButton)
+        #expect(container.controls.count == 7)
+        #expect(container.audioButton != nil)
         for control in container.controls {
             #expect(control.isMultipleTouchEnabled)
         }
 
+        let allFrames = container.commandButtons.mapValues(\.frame)
+        container.update(controller: controller, layout: layout, showsAudio: false) { closes += 1 }
+        container.layoutIfNeeded()
+        #expect(container.audioButton == nil)
+        #expect(container.commandButtons.mapValues(\.frame) == allFrames.filter { $0.key != .audio })
+        container.update(controller: controller, layout: layout, showsAudio: true) { closes += 1 }
+        container.layoutIfNeeded()
+
         // Simulate a two-finger direct touch touching down and lifting over each control.
-        let twoFingerButtons: [SessionToolbarControl] = [
-            container.keyboardButton, container.closeButton, container.dismissButton, container.menuButton, audioButton
-        ]
-        for button in twoFingerButtons {
+        for button in container.controls {
             let center = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
             let t1 = TouchSample(view: button, pointInView: center, type: .direct, phase: .began)
             let t2 = TouchSample(view: container, pointInView: CGPoint(x: 20, y: 20), type: .direct, phase: .began)
@@ -420,7 +423,7 @@ struct RadialToolbarStateTests {
             let e2 = TouchSample(view: container, pointInView: CGPoint(x: 20, y: 20), type: .direct, phase: .ended)
             button.touchesEnded([e1], with: TouchEventSample(touches: [e1, e2]))
         }
-        #expect(!controller.keyboardShown && closes == 0 && controller.toolbar.isVisible)
+        #expect(!controller.keyboardShown && !controller.panEnabled && closes == 0 && controller.toolbar.isVisible)
 
         // Single-finger primary activation still works for Close, Dismiss, and Keyboard.
         container.closeButton.sendActions(for: .touchDown)
@@ -442,10 +445,213 @@ struct RadialToolbarStateTests {
 @Suite("Radial controls live view, gesture coordination, Release policy and Escape preservation", .serialized)
 @MainActor
 struct RadialControlsLiveViewTests {
+    @Test func longCommandLabelsClearTheGlassRimAtSystemTextSize() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let category = UIApplication.shared.preferredContentSizeCategory
+        let controller = SessionController()
+        let layout = RadialMenuLayout(safeRect: CGRect(x: 0, y: 0, width: 420, height: 600),
+                                      anchor: nil, isAccessibilityTextSize: category.isAccessibilityCategory)
+        let container = RadialMenuContainerView(controller: controller, layout: layout) {}
+        host.view.addSubview(container)
+        container.layoutIfNeeded()
+        let clipboard = SessionMenuControl(controller: controller, kind: .clipboard)
+        clipboard.frame = CGRect(x: 0, y: 0, width: layout.itemDiameter, height: layout.itemDiameter)
+        host.view.addSubview(clipboard)
+
+        for (button, title) in [(container.keyboardButton as SessionToolbarControl, "Keyboard"), (clipboard, "Clipboard")] {
+            button.layoutIfNeeded()
+            let label = try #require(button.titleLabel)
+            #expect(label.attributedText?.string == title || label.text == title)
+            let naturalSize = label.sizeThatFits(CGSize(width: 1000, height: 1000))
+            #expect(naturalSize.width <= label.bounds.width + 0.5)
+
+            // Measure the rendered label ink in the production button, including UIKit's alignment.
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 3
+            format.opaque = false
+            let rendered = UIGraphicsImageRenderer(size: button.bounds.size, format: format).image { image in
+                let origin = label.convert(label.bounds.origin, to: button)
+                image.cgContext.translateBy(x: origin.x, y: origin.y)
+                label.layer.render(in: image.cgContext)
+            }
+            let bitmap = try #require(rendered.cgImage)
+            let width = bitmap.width, height = bitmap.height
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            try pixels.withUnsafeMutableBytes { data in
+                let context = try #require(CGContext(data: data.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(bitmap, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            var outermost: CGFloat = 0
+            for y in 0..<height {
+                for x in 0..<width where pixels[(y * width + x) * 4 + 3] > 64 {
+                    outermost = max(outermost, hypot(CGFloat(x) + 0.5 - CGFloat(width) / 2,
+                                                    CGFloat(y) + 0.5 - CGFloat(height) / 2) / format.scale)
+                }
+            }
+            let clearance = layout.itemDiameter / 2 - outermost
+            print("\(title), \(category.rawValue), \(layout.itemDiameter) pt item: \(clearance) pt rendered title clearance")
+            #expect(outermost > 0 && clearance > 0)
+        }
+    }
+
+    @Test func repositioningStaysLocalAndEndsWithTheCurrentPresentation() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let insets = UIEdgeInsets(top: 0, left: 68, bottom: 20, right: 68)
+        let window = SafeAreaTestWindow(windowScene: scene, frame: CGRect(x: 0, y: 0, width: 912, height: 420),
+                                        safeAreaInsets: insets)
+        let timers = ManualSchedule(), controller = SessionController(toolbar: makeRadialToolbar(timers))
+        let toolbar = controller.toolbar
+        var closes = 0
+        let host = SessionHostingController(rootView: SessionView(source: SessionSource(id: "radial-reposition", clipURL: nil),
+                                                                  controller: controller, onClose: { closes += 1 }))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try #require(await settleWindow(window) { toolbar.canDismiss && toolbar.isDismissalPending })
+        let initialAnchor = CGPoint(x: 456, y: 200)
+        toolbar.dismiss()
+        try #require(await settleWindow(window) { findViews(RadialMenuContainerView.self, in: host.view).isEmpty })
+        toolbar.toggle(at: initialAnchor)
+        try #require(await settleWindow(window) { findViews(RadialMenuContainerView.self, in: host.view).first?.window === window })
+        let menu = try #require(findViews(RadialMenuContainerView.self, in: host.view).first)
+        let desktop = try #require(findViews(DesktopView.self, in: host.view).first)
+        let coordinator = try #require(menu.gestureCoordinator)
+        let renderer = try #require(controller.renderer)
+        renderer.zoom = 2
+        renderer.pan = CGPoint(x: 30, y: -12)
+        var remote: [ViewInput] = []
+        let wiredInput = desktop.onInput
+        desktop.onInput = { event in remote.append(event); wiredInput?(event) }
+        let pan = PanGestureSample()
+        let recognize = menu.repositionRecognizer
+        #expect(recognize.view === menu && !menu.isDescendant(of: desktop))
+        #expect(!menu.gestureRecognizerShouldBegin(recognize))
+        #expect(!coordinator.gestureRecognizer(coordinator.radialTwoFingerDoubleTap, shouldBeRequiredToFailBy: recognize))
+        #expect(recognize.maximumNumberOfTouches == 1 && recognize.allowedScrollTypesMask.isEmpty)
+
+        func center() -> CGPoint { menu.convert(menu.dismissButton.center, to: window) }
+        func surface() -> CGPoint {
+            CGPoint(x: menu.bounds.midX, y: (menu.displayButton.frame.maxY + menu.dismissButton.frame.minY) / 2)
+        }
+        func admitted(_ point: CGPoint, hit: UIView? = nil) -> Bool {
+            let view = hit ?? window.hitTest(menu.convert(point, to: window), with: nil)
+            let touch = TouchSample(view: view, pointInView: view.map { menu.convert(point, to: $0) } ?? point)
+            return menu.gestureRecognizer(recognize, shouldReceive: touch)
+        }
+        func fire(_ state: UIGestureRecognizer.State, at point: CGPoint) {
+            pan.sampleState = state
+            pan.point = point
+            _ = menu.perform(NSSelectorFromString("handleReposition:"), with: pan)
+        }
+
+        try #require(await settleWindow(window) { abs(center().x - initialAnchor.x) < 0.5 && abs(center().y - initialAnchor.y) < 0.5 })
+        let isAccessibilitySize = UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory
+        let layout = RadialMenuLayout(safeRect: window.bounds.inset(by: insets), anchor: initialAnchor,
+                                      isAccessibilityTextSize: isAccessibilitySize)
+        let hub = menu.dismissButton.center
+        #expect(!admitted(hub))
+        for slot in RadialMenuLayout.Command.allCases {
+            let offset = layout.offset(for: slot)
+            let point = CGPoint(x: hub.x + offset.width, y: hub.y + offset.height)
+            #expect(!admitted(point))
+            // Reserved slots still exclude their inward halves even with no button to hit.
+            let inward = CGPoint(x: hub.x + offset.width * 0.90, y: hub.y + offset.height * 0.90)
+            #expect(!admitted(inward, hit: menu))
+        }
+        #expect(!admitted(CGPoint(x: menu.bounds.midX, y: 2), hit: menu))
+        #expect(!admitted(.zero))
+        let interaction = try #require(menu.displayButton.contextMenuInteraction)
+        menu.displayButton.contextMenuInteraction(interaction, willDisplayMenuFor: UIContextMenuConfiguration(), animator: nil)
+        #expect(!admitted(surface(), hit: menu))
+        menu.displayButton.contextMenuInteraction(interaction, willEndFor: UIContextMenuConfiguration(), animator: nil)
+
+        let anchor = center()
+        let contact = menu.convert(surface(), to: window)
+        try #require(window.hitTest(contact, with: nil) === menu && admitted(surface()) && menu.gestureRecognizerShouldBegin(recognize))
+        let previousTimer = try #require(timers.live.first)
+        fire(.began, at: CGPoint(x: contact.x + 8, y: contact.y))
+        #expect(center() == anchor && toolbar.repositionedCenter == nil)
+        #expect(toolbar.isControlPressed && previousTimer.cancelled && timers.live.isEmpty)
+        timers.fire(previousTimer)
+        #expect(toolbar.isVisible)
+
+        // Move across the location that was occupied by Display at touch-down.
+        let crossing = menu.convert(menu.displayButton.center, to: window)
+        fire(.changed, at: crossing)
+        let translatedCenter = CGPoint(x: anchor.x + (crossing.x - contact.x), y: anchor.y + (crossing.y - contact.y))
+        try #require(await settleWindow(window) { abs(center().y - translatedCenter.y) < 0.5 })
+        #expect(abs(center().x - translatedCenter.x) < 0.5)
+        #expect(toolbar.isControlPressed && timers.live.isEmpty)
+        fire(.changed, at: CGPoint(x: 2000, y: 2000))
+        let clamped = layout.clampedCenter(CGPoint(x: 2000, y: 2000))
+        try #require(await settleWindow(window) { abs(center().x - clamped.x) < 0.5 && abs(center().y - clamped.y) < 0.5 })
+        #expect(layout.safeRect.contains(menu.convert(menu.bounds, to: window)))
+        fire(.ended, at: .zero)
+        #expect(!toolbar.isControlPressed && timers.live.first?.delay == .seconds(5))
+        #expect(toolbar.repositionedCenter == clamped && toolbar.isVisible)
+        #expect(remote.isEmpty && renderer.zoom == 2 && renderer.pan == CGPoint(x: 30, y: -12))
+        #expect(!controller.panEnabled && controller.trackpad && !controller.keyboardShown && closes == 0)
+
+        func beginAgain() throws {
+            try #require(admitted(surface(), hit: menu))
+            fire(.began, at: menu.convert(surface(), to: window))
+            try #require(toolbar.isControlPressed)
+        }
+        try beginAgain()
+        fire(.cancelled, at: .zero)
+        #expect(!toolbar.isControlPressed && timers.live.first?.delay == .seconds(5))
+
+        try beginAgain()
+        toolbar.setSceneActive(false)
+        fire(.changed, at: .zero)
+        #expect(toolbar.repositionedCenter == clamped && !toolbar.isControlPressed && timers.live.isEmpty)
+        toolbar.setSceneActive(true)
+        try #require(await settleWindow(window) { timers.live.first?.delay == .seconds(5) })
+
+        try beginAgain()
+        let rotated = CGRect(x: 0, y: 0, width: 420, height: 912)
+        let rotatedInsets = UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0)
+        window.customSafeAreaInsets = rotatedInsets
+        window.frame = rotated
+        host.view.setNeedsLayout()
+        try #require(await settleWindow(window) {
+            !toolbar.isControlPressed && rotated.inset(by: rotatedInsets).contains(menu.convert(menu.bounds, to: window))
+        })
+        #expect(timers.live.first?.delay == .seconds(5))
+
+        try beginAgain()
+        toolbar.dismiss()
+        fire(.changed, at: .zero)
+        #expect(!toolbar.isControlPressed && timers.live.isEmpty)
+        try #require(await settleWindow(window) { findViews(RadialMenuContainerView.self, in: host.view).isEmpty })
+        toolbar.toggle()
+        let defaultCenter = RadialMenuLayout(safeRect: rotated.inset(by: rotatedInsets), anchor: nil,
+                                             isAccessibilityTextSize: isAccessibilitySize).center
+        try #require(await settleWindow(window) {
+            guard let reopened = findViews(RadialMenuContainerView.self, in: host.view).first else { return false }
+            let point = reopened.convert(reopened.dismissButton.center, to: window)
+            return hypot(point.x - defaultCenter.x, point.y - defaultCenter.y) < 0.5
+        })
+        #expect(toolbar.repositionedCenter == nil)
+        let reopened = try #require(findViews(RadialMenuContainerView.self, in: host.view).first)
+        let endOwner = ObjectIdentifier(reopened)
+        try #require(toolbar.beginRepositioning(control: endOwner))
+        toolbar.sessionEnded()
+        toolbar.moveRepositioning(to: .zero, control: endOwner)
+        #expect(!toolbar.isControlPressed && timers.live.isEmpty && toolbar.repositionedCenter == nil)
+    }
+
     /// Gesture routing in an actual UIWindow with SwiftUI and UIKit views:
     /// - Outside points hit `DesktopView` directly (no blocking full-screen backdrop).
     /// - Common-ancestor coordinator owns outside single-tap dismissal and two-finger
-    ///   double-tap across both `DesktopView` and all four radial buttons.
+    ///   double-tap across both `DesktopView` and the radial buttons.
     /// - Recognizer failure dependencies block only remote single-tap click while
     ///   keeping drag, pan, pinch, scroll, long-press, hover, and right-click unblocked.
     @Test func hitTestingGestureCoordinationAndRemoteGesturesWhileRadialMenuIsVisible() async throws {
@@ -513,19 +719,19 @@ struct RadialControlsLiveViewTests {
         }
         // Points inside the circular medallion between buttons hit radialContainer (never DesktopView).
         let hubCenter = radialContainer.dismissButton.center
-        let ringGapBetweenHubAndOptions = CGPoint(
+        let ringGapBetweenHubAndDisplay = CGPoint(
             x: hubCenter.x,
-            y: (radialContainer.menuButton.frame.maxY + radialContainer.dismissButton.frame.minY) / 2
+            y: (radialContainer.displayButton.frame.maxY + radialContainer.dismissButton.frame.minY) / 2
         )
-        let gapLocal = CGPoint(x: hubCenter.x, y: hubCenter.y + (radialContainer.bounds.height * 0.30))
-        #expect(window.hitTest(radialContainer.convert(ringGapBetweenHubAndOptions, to: window), with: nil) === radialContainer)
+        let gapLocal = CGPoint(x: hubCenter.x, y: (radialContainer.closeButton.frame.minY + radialContainer.dismissButton.frame.maxY) / 2)
+        #expect(window.hitTest(radialContainer.convert(ringGapBetweenHubAndDisplay, to: window), with: nil) === radialContainer)
         let gapInWindow = radialContainer.convert(gapLocal, to: window)
         #expect(window.hitTest(gapInWindow, with: nil) === radialContainer)
 
         // 3. Touch filtering and recognizer failure dependencies.
         let desktopTouch = TouchSample(view: desktop, pointInView: desktop.convert(outsidePoint, from: window))
         let desktopMouseTouch = TouchSample(view: desktop, pointInView: desktop.convert(outsidePoint, from: window), type: .indirectPointer)
-        let menuTouch = TouchSample(view: radialContainer.menuButton, pointInView: CGPoint(x: 32, y: 32))
+        let menuTouch = TouchSample(view: radialContainer.displayButton, pointInView: CGPoint(x: 32, y: 32))
         let keyboardTouch = TouchSample(view: radialContainer.keyboardButton, pointInView: CGPoint(x: 32, y: 32))
         let closeTouch = TouchSample(view: radialContainer.closeButton, pointInView: CGPoint(x: 32, y: 32))
         let dismissTouch = TouchSample(view: radialContainer.dismissButton, pointInView: CGPoint(x: 24, y: 24))
@@ -570,12 +776,12 @@ struct RadialControlsLiveViewTests {
         #expect(!coordinator.gestureRecognizer(coordinator.radialTwoFingerDoubleTap, shouldBeRequiredToFailBy: desktop.pinchRecognizer))
         #expect(!coordinator.gestureRecognizer(coordinator.radialTwoFingerDoubleTap, shouldBeRequiredToFailBy: desktop.longPressRecognizer))
         // Non-long-press recognizers on SessionMenuControl (e.g. menu presentation) yield to two-finger double tap.
-        for recognizer in radialContainer.menuButton.gestureRecognizers ?? [] {
+        for recognizer in radialContainer.displayButton.gestureRecognizers ?? [] {
             let isLongHold = (recognizer as? UILongPressGestureRecognizer).map { $0.minimumPressDuration > 0.1 } ?? false
             #expect(coordinator.gestureRecognizer(coordinator.radialTwoFingerDoubleTap, shouldBeRequiredToFailBy: recognizer) == !isLongHold)
         }
 
-        // Pressing a radial control or opening the Options menu suspends outside tap dismissal.
+        // Pressing a radial control or opening a command menu suspends outside tap dismissal.
         radialContainer.keyboardButton.sendActions(for: .touchDown)
         #expect(!coordinator.gestureRecognizer(coordinator.outsideDismissTap, shouldReceive: desktopTouch))
         radialContainer.keyboardButton.sendActions(for: .touchCancel)
@@ -750,7 +956,7 @@ struct RadialControlsLiveViewTests {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         try #require(await settleWindow(window) {
-            findViews(SessionMenuControl.self, in: host.view).count == 1
+            findViews(RadialMenuContainerView.self, in: host.view).count == 1
                 && findViews(SessionDismissButton.self, in: host.view).count == 1
                 && controller.toolbar.stage == .established
         })
@@ -760,21 +966,18 @@ struct RadialControlsLiveViewTests {
         let wiredOnInput = desktop.onInput
         desktop.onInput = { event in remoteInputs.append(event); wiredOnInput?(event) }
 
-        let menuButton = try #require(findViews(SessionMenuControl.self, in: host.view).first)
+        let menuButton = try #require(findViews(RadialMenuContainerView.self, in: host.view).first?.displayButton)
         let actionButtons = findViews(SessionActionButton.self, in: host.view)
         let dismissButton = try #require(findViews(SessionDismissButton.self, in: host.view).first)
         let radialContainer = try #require(findViews(RadialMenuContainerView.self, in: host.view).first)
 
-        // Non-live session (no live audio): exactly three radial commands (Options, Keyboard, Close)
-        // plus central dismiss hub; exact SF Symbols; never Audio, Fit, Esc, or HUD on the ring.
-        #expect(menuButton.configuration?.title == "Options")
-        #expect(menuButton.radialSymbolName == "gearshape" && menuButton.configuration?.image != nil)
+        // Replay omits Audio, Clipboard and Files without moving the other slots.
+        #expect(radialContainer.controls.map(\.accessibilityIdentifier) == [
+            "radial.display", "radial.pan", "radial.input", "radial.keyboard", "radial.close", "radial.dismiss",
+        ])
         #expect(findViews(AudioMenuControl.self, in: host.view).isEmpty)
-        #expect(Set(actionButtons.compactMap { $0.configuration?.title }) == ["Keyboard", "Close"])
-        #expect(actionButtons.count == 2)
-        #expect(!actionButtons.contains { $0.configuration?.title == "Fit" })
-        #expect(!actionButtons.contains { $0.configuration?.title == "Esc" })
-        #expect(!actionButtons.contains { $0.configuration?.title?.contains("HUD") == true })
+        #expect(Set(actionButtons.compactMap { $0.configuration?.title }) == ["Pan", "Keyboard", "Close"])
+        #expect(menuButton.radialSymbolName == "display" && menuButton.configuration?.image != nil)
 
         // Accessibility labels, values, hints, identifiers, SF Symbols, traversal order, and >= 44x44 targets.
         let keyboardButton = try #require(actionButtons.first { $0.configuration?.title == "Keyboard" })
@@ -782,9 +985,9 @@ struct RadialControlsLiveViewTests {
         #expect(keyboardButton.radialSymbolName == "keyboard" && keyboardButton.configuration?.image != nil)
         #expect(closeButton.radialSymbolName == "rectangle.portrait.and.arrow.right" && closeButton.configuration?.image != nil)
         #expect(dismissButton.radialSymbolName == "xmark" && dismissButton.configuration?.image != nil)
-        #expect(menuButton.accessibilityLabel == "Options")
-        #expect(menuButton.accessibilityIdentifier == "radial.options")
-        #expect(menuButton.accessibilityHint == "Opens display, fit and input options.")
+        #expect(menuButton.accessibilityLabel == "Display")
+        #expect(menuButton.accessibilityIdentifier == "radial.display")
+        #expect(menuButton.accessibilityHint == "Opens resolution and Fit options.")
         #expect(keyboardButton.accessibilityLabel == "Keyboard")
         #expect(keyboardButton.accessibilityIdentifier == "radial.keyboard")
         #expect(keyboardButton.accessibilityValue == "Hidden")
@@ -794,30 +997,29 @@ struct RadialControlsLiveViewTests {
         #expect(closeButton.accessibilityHint == "Ends the session.")
         #expect(dismissButton.accessibilityLabel == "Dismiss session controls")
         #expect(dismissButton.isEnabled)
-        #expect((radialContainer.accessibilityElements as? [NSObject]) == [menuButton, keyboardButton, closeButton, dismissButton])
-        for control in [menuButton as UIView, keyboardButton, closeButton, dismissButton] {
+        #expect((radialContainer.accessibilityElements as? [NSObject]) == radialContainer.controls)
+        for control in radialContainer.controls {
             #expect(control.bounds.width >= 44 && control.bounds.height >= 44)
         }
 
-        // Options menu contains Retina, More Space, Fit, Local pan, Input — never Keyboard or Audio.
-        let menuItems = try #require(menuButton.menu?.children)
-        #expect(menuItems.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input"])
-        #expect(!menuItems.contains { $0.title == "Keyboard" })
-        #expect((menuItems[0] as? UIAction)?.state == .on && (menuItems[1] as? UIAction)?.state == .off)
-        controller.setProfile(.moreSpace)
+        let renderer = try #require(controller.renderer)
+        let menuItems = try #require(menuButton.menu?.children as? [UIAction])
+        #expect(menuItems.map(\.title) == ["Retina", "More Space", "Fit"])
+        #expect(menuItems.map(\.state) == [.on, .off, .off])
+        renderer.zoom = 2.5
+        menuItems[1].performWithSender(nil, target: nil)
         try #require(await settleWindow(window) {
             (menuButton.menu?.children[1] as? UIAction)?.state == .on
         })
-        #expect(menuButton.configuration?.title == "Options")
-        #expect(menuButton.accessibilityLabel == "Options")
-        #expect((menuButton.menu?.children[0] as? UIAction)?.state == .off)
+        #expect(controller.profile == .moreSpace && renderer.zoom == 2.5)
 
-        // Fit inside Options executes controller.fit() and keeps the menu open with a fresh 5s timeout.
-        let renderer = try #require(controller.renderer)
-        renderer.zoom = 2.5
-        let fitAction = try #require(menuButton.menu?.children.compactMap { $0 as? UIAction }.first { $0.title == "Fit" })
+        let fitAction = try #require(menuButton.menu?.children[2] as? UIAction)
         fitAction.performWithSender(nil, target: nil)
-        #expect(renderer.zoom == 1 && controller.toolbar.isVisible && timers.live.count == 1)
+        #expect(renderer.zoom == 1 && controller.profile == .moreSpace)
+        #expect(controller.toolbar.isVisible && timers.live.first?.delay == .seconds(5))
+        let retina = try #require(menuButton.menu?.children[0] as? UIAction)
+        retina.performWithSender(nil, target: nil)
+        #expect(controller.profile == .retina)
 
         // Close executes onClose (distinct from central X dismissal).
         closeButton.sendActions(for: .touchDown)
@@ -849,7 +1051,7 @@ struct RadialControlsLiveViewTests {
             return window.hitTest(center, with: nil)?.isDescendant(of: dismiss) == true
         })
         let reopenedDismiss = try #require(findViews(SessionDismissButton.self, in: host.view).first)
-        let reopenedMenu = try #require(findViews(SessionMenuControl.self, in: host.view).first)
+        let reopenedMenu = try #require(findViews(RadialMenuContainerView.self, in: host.view).first?.displayButton)
         let reopenedKeyboard = try #require(findViews(SessionActionButton.self, in: host.view).first { $0.configuration?.title == "Keyboard" })
         let reopenedClose = try #require(findViews(SessionActionButton.self, in: host.view).first { $0.configuration?.title == "Close" })
         #expect(reopenedKeyboard.accessibilityValue == "Shown")
@@ -878,7 +1080,7 @@ struct RadialControlsLiveViewTests {
         let escapeContainer = try #require(findViews(RadialMenuContainerView.self, in: host.view).first)
         #expect(escapeContainer.accessibilityPerformEscape())
         try #require(await settleWindow(window) {
-            !controller.toolbar.isVisible && findViews(SessionMenuControl.self, in: host.view).isEmpty
+            !controller.toolbar.isVisible && findViews(RadialMenuContainerView.self, in: host.view).isEmpty
         })
         #expect(remoteInputs.isEmpty && closed == 1)
 
@@ -931,7 +1133,7 @@ struct RadialControlsLiveViewTests {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         try #require(await settleWindow(window) {
-            findViews(SessionMenuControl.self, in: host.view).count == 1
+            findViews(RadialMenuContainerView.self, in: host.view).count == 1
                 && controller.toolbar.stage == .established
         })
 
@@ -944,12 +1146,12 @@ struct RadialControlsLiveViewTests {
         let safeRect = window.bounds.inset(by: insets)
         try #require(await settleWindow(window) {
             let current: [UIView] = findViews(SessionToolbarControl.self, in: host.view)
-            guard current.count == 4, let dismiss = findViews(SessionDismissButton.self, in: host.view).first else { return false }
+            guard current.count == 6, let dismiss = findViews(SessionDismissButton.self, in: host.view).first else { return false }
             let dismissRect = dismiss.convert(dismiss.bounds, to: window)
             return dismissRect.width >= 44 && dismissRect.height >= 44 && dismissRect.midY > safeRect.midY
         })
         let controls: [UIView] = findViews(SessionToolbarControl.self, in: host.view)
-        #expect(controls.count == 4) // Options, Keyboard, Close, Center Dismiss
+        #expect(controls.count == 6) // Five always-available commands and center dismiss
         for control in controls {
             let rect = control.convert(control.bounds, to: window)
             #expect(rect.width >= 44 && rect.height >= 44)
@@ -965,7 +1167,7 @@ struct RadialControlsLiveViewTests {
         let rotatedSafeRect = window.bounds.inset(by: rotatedInsets)
         try #require(await settleWindow(window) {
             let current: [UIView] = findViews(SessionToolbarControl.self, in: host.view)
-            return current.count == 4 && current.allSatisfy { rotatedSafeRect.contains($0.convert($0.bounds, to: window)) }
+            return current.count == 6 && current.allSatisfy { rotatedSafeRect.contains($0.convert($0.bounds, to: window)) }
         })
     }
 
@@ -989,7 +1191,7 @@ struct RadialControlsLiveViewTests {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         try #require(await settleWindow(window) {
-            findViews(SessionToolbarControl.self, in: host.view).count == 4
+            findViews(SessionToolbarControl.self, in: host.view).count == 6
                 && controller.toolbar.stage == .established
         })
 
@@ -1008,9 +1210,9 @@ struct RadialControlsLiveViewTests {
                 #expect(distance >= (a.width + b.width) / 2 + 2)
             }
         }
-        // Overall radial bounding box stays compact within target range (~180-220 pt).
+        // Controls remain within the compact accessibility medallion.
         let union = frames.reduce(CGRect.null) { $0.union($1) }
-        #expect(union.width <= 220 && union.height <= 220)
+        #expect(union.width <= RadialMenuLayout.accessibilityDiameter && union.height <= RadialMenuLayout.accessibilityDiameter)
     }
 
     @Test func hudAndEscAreAbsentFromProductionSessionView() {
@@ -1067,7 +1269,7 @@ struct RadialControlsLiveViewTests {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         try #require(await settleWindow(window) {
-            findViews(SessionActionButton.self, in: host.view).count == 2
+            findViews(SessionActionButton.self, in: host.view).count == 3
                 && controller.toolbar.stage == .established
         })
         let desktop = try #require(findViews(DesktopView.self, in: host.view).first)
@@ -1090,7 +1292,7 @@ struct RadialControlsLiveViewTests {
         // Re-open radial menu: Keyboard truthfully reports Hidden and single tap immediately re-opens.
         controller.toolbar.toggle(at: nil)
         try #require(await settleWindow(window) {
-            findViews(SessionActionButton.self, in: host.view).count == 2
+            findViews(SessionActionButton.self, in: host.view).count == 3
         })
         let reopenedKeyboard = try #require(findViews(SessionActionButton.self, in: host.view).first { $0.configuration?.title == "Keyboard" })
         #expect(reopenedKeyboard.accessibilityValue == "Hidden")
@@ -1104,9 +1306,9 @@ struct RadialControlsLiveViewTests {
         #expect(controller.keyboardShown && desktop.keyboardShown && desktop.isFirstResponder)
     }
 
-    /// Choosing Trackpad or Direct in the Options menu, even the mode already in
+    /// Choosing Trackpad or Direct in the Input menu, even the mode already in
     /// use, turns local pan off, so one-finger input reaches the Mac again. The
-    /// local zoom and pan stay as they were, and the local pan item still
+    /// local zoom and pan stay as they were, and the Pan button still
     /// toggles. The view's own observers end the current input once for each
     /// setting that changed: local pan, and the mode when it differs.
     @Test(arguments: [true, false])
@@ -1126,17 +1328,25 @@ struct RadialControlsLiveViewTests {
         defer { window.isHidden = true; window.rootViewController = nil }
         try #require(await settleWindow(window) {
             controller.toolbar.stage == .established
-                && findViews(SessionMenuControl.self, in: host.view).count == 1
+                && findViews(RadialMenuContainerView.self, in: host.view).count == 1
                 && findViews(DesktopView.self, in: host.view).count == 1
         })
         let desktop = try #require(findViews(DesktopView.self, in: host.view).first)
-        let menuButton = try #require(findViews(SessionMenuControl.self, in: host.view).first)
-        /// The current menu's item with that title, at the top level or in the Input submenu.
-        func item(_ title: String) throws -> UIAction {
-            let items = try #require(menuButton.menu?.children)
-            let input = items.compactMap { $0 as? UIMenu }.first { $0.title == "Input" }?.children ?? []
-            return try #require((items + input).compactMap { $0 as? UIAction }.first { $0.title == title })
+        let container = try #require(findViews(RadialMenuContainerView.self, in: host.view).first)
+        let panButton = container.panButton
+        let inputButton = container.inputButton
+        func togglePan() {
+            panButton.sendActions(for: .touchDown)
+            panButton.sendActions(for: .touchUpInside)
         }
+        #expect(inputButton.accessibilityLabel == "Input" && inputButton.accessibilityValue == "Trackpad")
+        let input = try #require(inputButton.menu)
+        #expect(input.options.contains(.singleSelection))
+        #expect(input.children.map(\.title) == ["Trackpad", "Direct"])
+        #expect((input.children as? [UIAction])?.map(\.state) == [.on, .off])
+        #expect(panButton.menu == nil && panButton.accessibilityValue == "Off")
+        #expect(!panButton.accessibilityTraits.contains(.selected))
+        let inactiveIcon = panButton.radialSymbolName
         func isRelease(_ input: ViewInput) -> Bool { if case .release = input { true } else { false } }
 
         let renderer = try #require(controller.renderer)
@@ -1151,10 +1361,12 @@ struct RadialControlsLiveViewTests {
         desktop.onInput = { event in remote.append(event); wired?(event) }
         #expect(controller.trackpad && !controller.panEnabled)
 
-        // Local pan, switched on through its own menu item: a finger pans the
-        // zoomed view and a tap does nothing on the Mac.
-        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        // With Local pan enabled, a finger pans the zoomed view and a tap stays local.
+        togglePan()
         try #require(await settleWindow(window) { desktop.panEnabled })
+        #expect(panButton.accessibilityValue == "On" && panButton.accessibilityTraits.contains(.selected))
+        #expect(panButton.radialSymbolName != inactiveIcon && panButton.configuration?.image != nil)
+        #expect(inputButton.menu === input)
         remote.removeAll()
         let pan = PanGestureSample()
         pan.sampleState = .changed; pan.fingers = 1; pan.delta = CGPoint(x: 30, y: 20)
@@ -1166,8 +1378,11 @@ struct RadialControlsLiveViewTests {
         #expect(panned != .zero && remote.isEmpty)
 
         // Choosing an input mode turns local pan off and keeps the viewport.
-        try item(chooseTrackpad ? "Trackpad" : "Direct").performWithSender(nil, target: nil)
+        let mode = try #require(input.children[chooseTrackpad ? 0 : 1] as? UIAction)
+        mode.performWithSender(nil, target: nil)
         try #require(await settleWindow(window) { !desktop.panEnabled && desktop.trackpad == chooseTrackpad })
+        #expect(inputButton.accessibilityValue == (chooseTrackpad ? "Trackpad" : "Direct"))
+        #expect(panButton.accessibilityValue == "Off" && !panButton.accessibilityTraits.contains(.selected))
         #expect(!controller.panEnabled && controller.trackpad == chooseTrackpad)
         #expect(renderer.zoom == zoom && renderer.pan == panned)
         #expect(remote.filter(isRelease).count == (chooseTrackpad ? 1 : 2) && remote.allSatisfy(isRelease))
@@ -1195,22 +1410,27 @@ struct RadialControlsLiveViewTests {
             #expect(remote.contains { if case .button(_, 1, false, _) = $0 { true } else { false } })
         }
 
-        // The local pan item still toggles local pan on and off, and leaves the mode alone.
-        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        // Direct Pan toggling leaves the mode alone.
+        togglePan()
         try #require(await settleWindow(window) { desktop.panEnabled })
         #expect(controller.trackpad == chooseTrackpad)
-        try item("Local pan (one finger)").performWithSender(nil, target: nil)
+        togglePan()
         try #require(await settleWindow(window) { !desktop.panEnabled })
         #expect(controller.trackpad == chooseTrackpad && desktop.trackpad == chooseTrackpad)
+
+        togglePan()
+        try #require(await settleWindow(window) { desktop.panEnabled })
+        remote.removeAll()
+        let activeMode = try #require(inputButton.menu?.children[chooseTrackpad ? 0 : 1] as? UIAction)
+        #expect(activeMode.state == .on)
+        activeMode.performWithSender(nil, target: nil)
+        try #require(await settleWindow(window) { !desktop.panEnabled })
+        #expect(desktop.trackpad == chooseTrackpad && renderer.zoom == zoom && renderer.pan == panned)
+        #expect(remote.count == 1 && remote.allSatisfy(isRelease))
     }
 }
 
-/// Four-command radial controls and Mac audio coexistence:
-/// verifies that audio-capable live sessions present four independent radial
-/// commands (Options, Audio, Keyboard, Close) plus center dismiss hub, keeps audio
-/// settings out of Options, exposes audio controls and state via the
-/// first-class Audio command, preserves per-Mac persistence and recovery, and
-/// leaves audio/session lifetime undisturbed across radial visibility cycles.
+/// Live accessory actions and audio lifecycles coexist with the radial controls.
 @Suite("Radial controls and Mac audio coexistence", .serialized)
 @MainActor
 struct RadialAudioCoexistenceTests {
@@ -1261,20 +1481,10 @@ struct RadialAudioCoexistenceTests {
         }
     }
 
-    @Test func optionsExcludesAudioAndKeyboardAndAudioControlUsesMusicNoteAndSuspendsTimeout() throws {
+    @Test func audioControlUsesMusicNoteAndSuspendsTimeout() throws {
         let timers = ManualSchedule()
         let controller = SessionController(toolbar: makeRadialToolbar(timers))
         controller.toolbar.sessionEstablished(offeringHint: false)
-
-        let optionsButton = SessionMenuControl(controller: controller)
-        #expect(optionsButton.configuration?.title == "Options")
-        #expect(optionsButton.radialSymbolName == "gearshape" && optionsButton.configuration?.image != nil)
-        #expect(optionsButton.accessibilityLabel == "Options")
-        #expect(optionsButton.accessibilityIdentifier == "radial.options")
-        let optionItems = try #require(optionsButton.menu?.children)
-        #expect(optionItems.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input"])
-        #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("audio") })
-        #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("keyboard") })
 
         let audioButton = AudioMenuControl(controller: controller)
         #expect(audioButton.configuration?.title == "Audio")
@@ -1308,7 +1518,7 @@ struct RadialAudioCoexistenceTests {
         (CGSize(width: 1194, height: 834), UIEdgeInsets(top: 24, left: 0, bottom: 20, right: 0), false),
         (CGSize(width: 420, height: 912), UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0), true),
     ])
-    func fourCommandLayoutAdaptsAcrossOrientationsDeviceSizesAndAccessibilityText(
+    func audioSlotStaysFixedAcrossOrientationsDeviceSizesAndAccessibilityText(
         _ size: CGSize, _ insets: UIEdgeInsets, _ isAX5: Bool
     ) async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -1325,7 +1535,7 @@ struct RadialAudioCoexistenceTests {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         try #require(await settleWindow(window) {
-            findViews(SessionToolbarControl.self, in: host.view).count == 5
+            findViews(SessionToolbarControl.self, in: host.view).count == 7
                 && findViews(AudioMenuControl.self, in: host.view).count == 1
         })
 
@@ -1336,7 +1546,7 @@ struct RadialAudioCoexistenceTests {
         let safeRect = window.bounds.inset(by: insets)
         try #require(await settleWindow(window) {
             let current = findViews(SessionToolbarControl.self, in: host.view)
-            guard current.count == 5, let dismiss = findViews(SessionDismissButton.self, in: host.view).first else { return false }
+            guard current.count == 7, let dismiss = findViews(SessionDismissButton.self, in: host.view).first else { return false }
             let rect = dismiss.convert(dismiss.bounds, to: window)
             return rect.width >= 44 && rect.height >= 44 && rect.midY > safeRect.midY
         })
@@ -1355,9 +1565,9 @@ struct RadialAudioCoexistenceTests {
             }
         }
         let union = frames.reduce(CGRect.null) { $0.union($1) }
-        #expect(union.width <= 220 && union.height <= 220)
+        #expect(union.width <= RadialMenuLayout.accessibilityDiameter && union.height <= RadialMenuLayout.accessibilityDiameter)
 
-        // Rotate live and confirm all 5 controls stay inside the rotated safe area.
+        // Rotate live and confirm all available controls stay inside the rotated safe area.
         let rotated = CGSize(width: size.height, height: size.width)
         let rotatedInsets = UIEdgeInsets(top: insets.left, left: insets.top, bottom: insets.right, right: insets.bottom)
         window.customSafeAreaInsets = rotatedInsets
@@ -1366,11 +1576,11 @@ struct RadialAudioCoexistenceTests {
         let rotatedSafeRect = window.bounds.inset(by: rotatedInsets)
         try #require(await settleWindow(window) {
             let current = findViews(SessionToolbarControl.self, in: host.view)
-            return current.count == 5 && current.allSatisfy { rotatedSafeRect.contains($0.convert($0.bounds, to: window)) }
+            return current.count == 7 && current.allSatisfy { rotatedSafeRect.contains($0.convert($0.bounds, to: window)) }
         })
     }
 
-    @Test func liveSessionFourCommandRadialMenuExposesFirstClassAudioAndPreservesV2Behavior() async throws {
+    @Test func liveSessionExposesEightCommandsAndPreservesAccessoryBehavior() async throws {
         try? HostKeyPinStore.forget(host: Self.pinHost)
         let directory = FileManager.default.temporaryDirectory.appending(path: "vicinia-radial-audio-\(UUID().uuidString)")
         let store = ProfileStore(directory: directory, legacyDefaults: nil)
@@ -1379,7 +1589,10 @@ struct RadialAudioCoexistenceTests {
         other.save(ProfilePreferences(audio: AudioPreference(enabled: true)))
 
         let hostServer = try FakeHost(behavior: .valid)
-        let peer = FakeControlPeer()
+        var advertisedCommands = [UInt8](repeating: 0, count: 22)
+        let copyType = Int(FileCopyWire.messageType)
+        advertisedCommands[6 + copyType / 8] = 0x80 >> (copyType % 8)
+        let peer = FakeControlPeer(serverName: advertisedCommands)
         hostServer.afterAuthentication = { channel, key in await peer.serve(channel, wrapKey: key) }
         let port = try await hostServer.start()
         let channel = ControlChannel(host: "127.0.0.1", port: port)
@@ -1452,47 +1665,56 @@ struct RadialAudioCoexistenceTests {
                 && controller.audioState == .negotiating
         })
 
-        // 1. Live audio-capable session presents four radial commands (Options, Audio, Keyboard, Close)
-        //    plus center dismiss hub with exact SF Symbols — zero Fit, Esc, or HUD on the ring.
         let container = try #require(findViews(RadialMenuContainerView.self, in: viewHost.view).first)
-        let controls = findViews(SessionToolbarControl.self, in: viewHost.view)
-        let optionsButton = try #require(findViews(SessionMenuControl.self, in: viewHost.view).first)
-        let audioButton = try #require(findViews(AudioMenuControl.self, in: viewHost.view).first)
-        let actionButtons = findViews(SessionActionButton.self, in: viewHost.view)
-        let dismissButton = try #require(findViews(SessionDismissButton.self, in: viewHost.view).first)
-        let keyboardButton = try #require(actionButtons.first { $0.configuration?.title == "Keyboard" })
-        let closeButton = try #require(actionButtons.first { $0.configuration?.title == "Close" })
-        #expect(controls.count == 5)
-        #expect(optionsButton.configuration?.title == "Options" && optionsButton.radialSymbolName == "gearshape")
-        #expect(audioButton.configuration?.title == "Audio" && audioButton.radialSymbolName == "music.note")
-        #expect(keyboardButton.configuration?.title == "Keyboard" && keyboardButton.radialSymbolName == "keyboard")
-        #expect(closeButton.configuration?.title == "Close" && closeButton.radialSymbolName == "rectangle.portrait.and.arrow.right")
-        #expect(dismissButton.radialSymbolName == "xmark")
+        let controls = container.controls
+        let audioButton = try #require(container.audioButton)
+        let keyboardButton = container.keyboardButton
+        let closeButton = container.closeButton
+        let dismissButton = container.dismissButton
+        let clipboardButton = try #require(container.commandButtons[.clipboard] as? SessionMenuControl)
+        let filesButton = try #require(container.commandButtons[.files] as? SessionMenuControl)
+        #expect(controls.dropLast().compactMap { $0.configuration?.title } == [
+            "Display", "Pan", "Input", "Keyboard", "Close", "Audio", "Clipboard", "Files",
+        ])
+        #expect(controls.last === dismissButton && dismissButton.radialSymbolName == "xmark")
+        #expect(audioButton.radialSymbolName == "music.note" && keyboardButton.radialSymbolName == "keyboard")
+        #expect(closeButton.radialSymbolName == "rectangle.portrait.and.arrow.right")
         #expect(controls.allSatisfy { $0.configuration?.image != nil })
-        #expect(Set(actionButtons.compactMap { $0.configuration?.title }) == ["Keyboard", "Close"])
-        #expect(!actionButtons.contains { $0.configuration?.title == "Fit" })
-        #expect(!actionButtons.contains { $0.configuration?.title == "Esc" })
-        #expect(!actionButtons.contains { $0.configuration?.title?.contains("HUD") == true })
-        #expect((container.accessibilityElements as? [NSObject]) == [optionsButton, audioButton, keyboardButton, closeButton, dismissButton])
+        #expect((container.accessibilityElements as? [NSObject]) == controls)
+        for (slot, button) in controls.dropLast().enumerated() {
+            let x = button.center.x - dismissButton.center.x
+            let y = button.center.y - dismissButton.center.y
+            let angle = (atan2(y, x) * 180 / .pi + 450).truncatingRemainder(dividingBy: 360)
+            #expect(abs(angle - CGFloat(slot * 45)) < 0.01)
+        }
 
-        // Options contains Retina, More Space, Fit, Local pan, Input — NO Audio, NO Keyboard.
-        // A live session adds the Clipboard submenu, with explicit send and receive commands,
-        // and the Files submenu last, with an explicit send and the transfer list.
-        let optionItems = try #require(optionsButton.menu?.children)
-        #expect(optionItems.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input", "Clipboard", "Files"])
-        #expect((optionItems[5] as? UIMenu)?.children.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Sync Automatically"])
-        #expect((optionItems.last as? UIMenu)?.children.map(\.title) == ["Send Files to Mac Desktop…", "Transfers"])
-        #expect((optionItems[0] as? UIAction)?.state == .on && (optionItems[1] as? UIAction)?.state == .off)
-        #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("audio") })
-        #expect(!optionItems.contains { $0.title.localizedCaseInsensitiveContains("keyboard") })
-        let renderer = try #require(controller.renderer)
-        renderer.zoom = 2.0
-        let fitAction = try #require(optionItems[2] as? UIAction)
-        fitAction.performWithSender(nil, target: nil)
-        #expect(renderer.zoom == 1 && controller.toolbar.isVisible)
+        let clipboard = try #require(controller.clipboard)
+        let files = try #require(controller.files)
+        try #require(await settleWindow(window) { clipboard.isAuthorized && files.macAccepts == true })
+        let clipboardItems = try #require(clipboardButton.menu?.children as? [UIAction])
+        let filesItems = try #require(filesButton.menu?.children as? [UIAction])
+        #expect(clipboardItems.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Sync Automatically"])
+        #expect(filesItems.map(\.title) == ["Send Files to Mac Desktop…", "Transfers"])
+        #expect((clipboardItems + filesItems).allSatisfy { !$0.attributes.contains(.disabled) })
+        clipboardItems[0].performWithSender(nil, target: nil)
+        #expect(controller.clipboardSendShown)
+        controller.clipboardSendShown = false
+        clipboardItems[2].performWithSender(nil, target: nil)
+        #expect(clipboard.automaticSync)
+        try #require(await settleWindow(window) { (clipboardButton.menu?.children.last as? UIAction)?.state == .on })
+        let sync = try #require(clipboardButton.menu?.children.last as? UIAction)
+        sync.performWithSender(nil, target: nil)
+        #expect(!clipboard.automaticSync)
+        clipboardItems[1].performWithSender(nil, target: nil)
+        try #require(await eventually(.seconds(2)) { await peer.received.contains(ClipboardWire.request) })
+        filesItems[0].performWithSender(nil, target: nil)
+        #expect(controller.filePickerShown)
+        controller.filePickerShown = false
+        filesItems[1].performWithSender(nil, target: nil)
+        #expect(controller.transfersShown)
+        controller.transfersShown = false
 
-        // 2. Geometry, safe-area containment, zero overlap, hit-testing, and gesture coexistence
-        //    across all 5 controls (including first-class Audio).
+        // All nine controls fit inside the window and leave the desktop gestures intact.
         let safeRect = window.bounds.inset(by: insets)
         let frames = controls.map { $0.convert($0.bounds, to: window) }
         for frame in frames {
@@ -1511,8 +1733,8 @@ struct RadialAudioCoexistenceTests {
         let audioCenterInWindow = audioButton.convert(CGPoint(x: audioButton.bounds.midX, y: audioButton.bounds.midY), to: window)
         #expect(window.hitTest(audioCenterInWindow, with: nil)?.isDescendant(of: audioButton) == true)
         let diagonalGapLocal = CGPoint(
-            x: container.bounds.midX + container.bounds.width * 0.24,
-            y: container.bounds.midY + container.bounds.height * 0.24
+            x: dismissButton.center.x,
+            y: (container.displayButton.frame.maxY + dismissButton.frame.minY) / 2
         )
         #expect(window.hitTest(container.convert(diagonalGapLocal, to: window), with: nil) === container)
         let audioTouch = TouchSample(view: audioButton, pointInView: CGPoint(x: audioButton.bounds.midX, y: audioButton.bounds.midY))
@@ -1663,11 +1885,26 @@ struct RadialAudioCoexistenceTests {
 
         // 6. Radial Close invokes onClose cleanly (distinct from central X dismiss).
         tap.send(to: desktop, "toolbarToggled:")
-        try #require(await settleWindow(window) { findViews(SessionActionButton.self, in: viewHost.view).count == 2 })
+        try #require(await settleWindow(window) { findViews(SessionActionButton.self, in: viewHost.view).count == 3 })
         let reopenedClose = try #require(findViews(SessionActionButton.self, in: viewHost.view).first { $0.configuration?.title == "Close" })
         reopenedClose.sendActions(for: .touchDown)
         reopenedClose.sendActions(for: .touchUpInside)
         #expect(closes == 1)
+
+        let finalContainer = try #require(findViews(RadialMenuContainerView.self, in: viewHost.view).first)
+        let slots = finalContainer.commandButtons.mapValues(\.frame)
+        clipboard.revoke(.background)
+        files.revoke(.background)
+        let finalClipboard = try #require(finalContainer.commandButtons[.clipboard] as? SessionMenuControl)
+        let finalFiles = try #require(finalContainer.commandButtons[.files] as? SessionMenuControl)
+        try #require(await settleWindow(window) {
+            (finalClipboard.menu?.children.first as? UIAction)?.attributes.contains(.disabled) == true
+                && (finalFiles.menu?.children.first as? UIAction)?.attributes.contains(.disabled) == true
+        })
+        #expect((finalClipboard.menu?.children[1] as? UIAction)?.attributes.contains(.disabled) == true)
+        #expect((finalClipboard.menu?.children[2] as? UIAction)?.attributes.contains(.disabled) == false)
+        #expect((finalFiles.menu?.children[1] as? UIAction)?.attributes.contains(.disabled) == false)
+        #expect(finalContainer.commandButtons.mapValues(\.frame) == slots)
 
         await store.flush()
         await session.disconnect()

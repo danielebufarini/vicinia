@@ -624,11 +624,12 @@ struct ToolbarControlTests {
         #expect(!toolbar.isControlPressed && timers.live.count == 1)
     }
 
-    @Test func menuButtonPressAndMenuAreProtectedTogether() throws {
+    @Test(arguments: [SessionMenuControl.Kind.display, .input, .clipboard, .files])
+    func menuButtonPressAndMenuAreProtectedTogether(_ kind: SessionMenuControl.Kind) throws {
         let timers = ManualSchedule()
         let controller = SessionController(toolbar: makeToolbar(timers))
         controller.toolbar.sessionEstablished(offeringHint: false)
-        let button = SessionMenuControl(controller: controller)
+        let button = SessionMenuControl(controller: controller, kind: kind)
         let interaction = try #require(button.contextMenuInteraction)
         button.sendActions(for: .touchDown)
         button.contextMenuInteraction(interaction, willDisplayMenuFor: UIContextMenuConfiguration(), animator: nil)
@@ -638,37 +639,30 @@ struct ToolbarControlTests {
         #expect(!controller.toolbar.isMenuOpen && timers.live.count == 1)
     }
 
-    @Test func menuPresentationSuspendsDismissalAndItemsMirrorTheController() throws {
-        let timers = ManualSchedule()
-        let controller = SessionController(toolbar: makeToolbar(timers))
-        controller.toolbar.sessionEstablished(offeringHint: false)
-        let button = SessionMenuControl(controller: controller)
-        #expect(button.configuration?.title == "Options" && button.accessibilityLabel == "Options" && button.showsMenuAsPrimaryAction)
-        let interaction = try #require(button.contextMenuInteraction)
-        button.contextMenuInteraction(interaction, willDisplayMenuFor: UIContextMenuConfiguration(), animator: nil)
-        #expect(controller.toolbar.isMenuOpen && timers.live.isEmpty)
-        button.contextMenuInteraction(interaction, willEndFor: UIContextMenuConfiguration(), animator: nil)
-        #expect(!controller.toolbar.isMenuOpen && timers.live.count == 1)
+    @Test func commandMenusRefreshOnlyForTheirOwnState() throws {
+        let controller = SessionController()
+        let display = SessionMenuControl(controller: controller, kind: .display)
+        let input = SessionMenuControl(controller: controller, kind: .input)
+        let displayMenu = try #require(display.menu)
+        let inputMenu = try #require(input.menu)
+        #expect(display.showsMenuAsPrimaryAction && input.showsMenuAsPrimaryAction)
+        controller.panEnabled = true
+        controller.keyboardShown = true
+        display.refresh()
+        input.refresh()
+        #expect(display.menu === displayMenu && input.menu === inputMenu)
 
-        let menu = try #require(button.menu)
-        button.refresh()
-        #expect(button.menu === menu) // an unrelated update keeps the (possibly open) menu
-        let items = menu.children
-        #expect(items.map(\.title) == ["Retina", "More Space", "Fit", "Local pan (one finger)", "Input"])
-        #expect((items[0] as? UIAction)?.state == .on && (items[1] as? UIAction)?.state == .off)
-        #expect((items[2] as? UIAction) != nil)
-        #expect((items[3] as? UIAction)?.state == .off)
-        let input = try #require(items[4] as? UIMenu)
-        #expect(input.options.contains(.singleSelection) && input.subtitle == "Trackpad")
-        #expect((input.children as? [UIAction])?.map(\.state) == [.on, .off])
-        controller.panEnabled = true; controller.trackpad = false; controller.keyboardShown = true
+        controller.trackpad = false
+        display.refresh()
+        input.refresh()
+        #expect(display.menu === displayMenu && input.menu !== inputMenu)
+        #expect((input.menu?.children as? [UIAction])?.map(\.state) == [.off, .on])
+        let updatedInput = try #require(input.menu)
         controller.setProfile(.moreSpace)
-        button.refresh()
-        let updated = try #require(button.menu?.children)
-        #expect(button.configuration?.title == "Options" && (updated[4] as? UIMenu)?.subtitle == "Direct")
-        #expect((updated[0] as? UIAction)?.state == .off && (updated[1] as? UIAction)?.state == .on)
-        #expect((updated[3] as? UIAction)?.state == .on)
-        #expect(((updated[4] as? UIMenu)?.children as? [UIAction])?.map(\.state) == [.off, .on])
+        display.refresh()
+        input.refresh()
+        #expect(display.menu !== displayMenu && input.menu === updatedInput)
+        #expect((display.menu?.children as? [UIAction])?.map(\.state) == [.off, .on, .off])
     }
 }
 
@@ -732,14 +726,14 @@ struct ToolbarRenderingInvariantTests {
         }
 
         // A press on the real Keyboard button that outlasts the deadline, then
-        // cancels outside; Fit inside Options resets zoom and restarts the timeout.
+        // cancels outside; Fit inside Display resets zoom and restarts the timeout.
         var buttons: [SessionActionButton] = []
         func collect(_ view: UIView) {
             if let button = view as? SessionActionButton { buttons.append(button) }
             view.subviews.forEach(collect)
         }
         collect(host.view)
-        #expect(buttons.compactMap { $0.configuration?.title } == ["Keyboard", "Close"])
+        #expect(buttons.compactMap { $0.configuration?.title } == ["Pan", "Keyboard", "Close"])
         let keyboard = try #require(buttons.first { $0.configuration?.title == "Keyboard" })
         let deadline = try #require(timers.live.first)
         keyboard.sendActions(for: .touchDown)

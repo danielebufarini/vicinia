@@ -29,6 +29,10 @@ final class SessionToolbar {
     /// tap that opened the radial controls; `nil` uses the default placement.
     /// Kept across hiding so the dismissal animation finishes in place.
     private(set) var anchorPoint: CGPoint?
+    /// Local placement for this presentation. The hide animation finishes there;
+    /// opening the controls again uses the invocation anchor.
+    private(set) var repositionedCenter: CGPoint?
+    private(set) var repositioningControl: ObjectIdentifier?
     private(set) var showsHint = false
     /// Pointer lock is requested only while immersive. The system pointer stays
     /// local while the toolbar is visible, so a mouse or trackpad can operate
@@ -74,7 +78,7 @@ final class SessionToolbar {
     }
 
     var isDismissalPending: Bool { dismissal != nil }
-    var isControlPressed: Bool { !pressedControls.isEmpty }
+    var isControlPressed: Bool { !pressedControls.isEmpty || repositioningControl != nil }
     /// True only when the controls may be dismissed locally (not while
     /// connecting or after the session has ended).
     var canDismiss: Bool { stage == .established && isVisible }
@@ -107,6 +111,8 @@ final class SessionToolbar {
         endHint()
         isMenuOpen = false
         pressedControls.removeAll()
+        repositioningControl = nil
+        repositionedCenter = nil
         anchorPoint = nil
         setVisible(true)
     }
@@ -119,6 +125,7 @@ final class SessionToolbar {
             hide()
         } else {
             anchorPoint = anchor
+            repositionedCenter = nil
             setVisible(true)
             restartDismissal()
         }
@@ -140,6 +147,27 @@ final class SessionToolbar {
 
     func setMenuOpen(_ open: Bool) {
         isMenuOpen = open && isVisible
+        if isMenuOpen { repositioningControl = nil }
+        restartDismissal()
+    }
+
+    var canStartRepositioning: Bool { canDismiss && sceneActive && !isMenuOpen && !isControlPressed }
+
+    func beginRepositioning(control: ObjectIdentifier) -> Bool {
+        guard canStartRepositioning else { return false }
+        repositioningControl = control
+        restartDismissal()
+        return true
+    }
+
+    func moveRepositioning(to center: CGPoint, control: ObjectIdentifier) {
+        guard repositioningControl == control, repositionedCenter != center else { return }
+        repositionedCenter = center
+    }
+
+    func endRepositioning(control: ObjectIdentifier) {
+        guard repositioningControl == control else { return }
+        repositioningControl = nil
         restartDismissal()
     }
 
@@ -161,7 +189,7 @@ final class SessionToolbar {
     /// An intentional remote action (click, press, scroll, typing) dismisses
     /// the toolbar; the action itself is delivered unchanged by the caller.
     func remoteInteraction() {
-        guard stage == .established, isVisible, !isMenuOpen, pressedControls.isEmpty, !assistiveTechnologyRunning() else { return }
+        guard stage == .established, isVisible, !isMenuOpen, !isControlPressed, !assistiveTechnologyRunning() else { return }
         hide()
     }
 
@@ -169,6 +197,7 @@ final class SessionToolbar {
     /// starts again on return.
     func setSceneActive(_ active: Bool) {
         sceneActive = active
+        if !active { repositioningControl = nil }
         restartDismissal()
     }
 
@@ -179,6 +208,7 @@ final class SessionToolbar {
         cancelDismissal()
         isMenuOpen = false
         pressedControls.removeAll()
+        repositioningControl = nil
         setVisible(false)
     }
 
@@ -208,14 +238,14 @@ final class SessionToolbar {
     /// the toolbar, so focus is never pulled from under the user.
     private func restartDismissal() {
         cancelDismissal()
-        guard stage == .established, isVisible, !isMenuOpen, pressedControls.isEmpty, sceneActive,
+        guard stage == .established, isVisible, !isMenuOpen, !isControlPressed, sceneActive,
               !assistiveTechnologyRunning() else { return }
         token &+= 1
         let token = self.token
         let cancel = schedule(Self.autoHideDelay) { [weak self] in
             guard let self, dismissal?.token == token else { return }
             dismissal = nil
-            guard !isMenuOpen, pressedControls.isEmpty, !assistiveTechnologyRunning() else { return }
+            guard !isMenuOpen, !isControlPressed, !assistiveTechnologyRunning() else { return }
             hide()
         }
         dismissal = Pending(token: token, cancel: cancel)

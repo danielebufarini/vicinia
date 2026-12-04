@@ -6,22 +6,21 @@ network. It uses Apple's High Performance Screen Sharing (HPSS) protocol.
 You can work on your Mac directly from the touchscreen or use a keyboard,
 mouse or trackpad.
 
-## Vicinia 2.0 Alpha
+## Vicinia 2.0
 
-This experimental branch introduces remote audio playback, bidirectional
-clipboard synchronization, more precise scrolling and touch gestures, and
-more coherent desktop updates, and native file transfer.
+Vicinia 2.0 brings native file copy, remote audio, clipboard synchronization,
+and more precise desktop interaction to iPhone and iPad.
 
-Vicinia 2.0 is under active development. Features and behavior may change before the stable release.
+This is the Vicinia 2.0 source release, identified by tag `v2.0.0`.
+App Store availability is separate.
 
-For the current stable version, see the `main` branch.
-
-### What's new in 2.0 Alpha
+### What's new in 2.0
 
 - Native file transfer between your device and the Mac.
 - Remote audio playback with audio/video synchronization.
 - Manual and opt-in automatic bidirectional clipboard synchronization.
-- Updated radial session controls with dedicated Audio and Keyboard menus.
+- A larger, repositionable radial menu with dedicated display, input and
+  session commands.
 - Native HPSS precision scrolling with smooth vertical, horizontal and diagonal
   movement, and a fallback for connections without precision scrolling support.
 - Scroll momentum, allowing a two-finger flick to continue scrolling after you
@@ -56,7 +55,29 @@ For the current stable version, see the `main` branch.
 
 Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications.
 
+If a clipboard permission or timeout notice refers to **Options**, open
+**Clipboard** in the radial menu for the manual send action.
+
 The observed HPSS clipboard exchange does not provide a confirmed request/reply correlation mechanism. Under certain conditions, a late reply may replace local clipboard content with stale remote data. See [HPSS Protocol Documentation](Docs/HPSS_PROTOCOL.md) for further details.
+
+### Radial session controls
+
+Double-tap with two fingers to show or hide the controls. From the top, the
+menu runs clockwise through **Display**, **Pan**, **Input**, **Keyboard**,
+**Close**, **Audio**, **Clipboard** and **Files**. Commands depend on session
+capabilities and keep their positions. The central **X** dismisses the menu.
+**Close** ends the session.
+
+- **Display** offers **Retina** and **More Space** for remote display
+  resolution. **Fit** resets the local zoom and viewport offset.
+- **Pan** toggles one-finger local pan directly and shows when it is on.
+- **Input** switches between **Trackpad** and **Direct**. Choosing either
+  mode, including the current mode, turns off local pan without moving the
+  viewport.
+- Drag the open area between **X** and the commands to move the menu locally.
+  It stays inside the available screen area. The five-second inactivity
+  timeout pauses while you drag or use a submenu. The next invocation uses
+  its normal placement.
 
 ### File transfer
 
@@ -74,14 +95,15 @@ does not need an additional agent.
   **Don't Save** or **Replace**. The Mac handles upload name conflicts and
   Vicinia shows the result it reports.
 
-The Alpha streams regular files, including large files. Folders, packages and
+Vicinia streams regular files, including large files. Folders, packages and
 symbolic links are excluded. Transfers run in the active session and have no
 resume feature. File transfers, including consecutive downloads, were
-checked on an iPad with a Mac. Physical
-end-to-end checksum and session-interruption checks remain outstanding.
+checked on an iPad with a Mac. Physical end-to-end file checksum and
+session-interruption checks remain outstanding.
 
 ### Known limitations
 
+- Radial labels can be tighter when the available window area is small.
 - In **Trackpad** mode, a long press prepares a drag without immediately
   pressing the remote mouse button. Move your finger to start dragging, or
   lift it without moving to click. macOS actions that require holding the mouse
@@ -111,30 +133,12 @@ end-to-end checksum and session-interruption checks remain outstanding.
 - Encrypted connections with host-key verification.
 - Remote mouse and keyboard input, with pointer lock.
 - Pinch to zoom and pan around the desktop.
-- Radial immersive session controls with Retina, Fit and Close actions.
+- Repositionable radial session controls with direct local pan and display
+  and input menus.
 - Five-second auto-hide, with a two-finger double tap to show the controls.
 
-Vicinia 1.1 connects directly to your Mac over the local network. It does not
+Vicinia connects directly to your Mac over the local network. It does not
 require Internet port forwarding.
-
-## What's new in Vicinia 1.1
-
-Version 1.1 replaces the previous floating toolbar with compact **radial
-immersive controls**, keeping the remote desktop clear when you are working.
-
-- **Retina** opens session settings: Retina or More Space display mode,
-  one-finger local pan, Trackpad or Direct input, and the on-screen keyboard.
-- **Fit** resets the local zoom and pan to show the full remote desktop.
-- **Close** ends the remote session and returns to the connection screen.
-- The **X** in the center dismisses the menu without disconnecting.
-
-Double-tap anywhere on the remote desktop with **two fingers** to show or hide
-the radial controls. They also hide automatically after **five seconds of
-inactivity**. The former Esc and HUD buttons are no longer part of the release
-controls; Escape remains available from the on-screen keyboard accessory bar
-or a physical keyboard.
-
-![Vicinia 1.1 radial immersive controls](Docs/v1/images/vicinia-radial-controls.jpg)
 
 ## Requirements
 
@@ -151,13 +155,11 @@ Enter your Mac's IP address or hostname and your macOS username and password.
 The first time you connect, Vicinia asks you to verify the Mac's key fingerprint
 before trusting it. The key is saved for future connections.
 
-Once connected, double-tap with two fingers to show or hide the radial controls.
-Tap **Retina** to adjust display and input settings, **Fit** to reset the local
-view, or **Close** to disconnect. The controls disappear automatically after
-five seconds of inactivity.
+Once connected, double-tap with two fingers to show the [radial session
+controls](#radial-session-controls).
 
-See the [user manual](Docs/v1/USER_MANUAL.md) for setup instructions, gestures
-and troubleshooting.
+The [Vicinia 1.1 user manual](Docs/v1/USER_MANUAL.md) provides background on
+setup and gestures. Its control screenshots show the 1.1 layout.
 
 ## Building from source
 
@@ -201,12 +203,12 @@ instead. The hardware-decoding test is skipped on simulators.
 
 ## Roadmap
 
-Vicinia is being developed incrementally. The following features are available
-in the 2.0 Alpha branch, with further improvements planned.
+Vicinia is being developed incrementally.
 
-### Available in 2.0 Alpha
+### Available in 2.0
 
 - Native file transfer in both directions.
+- Repositionable radial session controls.
 - Remote audio playback with audio/video synchronization.
 - Bidirectional clipboard synchronization.
 - Native precision scrolling and scroll momentum.
@@ -218,21 +220,21 @@ in the 2.0 Alpha branch, with further improvements planned.
 
 ### Next priorities
 
-- **Drag and drop and the transfer shelf:** dragging files between local apps
-  and the remote Mac, with a shelf for completed transfers.
+- **Connections.** Find nearby Macs with Bonjour, manage saved Macs and add
+  connections manually.
 
 ### Planned features
 
 - **Pointer and gesture interaction:** further refinements to pointer behavior
   and transitions between touch and external pointing devices.
-- Bonjour discovery, saved Macs and local desktop previews.
+- Local desktop previews.
 - Face ID and Keychain integration.
 - Improved keyboard accessory controls.
 - Live Text for the remote desktop.
 - Focus Zones and Workspaces.
 - Customizable radial session controls.
 - App Intents, widgets and Shortcuts integration.
-- Clipboard shelf.
+- Clipboard Shelf for clipboard history.
 - Improved Apple Pencil support.
 - Session recovery and continuity.
 - Adaptive image quality and improved handling of network jitter.

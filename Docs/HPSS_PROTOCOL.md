@@ -8,12 +8,17 @@ and separate media streams over UDP.
 This document describes the part of HPSS understood through the development of
 [Vicinia](https://codeberg.org/danielebufarini/vicinia), a native iPhone and iPad
 client. It covers Adaptive mode, including HEVC 4:4:4 video, AAC-ELD audio,
-remote input and clipboard exchange.
+remote input, cursor shapes, clipboard exchange and native file copy.
 
 HPSS is not a publicly specified protocol in its entirety. This is an unofficial,
 partial description of the wire formats and behavior implemented by Vicinia. It
 is not an Apple specification. Some fields are reproduced from interoperable
 messages without their full meaning being known.
+
+Wire layouts below describe what the client implements and tests. Observed
+host behavior applies to the tested sessions. Interpretations of fields with
+incomplete evidence are identified where they occur. Receiver policy, such
+as buffering, finalization and file staging, describes Vicinia’s choices.
 
 ## Protocol overview
 
@@ -33,7 +38,7 @@ flowchart LR
         H[HEVC encoder]
         E[AAC-ELD encoder]
     end
-    C <-->|TCP: RFB and encrypted control| S
+    C <-->|TCP: RFB, encrypted control, clipboard and file copy| S
     S -.->|Media ports and negotiation| H
     S -.->|Media ports and negotiation| E
     H -->|SRTP video| V
@@ -44,7 +49,7 @@ flowchart LR
 
 | Channel | Transport | Purpose |
 | --- | --- | --- |
-| Control | TCP, normally port 5900 on the Mac | Authentication, encryption, display configuration, input, cursor, clipboard and media negotiation |
+| Control | TCP, normally port 5900 on the Mac | Authentication, encryption, display configuration, input, cursor, clipboard, file copy and media negotiation |
 | Video | UDP, negotiated server port | HEVC RTP and RTCP feedback |
 | Audio | UDP, negotiated server port | AAC-ELD RTP, keepalive and RTCP |
 
@@ -99,7 +104,8 @@ sequenceDiagram
 The order of the media answer and the display layout is not significant in this
 diagram. Vicinia waits for an authoritative single-display layout matching the
 negotiated video canvas before presenting the new stream. Media packets can arrive
-before that point.
+before that point. Vicinia requires the HPSS banner and the RSA1/SRP security
+type shown above. It supplies no standard RFB fallback when either is absent.
 
 ### Authentication
 
@@ -223,10 +229,11 @@ host accepts for this connection. The prefix is 22 bytes. It starts with two
 zero bytes, followed by a big-endian `u32` server-flags word and a 16-byte
 acceptance bitmap. Type `t` uses mask `0x80 >> (t % 8)` in bitmap byte
 `t / 8`, with byte indices starting at zero. Precision scroll (`0x17`) is
-bit `0x01` of bitmap byte 2, at offset 8 from the start of the name. An
-ordinary name or a truncated prefix declares no supported messages to Vicinia.
-The bitmap determines support for this message. The full meaning of the
-server-flags word is unknown.
+bit `0x01` of bitmap byte 2, at offset 8 from the start of the name. File
+copy (`0x22`) is bit `0x20` of bitmap byte 4, at name offset 10. An ordinary
+name or a truncated prefix declares no supported messages to Vicinia. The
+client treats server flag bit 0 as an observe-only restriction for file copy.
+The wider meaning of the flags word is unknown.
 
 The next message is ViewerInfo (`0x21`, 66 bytes):
 
@@ -455,6 +462,11 @@ u16 0 | u16 0 | u16 scaled_width | u16 scaled_height
 It follows this with a non-incremental framebuffer update request covering
 `0, 0, 0xFFFF, 0xFFFF`. A layout notification alone does not initiate a media
 offer. A fresh media message 1 is needed to negotiate another media stream.
+Vicinia treats a fresh port announcement as a negotiation trigger even when
+the display geometry is unchanged. For changed layouts, the client suspends
+input while switching geometry and resumes it after a coherent presentation
+of the new stream. This is a client policy for avoiding input in stale
+coordinates.
 
 ## Media negotiation
 
@@ -590,7 +602,9 @@ The media RTP header follows RFC 3550, including the usual sequence number,
 timestamp, SSRC, marker, CSRC list, extension and padding fields. RTCP is
 multiplexed with RTP on the UDP legs; the receiver uses the RTP/RTCP packet-type
 range 192–223 in the second byte to distinguish RTCP. Authentication and replay
-checks precede media processing.
+checks precede media processing. The packet-type check selects the libSRTP
+operation. It does not establish that the datagram is genuine or that it
+belongs to the current media offer.
 
 A fresh offer carries fresh key material and viewer SSRCs. It starts a new media
 generation, so packets and feedback state from the previous offer must not be
@@ -658,9 +672,16 @@ its observed streams, not a separate HPSS wire field.
 
 #### End of update
 
-The RTP marker identifies the end of one stripe's access unit, not necessarily
-the end of the desktop update. The update may include more stripe pictures
-with the same timestamp, even if the remaining pictures arrive much later.
+Three distinct boundaries matter when reconstructing a desktop update:
+
+| Signal | Applies to |
+| --- | --- |
+| HEVC fragmentation-unit end bit | The reconstructed NAL unit |
+| RTP marker | The stripe access unit, once its packets and NAL units are complete |
+| HEVC tail bit `0x02` (End-of-Display or EOD) | The last picture of an observed desktop update in the supported profile |
+
+An update may include more stripe pictures with the same timestamp after an
+RTP marker, even if those pictures arrive much later.
 
 In the observed HEVC profile, a VCL NAL unit carries an eight-byte tail in
 its raw byte sequence payload (RBSP). The tail is read after reconstructing the
@@ -702,9 +723,9 @@ height used in rendering.
 Both coded heights have been observed. The high byte of the origin alone
 cannot be used to identify a stripe independently of the negotiated geometry.
 
-| Flag mask | Observed meaning |
+| Flag mask | Observed association or interpretation |
 | --- | --- |
-| `0x02` | End of Update (EOD): this picture is the final member of its desktop update |
+| `0x02` | Interpreted as End-of-Display because it occurs on the final picture in the observed complete updates |
 | `0x08` | Associated with the presence of VPS, SPS or PPS in the access unit |
 | `0x10` | Set in all observed tails of this form; exact meaning unknown |
 
@@ -835,8 +856,8 @@ value 24,191 requests the native audio bitrate configuration; the host chooses
 an AAC-ELD tier. A value of 1,000 is below the lowest tier floor in the observed
 configuration and suppresses host audio. The audio section remains present in
 the offer in either case. No native in-session audio enable/disable command has
-been established by this implementation. Local mute does not imply a protocol
-command to stop host audio.
+been established by this implementation. Local playback and mute affect output
+on the device. Changing either does not send an in-session host audio command.
 
 ### Media feedback
 
@@ -863,6 +884,10 @@ last sender-report NTP timestamp (LSR) and the delay since that report (DLSR).
 RTCP sender reports correlate the audio and video RTP clocks to NTP time. This
 allows the receiver to align playback without assuming that the two RTP clocks
 share the same origin. Host video sender reports are observed on stripe zero.
+Vicinia uses a sender report for clock correlation only for its selected SSRC
+and current offer. An all-zero NTP time cannot anchor correlation. The
+receiver clears that clock anchor rather than interpreting zero as an actual
+shared time.
 
 #### Rate control
 
@@ -1101,7 +1126,9 @@ A zero compressed length selects a cached cursor by ID. A nonzero length stores
 and selects a new cursor. For a cursor of width `w` and height `h`, the zlib
 payload expands to `5*w*h` bytes: four bytes per pixel in BGRA order followed
 by a separate `w*h` byte alpha plane. The latter replaces the alpha byte in
-each BGRA pixel.
+each BGRA pixel. Vicinia bounds the cache and retains its current selection
+when a zero-length select names an ID it no longer has. The cache policy is
+local to the receiver.
 
 Encoding 1109 contains the host keyboard status:
 
@@ -1141,6 +1168,8 @@ handing its request to the session writer, and checks local and remote
 freshness before applying an answer. Once a request has been dispatched, its
 late reply can be indistinguishable from the reply to a newer request. These
 client checks do not add correlation or cancellation to the wire protocol.
+The monitor request enables host notifications. Vicinia's opt-in to automatic
+synchronization is a separate client policy governing when to fetch or send.
 
 ```mermaid
 sequenceDiagram
@@ -1214,9 +1243,8 @@ its entire payload. These bounds are not advertised protocol capabilities.
 ## File copy
 
 Regular files travel over the encrypted control channel as message `0x22`, in
-both directions. The Mac declares the message in the ServerInit bitmap (type
-`0x22`); Vicinia uses it only when bit 0 of the ServerInit flags, which it
-treats as an observe-only restriction, is clear. Every message has a 14-byte
+both directions. Vicinia requires the [ServerInit capability](#client-initialization)
+for `0x22` and a clear observe-only flag. Every message has a 14-byte
 header:
 
 | Offset | Format | Meaning |
@@ -1260,6 +1288,8 @@ sequenceDiagram
     C->>M: 0x22 item totals, item record
     C->>M: 0x22 data … end (0)
     M->>C: 0x22 result (status, saved name)
+    M->>C: 0x20 Finder drag report (on the observed selection path)
+    Note over C: A distinct user action starts the download
     C->>M: 0x22 start send (absolute path)
     M->>C: 0x22 item totals, item record
     M->>C: 0x22 data or compressed data … end (status)
@@ -1337,10 +1367,11 @@ In particular, it does not establish:
 ## References and verification
 
 The description is based on the protocol and media implementation in Vicinia,
-its regression tests and the observations recorded in their comments. The
-source snapshot includes HEVC LTRP and end-of-update handling, AAC-ELD and
-clipboard code; implementation coverage does not by itself establish release
-availability or full physical interoperability for every feature.
+its regression tests and the underlying host observations. The Vicinia 2.0
+source includes HEVC LTRP and desktop update finalization, AAC-ELD audio,
+clipboard exchange and file copy in both directions. The source and test
+coverage establish what the client implements. Physical interoperability and
+observed wire behavior retain the scope stated in each section.
 
 The relevant source files are under `Vicinia/Session/`, `Vicinia/Media/`,
 `Vicinia/Render/` and `Vicinia/Input/`. The tests under `ViciniaTests/` include fixed wire vectors,

@@ -1,5 +1,8 @@
 # Vicinia 1.1 — User Manual
 
+> This manual and its screenshots document Vicinia 1.1. See the [Vicinia 2.0
+> session controls](../../README.md#radial-session-controls) for the current layout.
+
 **Application version:** 1.1  
 **Platforms:** iPhone and iPad  
 **Language:** English

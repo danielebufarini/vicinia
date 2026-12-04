@@ -5,37 +5,28 @@
 import SwiftUI
 import UIKit
 
-/// Pure radial geometry and safe-area clamping for the floating session controls.
-/// Adapts between a four-command cardinal layout (`Options`, `Audio`, `Keyboard`, `Close`)
-/// for audio-capable live sessions and a three-command layout (`Options`, `Keyboard`, `Close`)
-/// for sessions without live audio capability.
+/// Fixed clockwise command slots with adaptive size and safe-area clamping.
 struct RadialMenuLayout: Equatable, Sendable {
-    enum Command: CaseIterable, Equatable, Sendable {
-        case options
-        case audio
-        case keyboard
-        case close
+    enum Command: Int, CaseIterable, Sendable {
+        case display, pan, input, keyboard, close, audio, clipboard, files
     }
 
-    static let preferredDiameter: CGFloat = 204
-    static let preferredFourCommandDiameter: CGFloat = 210
-    static let accessibilityDiameter: CGFloat = 216
-    static let accessibilityFourCommandDiameter: CGFloat = 220
-    static let minimumPreferredDiameter: CGFloat = 180
-    static let maximumPreferredDiameter: CGFloat = 220
-    static let minimumCompactDiameter: CGFloat = 148
-    static let minimumFourCommandCompactDiameter: CGFloat = 156
+    static let preferredDiameter: CGFloat = 240
+    static let preferredItemDiameter: CGFloat = 56
+    static let accessibilityDiameter: CGFloat = 264
+    static let accessibilityItemDiameter: CGFloat = 62
+    static let minimumCompactDiameter: CGFloat = 160
     static let minimumTargetSize: CGFloat = 44
     static let edgeMargin: CGFloat = 12
     static let minimumHubClearance: CGFloat = 4
-    static let minimumAdjacentClearance: CGFloat = 8
+    static let preferredAdjacentClearance: CGFloat = 8
 
-    let commands: [Command]
     let safeRect: CGRect
     let diameter: CGFloat
     let hubDiameter: CGFloat
     let itemDiameter: CGFloat
     let orbitRadius: CGFloat
+    private let placementRect: CGRect
     /// Clamped center of the radial menu in window coordinates.
     let center: CGPoint
 
@@ -51,83 +42,74 @@ struct RadialMenuLayout: Equatable, Sendable {
     }
 
     init(containerSize: CGSize, safeAreaInsets: EdgeInsets, anchor: CGPoint?,
-         includesAudio: Bool = false, isAccessibilityTextSize: Bool = false) {
+         isAccessibilityTextSize: Bool = false) {
         let minX = safeAreaInsets.leading
         let maxX = max(minX, containerSize.width - safeAreaInsets.trailing)
         let minY = safeAreaInsets.top
         let maxY = max(minY, containerSize.height - safeAreaInsets.bottom)
         let safeRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        self.init(safeRect: safeRect, anchor: anchor, includesAudio: includesAudio, isAccessibilityTextSize: isAccessibilityTextSize)
+        self.init(safeRect: safeRect, anchor: anchor, isAccessibilityTextSize: isAccessibilityTextSize)
     }
 
-    init(safeRect: CGRect, anchor: CGPoint?, includesAudio: Bool = false, isAccessibilityTextSize: Bool = false) {
-        let commands: [Command] = includesAudio ? [.options, .audio, .keyboard, .close] : [.options, .keyboard, .close]
-        self.commands = commands
+    init(safeRect: CGRect, anchor: CGPoint?, isAccessibilityTextSize: Bool = false) {
         self.safeRect = safeRect
-
-        let isFour = commands.count == 4
-        let desired = isFour
-            ? (isAccessibilityTextSize ? Self.accessibilityFourCommandDiameter : Self.preferredFourCommandDiameter)
-            : (isAccessibilityTextSize ? Self.accessibilityDiameter : Self.preferredDiameter)
-        let minCompact = isFour ? Self.minimumFourCommandCompactDiameter : Self.minimumCompactDiameter
-        let hubRatio: CGFloat = isFour ? 0.22 : 0.235
-        let itemRatio: CGFloat = isFour ? 0.295 : 0.315
-
-        let insetRect: CGRect
-        let resolvedDiameter: CGFloat
-        if safeRect.width > 0, safeRect.height > 0 {
-            let insetX = min(Self.edgeMargin, max(0, (safeRect.width - minCompact) / 2))
-            let insetY = min(Self.edgeMargin, max(0, (safeRect.height - minCompact) / 2))
-            insetRect = safeRect.insetBy(dx: insetX, dy: insetY)
-            let availableMin = min(insetRect.width, insetRect.height)
-            resolvedDiameter = max(minCompact, min(desired, availableMin))
-        } else {
-            insetRect = safeRect
-            resolvedDiameter = desired
-        }
-
+        let desired = isAccessibilityTextSize ? Self.accessibilityDiameter : Self.preferredDiameter
+        let desiredItem = isAccessibilityTextSize ? Self.accessibilityItemDiameter : Self.preferredItemDiameter
+        let compact = Self.minimumCompactDiameter
+        let insetX = min(Self.edgeMargin, max(0, (safeRect.width - compact) / 2))
+        let insetY = min(Self.edgeMargin, max(0, (safeRect.height - compact) / 2))
+        let insetRect = safeRect.insetBy(dx: insetX, dy: insetY)
+        let available = min(insetRect.width, insetRect.height)
+        let resolvedDiameter = min(desired, available)
+        // For windows below the compact size, scale the ring and hit regions
+        // together to preserve clearance and stay inside the safe area.
+        let sizingDiameter = max(compact, resolvedDiameter)
+        let scale = resolvedDiameter / sizingDiameter
         let radius = resolvedDiameter / 2
-        let ringPadding = max(4, (resolvedDiameter * 0.04).rounded())
-        let hubDiameter = max(Self.minimumTargetSize, (resolvedDiameter * hubRatio).rounded())
-        let maxItemForHubClearance = (radius - ringPadding - hubDiameter / 2 - Self.minimumHubClearance).rounded(.down)
-        let sinHalfStep = sin(.pi / CGFloat(commands.count))
-        let maxItemForAngularClearance = ((2 * sinHalfStep * (radius - ringPadding) - Self.minimumAdjacentClearance) / (1 + sinHalfStep)).rounded(.down)
-        let maxItemForClearance = min(maxItemForHubClearance, maxItemForAngularClearance)
-        let itemDiameter = max(Self.minimumTargetSize, min((resolvedDiameter * itemRatio).rounded(), maxItemForClearance))
-        let orbitRadius = max(radius - ringPadding - itemDiameter / 2, (hubDiameter + itemDiameter) / 2 + Self.minimumHubClearance)
+        let sizingRadius = sizingDiameter / 2
+        let targetSize = Self.minimumTargetSize
+        let halfStep = sin(.pi / CGFloat(Command.allCases.count))
+        let compactOrbit = targetSize / (2 * halfStep)
+        let ringPadding = min(8, (sizingDiameter * 0.04).rounded(), sizingRadius - compactOrbit - targetSize / 2)
+        let usableRadius = sizingRadius - ringPadding
+        let hub = max(targetSize, (sizingDiameter * 0.22).rounded())
+        let maxItemForHub = usableRadius - hub / 2 - Self.minimumHubClearance
+        let maxItemForNeighbors = (2 * halfStep * usableRadius - Self.preferredAdjacentClearance) / (1 + halfStep)
+        let itemLimit = min(desiredItem, (sizingDiameter * 0.25).rounded())
+        let item = max(targetSize, min(itemLimit, min(maxItemForHub, maxItemForNeighbors).rounded(.down)))
 
-        let target = anchor ?? CGPoint(x: insetRect.maxX - radius, y: insetRect.minY + radius)
-        let minCenterX = insetRect.minX + radius
-        let maxCenterX = insetRect.maxX - radius
-        let minCenterY = insetRect.minY + radius
-        let maxCenterY = insetRect.maxY - radius
-        let centerX = minCenterX <= maxCenterX ? min(maxCenterX, max(minCenterX, target.x)) : insetRect.midX
-        let centerY = minCenterY <= maxCenterY ? min(maxCenterY, max(minCenterY, target.y)) : insetRect.midY
+        let placementRect = insetRect.insetBy(dx: radius, dy: radius)
+        let target = anchor ?? CGPoint(x: placementRect.maxX, y: placementRect.minY)
 
         self.diameter = resolvedDiameter
-        self.hubDiameter = hubDiameter
-        self.itemDiameter = itemDiameter
-        self.orbitRadius = orbitRadius
-        self.center = CGPoint(x: centerX, y: centerY)
+        self.hubDiameter = hub * scale
+        self.itemDiameter = item * scale
+        self.orbitRadius = (usableRadius - item / 2) * scale
+        self.placementRect = placementRect
+        self.center = Self.clamp(target, in: placementRect)
+    }
+
+    func clampedCenter(_ point: CGPoint) -> CGPoint {
+        Self.clamp(point, in: placementRect)
+    }
+
+    private static func clamp(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(x: min(rect.maxX, max(rect.minX, point.x)), y: min(rect.maxY, max(rect.minY, point.y)))
+    }
+
+    /// Hit admission in coordinates relative to the center of the radial menu.
+    func containsDragSurface(_ point: CGPoint) -> Bool {
+        let distance = hypot(point.x, point.y)
+        guard distance > hubDiameter / 2, distance <= orbitRadius else { return false }
+        return Command.allCases.allSatisfy { command in
+            let slot = offset(for: command)
+            return hypot(point.x - slot.width, point.y - slot.height) > itemDiameter / 2
+        }
     }
 
     /// Polar angle in screen coordinates (0 = right, -π/2 = top, +π/2 = bottom).
     func angle(for command: Command) -> CGFloat {
-        if commands.count == 4 {
-            switch command {
-            case .options: -.pi / 2          // 12 o'clock
-            case .audio: 0                   // 3 o'clock
-            case .close: .pi / 2             // 6 o'clock
-            case .keyboard: .pi              // 9 o'clock
-            }
-        } else {
-            switch command {
-            case .options: -.pi / 2          // 12 o'clock
-            case .audio: 0                   // unused in 3-command layout
-            case .keyboard: 5 * .pi / 6      // 8 o'clock
-            case .close: .pi / 6             // 4 o'clock
-            }
-        }
+        CGFloat(command.rawValue) * .pi / 4 - .pi / 2
     }
 
     func offset(for command: Command) -> CGSize {
@@ -157,6 +139,7 @@ private enum RadialHaptics {
 
 enum RadialControlStyle: Equatable {
     case command
+    case activeCommand
     case destructiveCommand
     case dismissHub
 }
@@ -204,6 +187,12 @@ class SessionToolbarControl: UIButton {
         case .command:
             config = .glass()
             config.baseForegroundColor = .label
+            symbolPointSize = 16
+            symbolWeight = .semibold
+        case .activeCommand:
+            config = .prominentGlass()
+            config.baseBackgroundColor = .systemBlue
+            config.baseForegroundColor = .white
             symbolPointSize = 16
             symbolWeight = .semibold
         case .destructiveCommand:
@@ -340,7 +329,7 @@ class SessionToolbarControl: UIButton {
     }
 }
 
-/// Radial command actions: Keyboard and Close.
+/// A first-level action that runs without opening a menu.
 final class SessionActionButton: SessionToolbarControl {
     var action: () -> Void = {}
 
@@ -377,96 +366,114 @@ final class SessionDismissButton: SessionToolbarControl {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 }
 
-/// The session options menu (display mode, Fit, local pan, input mode and,
-/// for a live session, the clipboard and file commands):
-/// UIKit reports when the menu opens and closes, which SwiftUI's `Menu` does not.
+/// A first-level command with a native menu. UIKit reports presentation and
+/// dismissal so the toolbar timeout stays suspended during menu interaction.
 final class SessionMenuControl: SessionToolbarControl {
+    enum Kind: String, Sendable {
+        case display, input, clipboard, files
+    }
+
+    private let kind: Kind
     private weak var controller: SessionController?
-    private struct MenuState: Equatable {
-        let profile: DisplayProfile
-        let pan, trackpad, clipboard, clipboardReady, clipboardAutomatic, files, filesReady: Bool
+    private enum MenuState: Equatable {
+        case display(DisplayProfile)
+        case input(trackpad: Bool)
+        case clipboard(ready: Bool, automatic: Bool)
+        case files(ready: Bool)
     }
     private var shown: MenuState?
 
-    init(controller: SessionController) {
+    init(controller: SessionController, kind: Kind) {
         self.controller = controller
+        self.kind = kind
         super.init(toolbar: controller.toolbar)
         showsMenuAsPrimaryAction = true
-        accessibilityLabel = String(localized: "Options")
-        accessibilityHint = String(localized: "Opens display, fit and input options.")
-        accessibilityIdentifier = "radial.options"
-        configureRadialAppearance(title: String(localized: "Options"), symbolName: "gearshape", style: .command)
+        let title: String
+        let symbol: String
+        switch kind {
+        case .display:
+            title = String(localized: "Display")
+            symbol = "display"
+            accessibilityHint = String(localized: "Opens resolution and Fit options.")
+        case .input:
+            title = String(localized: "Input")
+            symbol = "cursorarrow"
+            accessibilityHint = String(localized: "Opens Trackpad and Direct input modes.")
+        case .clipboard:
+            title = String(localized: "Clipboard")
+            symbol = "doc.on.clipboard"
+        case .files:
+            title = String(localized: "Files")
+            symbol = "doc.on.doc"
+        }
+        accessibilityLabel = title
+        accessibilityIdentifier = "radial.\(kind.rawValue)"
+        configureRadialAppearance(title: title, symbolName: symbol, style: .command)
         refresh()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    /// Menu follows the controller (observed through `updateUIView`).
-    /// Unrelated view updates never replace a menu that may be open.
+    /// Unrelated controller updates never replace a menu that may be open.
     func refresh() {
-        guard let c = controller else { return }
-        let clipboard = c.clipboard
-        let state = MenuState(profile: c.profile, pan: c.panEnabled, trackpad: c.trackpad, clipboard: clipboard != nil,
-                              clipboardReady: clipboard?.isAuthorized == true, clipboardAutomatic: clipboard?.automaticSync == true,
-                              files: c.files != nil, filesReady: c.files?.isAuthorized == true && c.files?.macAccepts != false)
-        if let shown, shown == state { return }
+        guard let controller else { return }
+        let state: MenuState = switch kind {
+        case .display: .display(controller.profile)
+        case .input: .input(trackpad: controller.trackpad)
+        case .clipboard: .clipboard(ready: controller.clipboard?.isAuthorized == true,
+                                    automatic: controller.clipboard?.automaticSync == true)
+        case .files: .files(ready: controller.files?.isAuthorized == true && controller.files?.macAccepts != false)
+        }
+        guard shown != state else { return }
         shown = state
-        let used: @MainActor () -> Void = { [weak c] in c?.toolbar.controlUsed() }
-        let profiles = DisplayProfile.allCases.map { profile in
-            UIAction(title: profile.rawValue, state: c.profile == profile ? .on : .off) { [weak c] _ in
-                used()
-                c?.setProfile(profile)
-            }
-        }
-        let fit = UIAction(
-            title: String(localized: "Fit"),
-            image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")
-        ) { [weak c] _ in
-            used()
-            c?.fit()
-        }
-        let pan = UIAction(title: String(localized: "Local pan (one finger)"), state: c.panEnabled ? .on : .off) { [weak c] _ in
-            used(); c?.panEnabled.toggle()
-        }
-        // Choosing a mode, even the current one, gives one-finger input back to
-        // the Mac: local pan turns off.
-        let input = UIMenu(title: String(localized: "Input"),
-                           subtitle: c.trackpad ? String(localized: "Trackpad") : String(localized: "Direct"),
-                           options: .singleSelection, children: [
-            UIAction(title: String(localized: "Trackpad"), state: c.trackpad ? .on : .off) { [weak c] _ in
-                used(); c?.panEnabled = false; c?.trackpad = true
-            },
-            UIAction(title: String(localized: "Direct"), state: c.trackpad ? .off : .on) { [weak c] _ in
-                used(); c?.panEnabled = false; c?.trackpad = false
-            },
-        ])
-        var children: [UIMenuElement] = profiles + [fit, pan, input]
-        if state.clipboard {
-            // Live sessions only: direction is explicit for both manual commands.
-            let ready: UIMenuElement.Attributes = state.clipboardReady ? [] : .disabled
-            children.append(UIMenu(title: String(localized: "Clipboard"), image: UIImage(systemName: "doc.on.clipboard"), children: [
-                UIAction(title: String(localized: "Send Clipboard to Mac…"), attributes: ready) { [weak c] _ in
-                    used(); c?.presentClipboardSend()
+
+        let children: [UIAction]
+        switch state {
+        case .display(let selected):
+            accessibilityValue = selected.rawValue
+            children = DisplayProfile.allCases.map { profile in
+                menuAction(profile.rawValue, state: selected == profile ? .on : .off) { $0.setProfile(profile) }
+            } + [menuAction(String(localized: "Fit"), symbol: "arrow.up.left.and.arrow.down.right") { $0.fit() }]
+        case .input(let trackpad):
+            let trackpadTitle = String(localized: "Trackpad")
+            let directTitle = String(localized: "Direct")
+            accessibilityValue = trackpad ? trackpadTitle : directTitle
+            // Reselecting a mode also returns one-finger input to the Mac.
+            children = [
+                menuAction(trackpadTitle, state: trackpad ? .on : .off) {
+                    $0.panEnabled = false
+                    $0.trackpad = true
                 },
-                UIAction(title: String(localized: "Get Mac Clipboard"), attributes: ready) { [weak c] _ in
-                    used(); c?.receiveClipboard()
+                menuAction(directTitle, state: trackpad ? .off : .on) {
+                    $0.panEnabled = false
+                    $0.trackpad = false
                 },
-                UIAction(title: String(localized: "Sync Automatically"), state: state.clipboardAutomatic ? .on : .off) { [weak c] _ in
-                    used(); c?.setClipboardAutomaticSync(!state.clipboardAutomatic)
+            ]
+        case .clipboard(let ready, let automatic):
+            children = [
+                menuAction(String(localized: "Send Clipboard to Mac…"), enabled: ready) { $0.presentClipboardSend() },
+                menuAction(String(localized: "Get Mac Clipboard"), enabled: ready) { $0.receiveClipboard() },
+                menuAction(String(localized: "Sync Automatically"), state: automatic ? .on : .off) {
+                    $0.setClipboardAutomaticSync(!automatic)
                 },
-            ]))
+            ]
+        case .files(let ready):
+            children = [
+                menuAction(String(localized: "Send Files to Mac Desktop…"), enabled: ready) { $0.presentFilePicker() },
+                menuAction(String(localized: "Transfers")) { $0.presentTransfers() },
+            ]
         }
-        if state.files {
-            children.append(UIMenu(title: String(localized: "Files"), image: UIImage(systemName: "doc.on.doc"), children: [
-                UIAction(title: String(localized: "Send Files to Mac Desktop…"),
-                         attributes: state.filesReady ? [] : .disabled) { [weak c] _ in
-                    used(); c?.presentFilePicker()
-                },
-                UIAction(title: String(localized: "Transfers")) { [weak c] _ in
-                    used(); c?.presentTransfers()
-                },
-            ]))
+        menu = UIMenu(options: kind == .input ? .singleSelection : [], children: children)
+    }
+
+    private func menuAction(_ title: String, symbol: String? = nil, enabled: Bool = true,
+                            state: UIMenuElement.State = .off,
+                            perform: @escaping @MainActor (SessionController) -> Void) -> UIAction {
+        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) },
+                 attributes: enabled ? [] : .disabled, state: state) { [weak controller] _ in
+            guard let controller else { return }
+            controller.toolbar.controlUsed()
+            perform(controller)
         }
-        menu = UIMenu(children: children)
     }
 
     override func cancelActiveInteraction() {
@@ -500,7 +507,7 @@ final class SessionMenuControl: SessionToolbarControl {
     /// The radial menu appeared: VoiceOver moves to its primary control.
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil, UIAccessibility.isVoiceOverRunning {
+        if kind == .display, window != nil, UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .layoutChanged, argument: self)
         }
     }
@@ -700,33 +707,35 @@ final class SessionRadialGestureCoordinator: NSObject, UIGestureRecognizerDelega
 }
 
 /// Circular UIKit container strictly bounded to the radial menu medallion.
-/// Owns the radial control subviews (`Options`, optional live `Audio`,
-/// `Keyboard`, `Close`, and Center Dismiss), absorbs stray taps on ring gaps
-/// between buttons, and leaves every point outside the circular menu
-/// completely transparent to `DesktopView`.
+/// Owns the command slots and center dismiss control, absorbs taps in the ring
+/// gaps and leaves points outside the circle transparent to `DesktopView`.
 final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
     private weak var controller: SessionController?
     private var layout: RadialMenuLayout
-    let menuButton: SessionMenuControl
-    private(set) var audioButton: AudioMenuControl?
+    private(set) var commandButtons: [RadialMenuLayout.Command: SessionToolbarControl] = [:]
+    let displayButton: SessionMenuControl
+    let panButton: SessionActionButton
+    let inputButton: SessionMenuControl
+    var audioButton: AudioMenuControl? { commandButtons[.audio] as? AudioMenuControl }
     let keyboardButton: SessionActionButton
     let closeButton: SessionActionButton
     let dismissButton: SessionDismissButton
     let ringTapRecognizer: UITapGestureRecognizer
+    let repositionRecognizer = UIPanGestureRecognizer()
+    private var repositionTouchStart: CGPoint?
+    private var repositionCenterStart: CGPoint?
     private(set) var gestureCoordinator: SessionRadialGestureCoordinator?
 
     var controls: [SessionToolbarControl] {
-        if let audioButton {
-            return [menuButton, audioButton, keyboardButton, closeButton, dismissButton]
-        }
-        return [menuButton, keyboardButton, closeButton, dismissButton]
+        RadialMenuLayout.Command.allCases.compactMap { commandButtons[$0] } + [dismissButton]
     }
 
     init(controller: SessionController, layout: RadialMenuLayout, showsAudio: Bool = false, onClose: @escaping () -> Void) {
         self.controller = controller
         self.layout = layout
-        menuButton = SessionMenuControl(controller: controller)
-        audioButton = showsAudio ? AudioMenuControl(controller: controller) : nil
+        displayButton = SessionMenuControl(controller: controller, kind: .display)
+        panButton = SessionActionButton(toolbar: controller.toolbar)
+        inputButton = SessionMenuControl(controller: controller, kind: .input)
         keyboardButton = SessionActionButton(toolbar: controller.toolbar)
         closeButton = SessionActionButton(toolbar: controller.toolbar)
         dismissButton = SessionDismissButton(toolbar: controller.toolbar)
@@ -737,6 +746,9 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
         isOpaque = false
         isMultipleTouchEnabled = true
         isAccessibilityElement = false
+
+        panButton.accessibilityLabel = String(localized: "Local pan (one finger)")
+        panButton.accessibilityIdentifier = "radial.pan"
 
         keyboardButton.configureRadialAppearance(
             title: String(localized: "Keyboard"),
@@ -755,11 +767,14 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
         closeButton.accessibilityHint = String(localized: "Ends the session.")
         closeButton.accessibilityIdentifier = "radial.close"
 
+        commandButtons = [
+            .display: displayButton, .pan: panButton, .input: inputButton,
+            .keyboard: keyboardButton, .close: closeButton,
+        ]
         for control in controls {
             control.usesCircularHitRegion = true
             addSubview(control)
         }
-        accessibilityElements = controls
 
         ringTapRecognizer.addTarget(self, action: #selector(handleRingGapTap(_:)))
         ringTapRecognizer.numberOfTouchesRequired = 1
@@ -772,32 +787,48 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
         ringTapRecognizer.delegate = self
         addGestureRecognizer(ringTapRecognizer)
 
+        // A touch belongs to its original hit view throughout the drag. Keeping
+        // this recognizer on the radial container leaves DesktopView untouched.
+        repositionRecognizer.maximumNumberOfTouches = 1
+        repositionRecognizer.allowedTouchTypes = ringTapRecognizer.allowedTouchTypes
+        repositionRecognizer.allowedScrollTypesMask = []
+        repositionRecognizer.delegate = self
+        repositionRecognizer.addTarget(self, action: #selector(handleReposition(_:)))
+        addGestureRecognizer(repositionRecognizer)
+
         update(controller: controller, layout: layout, showsAudio: showsAudio, onClose: onClose)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     func update(controller: SessionController, layout: RadialMenuLayout, showsAudio: Bool = false, onClose: @escaping () -> Void) {
+        if self.controller !== controller || self.layout.safeRect != layout.safeRect || self.layout.diameter != layout.diameter
+            || (repositionCenterStart != nil && controller.toolbar.repositioningControl != ObjectIdentifier(self)) {
+            cancelRepositioning()
+        }
         self.controller = controller
         let layoutChanged = self.layout != layout
         self.layout = layout
-        var controlsChanged = false
-        if showsAudio, audioButton == nil {
-            let audio = AudioMenuControl(controller: controller)
-            audio.usesCircularHitRegion = true
-            addSubview(audio)
-            audioButton = audio
-            controlsChanged = true
-        } else if !showsAudio, let audio = audioButton {
-            audio.radialMultiTouchInProgress = nil
-            audio.removeFromSuperview()
-            audioButton = nil
-            controlsChanged = true
+        updateAvailability(.audio, available: showsAudio) { AudioMenuControl(controller: controller) }
+        updateAvailability(.clipboard, available: controller.clipboard != nil) {
+            SessionMenuControl(controller: controller, kind: .clipboard)
         }
-        if controlsChanged {
-            accessibilityElements = controls
+        updateAvailability(.files, available: controller.files != nil) {
+            SessionMenuControl(controller: controller, kind: .files)
         }
-        menuButton.refresh()
+        let visibleControls = controls
+        if (accessibilityElements as? [SessionToolbarControl]) != visibleControls {
+            accessibilityElements = visibleControls
+        }
+        for case let menu as SessionMenuControl in visibleControls {
+            menu.refresh()
+        }
         audioButton?.refresh()
+        updatePanAppearance(active: controller.panEnabled)
+        panButton.action = { [weak self, weak controller] in
+            guard let controller else { return }
+            controller.panEnabled.toggle()
+            self?.updatePanAppearance(active: controller.panEnabled)
+        }
         keyboardButton.action = { [weak controller] in
             guard let controller else { return }
             controller.keyboardShown.toggle()
@@ -813,12 +844,40 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
         closeButton.action = onClose
         dismissButton.onDismiss = { [weak toolbar = controller.toolbar] in toolbar?.dismiss() }
         dismissButton.isEnabled = controller.toolbar.canDismiss
-        if layoutChanged || controlsChanged {
+        if layoutChanged {
             setNeedsLayout()
         }
         if window != nil {
             attachGestureCoordinatorIfNeeded()
         }
+    }
+
+    private func updateAvailability(_ command: RadialMenuLayout.Command, available: Bool,
+                                    makeControl: () -> SessionToolbarControl) {
+        if let existing = commandButtons[command] {
+            guard !available else { return }
+            existing.cancelActiveInteraction()
+            existing.radialMultiTouchInProgress = nil
+            existing.removeFromSuperview()
+            commandButtons[command] = nil
+        } else {
+            guard available else { return }
+            let control = makeControl()
+            control.usesCircularHitRegion = true
+            commandButtons[command] = control
+            addSubview(control)
+        }
+        setNeedsLayout()
+    }
+
+    private func updatePanAppearance(active: Bool) {
+        guard panButton.configuration?.title == nil || panButton.isSelected != active else { return }
+        panButton.isSelected = active
+        panButton.configureRadialAppearance(title: String(localized: "Pan"),
+                                            symbolName: active ? "hand.point.up.left.fill" : "hand.point.up.left",
+                                            style: active ? .activeCommand : .command)
+        panButton.accessibilityValue = active ? String(localized: "On") : String(localized: "Off")
+        panButton.accessibilityTraits = active ? [.button, .selected] : [.button]
     }
 
     func attachGestureCoordinatorIfNeeded() {
@@ -845,6 +904,7 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     func detachGestureCoordinator() {
+        cancelRepositioning()
         gestureCoordinator?.detach()
         gestureCoordinator = nil
         for control in controls {
@@ -853,6 +913,7 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
     }
 
     func cancelActiveInteractions() {
+        cancelRepositioning()
         for control in controls {
             control.cancelActiveInteraction()
         }
@@ -890,10 +951,9 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
                    width: size.width, height: size.height)
         }
 
-        menuButton.frame = centeredFrame(offset: layout.offset(for: .options), size: itemSize)
-        audioButton?.frame = centeredFrame(offset: layout.offset(for: .audio), size: itemSize)
-        keyboardButton.frame = centeredFrame(offset: layout.offset(for: .keyboard), size: itemSize)
-        closeButton.frame = centeredFrame(offset: layout.offset(for: .close), size: itemSize)
+        for (command, button) in commandButtons {
+            button.frame = centeredFrame(offset: layout.offset(for: command), size: itemSize)
+        }
         dismissButton.frame = centeredFrame(offset: .zero, size: hubSize)
     }
 
@@ -913,9 +973,52 @@ final class RadialMenuContainerView: UIView, UIGestureRecognizerDelegate {
         toolbar.controlUsed()
     }
 
+    @objc private func handleReposition(_ recognizer: UIPanGestureRecognizer) {
+        guard let toolbar = controller?.toolbar else { return }
+        let control = ObjectIdentifier(self)
+        switch recognizer.state {
+        case .began:
+            guard repositionTouchStart != nil, toolbar.beginRepositioning(control: control) else { return }
+            repositionCenterStart = layout.center
+        case .changed:
+            guard let window, let touchStart = repositionTouchStart, let centerStart = repositionCenterStart else { return }
+            let point = recognizer.location(in: window)
+            let center = CGPoint(x: centerStart.x + (point.x - touchStart.x), y: centerStart.y + (point.y - touchStart.y))
+            toolbar.moveRepositioning(to: layout.clampedCenter(center), control: control)
+        case .ended, .cancelled, .failed:
+            finishRepositioning()
+        default:
+            break
+        }
+    }
+
+    private func finishRepositioning() {
+        repositionTouchStart = nil
+        repositionCenterStart = nil
+        controller?.toolbar.endRepositioning(control: ObjectIdentifier(self))
+    }
+
+    private func cancelRepositioning() {
+        guard repositionTouchStart != nil else { return }
+        finishRepositioning()
+        repositionRecognizer.isEnabled = false
+        repositionRecognizer.isEnabled = true
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === repositionRecognizer else { return super.gestureRecognizerShouldBegin(gestureRecognizer) }
+        return repositionTouchStart != nil && controller?.toolbar.canStartRepositioning == true
+            && gestureCoordinator?.isTrackingMultiTouch != true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard gestureRecognizer === ringTapRecognizer else { return false }
-        return touch.view === self && controller?.toolbar.isVisible == true
+        guard touch.view === self, controller?.toolbar.isVisible == true else { return false }
+        if gestureRecognizer === ringTapRecognizer { return true }
+        guard gestureRecognizer === repositionRecognizer, controller?.toolbar.canStartRepositioning == true, let window else { return false }
+        let point = touch.location(in: self)
+        guard layout.containsDragSurface(CGPoint(x: point.x - bounds.midX, y: point.y - bounds.midY)) else { return false }
+        repositionTouchStart = touch.location(in: window)
+        return true
     }
 }
 
@@ -932,10 +1035,13 @@ private struct RadialMenuRepresentable: UIViewRepresentable {
     let audioState: AudioPipeline.State?
     let audioEnabled: Bool
     let audioMuted: Bool
+    let hasClipboard: Bool
     let clipboardReady: Bool
     let clipboardAutomatic: Bool
+    let hasFiles: Bool
     let filesReady: Bool
     let canDismiss: Bool
+    let repositioningControl: ObjectIdentifier?
 
     func makeUIView(context: Context) -> RadialMenuContainerView {
         RadialMenuContainerView(controller: controller, layout: layout, showsAudio: showsAudio, onClose: onClose)
@@ -982,8 +1088,7 @@ struct SessionRadialControlsOverlay: View {
             let safeRect = proxy.frame(in: .global)
             let layout = RadialMenuLayout(
                 safeRect: safeRect,
-                anchor: controller.toolbar.anchorPoint,
-                includesAudio: showsAudio,
+                anchor: controller.toolbar.repositionedCenter ?? controller.toolbar.anchorPoint,
                 isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
             )
             let localCenter = CGPoint(
@@ -1035,10 +1140,13 @@ struct SessionRadialControlsOverlay: View {
                 audioState: showsAudio ? controller.audioState : nil,
                 audioEnabled: showsAudio ? controller.audioEnabled : false,
                 audioMuted: showsAudio ? controller.audioMuted : false,
+                hasClipboard: controller.clipboard != nil,
                 clipboardReady: controller.clipboard?.isAuthorized == true,
                 clipboardAutomatic: controller.clipboard?.automaticSync == true,
+                hasFiles: controller.files != nil,
                 filesReady: controller.files?.isAuthorized == true && controller.files?.macAccepts != false,
-                canDismiss: controller.toolbar.canDismiss
+                canDismiss: controller.toolbar.canDismiss,
+                repositioningControl: controller.toolbar.repositioningControl
             )
             .frame(width: layout.diameter, height: layout.diameter)
         }
