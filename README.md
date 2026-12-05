@@ -14,6 +14,11 @@ and more precise desktop interaction to iPhone and iPad.
 This is the Vicinia 2.0 source release, identified by tag `v2.0.0`.
 App Store availability is separate.
 
+![Vicinia 2.0 displaying the Mac desktop on iPad](Docs/v2/images/hero-ipad.png)
+
+For setup, gestures and step-by-step instructions, see the illustrated
+[Vicinia 2.0 user manual](Docs/v2/USER_MANUAL.md).
+
 ### What's new in 2.0
 
 - Native file transfer between your device and the Mac.
@@ -79,6 +84,13 @@ capabilities and keep their positions. The central **X** dismisses the menu.
   timeout pauses while you drag or use a submenu. The next invocation uses
   its normal placement.
 
+![The eight-command radial menu on iPad](Docs/v2/images/radial-menu-ipad.png)
+
+The same controls are available on [iPhone in landscape orientation](Docs/v2/images/radial-menu-iphone.jpeg).
+See the [session controls](Docs/v2/USER_MANUAL.md#4-session-controls) and
+[display settings](Docs/v2/USER_MANUAL.md#6-adjust-the-remote-display) in
+the user manual.
+
 ### File transfer
 
 Vicinia copies files in both directions using macOS Screen Sharing. The Mac
@@ -94,6 +106,11 @@ does not need an additional agent.
   cancel a transfer. For a local name conflict, choose **Keep Both**,
   **Don't Save** or **Replace**. The Mac handles upload name conflicts and
   Vicinia shows the result it reports.
+
+![A completed download in the Transfers panel on iPad](Docs/v2/images/transfers-ipad.png)
+
+For both transfer directions, see [Transfer files](Docs/v2/USER_MANUAL.md#11-transfer-files)
+in the user manual.
 
 Vicinia streams regular files, including large files. Folders, packages and
 symbolic links are excluded. Transfers run in the active session and have no
@@ -158,8 +175,11 @@ before trusting it. The key is saved for future connections.
 Once connected, double-tap with two fingers to show the [radial session
 controls](#radial-session-controls).
 
-The [Vicinia 1.1 user manual](Docs/v1/USER_MANUAL.md) provides background on
-setup and gestures. Its control screenshots show the 1.1 layout.
+The illustrated [Vicinia 2.0 user manual](Docs/v2/USER_MANUAL.md) covers
+Mac setup, host identity verification, session controls, display modes,
+keyboard input, audio, clipboard and file transfer. The
+[Vicinia 1.1 user manual](Docs/v1/USER_MANUAL.md) remains available for
+users of the earlier release.
 
 ## Building from source
 
