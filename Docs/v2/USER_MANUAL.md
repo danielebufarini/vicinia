@@ -1,6 +1,6 @@
-# Vicinia 2.0 — User Manual
+# Vicinia 2.1 — User Manual
 
-**Application version:** 2.0 (source release `v2.0.0`)  
+**Application version:** 2.1 (source release `v2.1.0`)  
 **Platforms:** iPhone and iPad  
 **Language:** English
 
@@ -8,9 +8,11 @@ Vicinia lets you view and control your Mac from an iPhone or iPad on your local 
 
 With Vicinia, you can open applications, browse files in Finder, interact with websites, edit documents and use your Mac's desktop while away from your desk.
 
-Version 2.0 adds remote audio, bidirectional clipboard synchronization, native file transfer and more precise desktop interaction. The **radial immersive controls** now provide eight dedicated commands, with a larger layout that can be moved locally without changing the desktop view. The two-finger double-tap gesture and five-second auto-hide behavior remain available.
+Version 2.1 adds an adaptive keyboard accessory bar with one-shot and locked Mac modifiers, symbols, function keys and navigation controls ([section 7.2](#72-keyboard-accessory-bar)).
 
-This manual describes the 2.0 source release. App Store availability is separate. [Section 7.2](#72-keyboard-accessory-bar) also describes the keyboard accessory bar of the current development source, which is not part of the 2.0 release or of the App Store version. See the [project README](../../README.md) for the release overview and the [Vicinia 1.1 user manual](../v1/USER_MANUAL.md) for the earlier release.
+Version 2.0 added remote audio, bidirectional clipboard synchronization, native file transfer and more precise desktop interaction. The **radial immersive controls** now provide eight dedicated commands, with a larger layout that can be moved locally without changing the desktop view. The two-finger double-tap gesture and five-second auto-hide behavior remain available.
+
+This manual describes the 2.1 source release. App Store availability is separate. The keyboard accessory bar screenshots in [section 7.2](#72-keyboard-accessory-bar) show version 2.1 on iPad; the other screenshots were taken with version 2.0. See the [project README](../../README.md) for the release overview and the [Vicinia 1.1 user manual](../v1/USER_MANUAL.md) for the earlier release.
 
 ## Contents
 
@@ -40,7 +42,7 @@ This manual describes the 2.0 source release. App Store availability is separate
 | iPhone | A19 Pro or later, with iOS 27 or later |
 | iPad | iPad Pro with M5 or later, with iPadOS 27 or later |
 
-Vicinia is a universal application designed for both iPhone and iPad. The configurations above are the original hardware targets. The 2.0 source release requires iOS or iPadOS 27 or later; the remote Mac must run macOS 27 or later. Physical testing during development has included an iPhone Air with A19 Pro and an iPad Pro with M5. The final radial menu and native file transfer were checked on the iPad with a Mac. Support for every device, keyboard layout or accessory combination is not guaranteed.
+Vicinia is a universal application designed for both iPhone and iPad. The configurations above are the original hardware targets. The 2.1 source release requires iOS or iPadOS 27 or later; the remote Mac must run macOS 27 or later. Physical testing during development has included an iPhone Air with A19 Pro and an iPad Pro with M5. The final radial menu and native file transfer were checked on the iPad with a Mac. The keyboard accessory bar was checked on both devices with a Mac running macOS 27.2.1. Support for every device, keyboard layout or accessory combination is not guaranteed.
 
 A physical keyboard and a mouse or trackpad are optional, but recommended for extended work, particularly for tasks that require keyboard shortcuts.
 
@@ -57,7 +59,7 @@ You need:
 
 Your iPhone or iPad and Mac must be able to communicate over a trusted local network. The Mac can use Ethernet or Wi-Fi, while the iPhone or iPad normally uses Wi-Fi.
 
-Use the Mac's local IPv4 address for the most reliable connection. Version 2.0 is intended for local network use; direct access over the public Internet is not supported.
+Use the Mac's local IPv4 address for the most reliable connection. Version 2.1 is intended for local network use; direct access over the public Internet is not supported.
 
 ## 2. Prepare your Mac
 
@@ -103,7 +105,7 @@ The command displays the account name. Use the password you normally use to log 
 
 ### 2.4 Keep the Mac available
 
-Ensure the Mac is powered on, awake and connected to the network. A sleeping or disconnected Mac may be unreachable. For extended remote use, configure its energy or battery settings appropriately. Vicinia 2.0 does not provide a dedicated Wake-on-LAN feature.
+Ensure the Mac is powered on, awake and connected to the network. A sleeping or disconnected Mac may be unreachable. For extended remote use, configure its energy or battery settings appropriately. Vicinia 2.1 does not provide a dedicated Wake-on-LAN feature.
 
 ## 3. Connect to your Mac
 
@@ -111,7 +113,7 @@ Ensure the Mac is powered on, awake and connected to the network. A sleeping or 
 
 Launch Vicinia on your iPhone or iPad. On iPhone, the home screen contains a section titled **Connect to a Mac (LAN)**. On iPad, the same connection controls appear in a centered module.
 
-![The connection screen on iPad. Enter your own Mac address and account details.](images/vicinia-login.png)
+![The connection screen on iPad. Enter your own Mac address and account details.](images/vicinia-login.PNG)
 
 *The connection screen on iPad. Enter your own Mac address and account details.*
 
@@ -133,7 +135,7 @@ Vicinia remembers the last host address and user name you entered when connectin
 
 The first time you connect to a particular host address, Vicinia displays a dialog titled **Verify this Mac**. It shows a SHA-256 fingerprint representing the Mac's RSA identity key.
 
-![The first-connection Verify this Mac dialog. The displayed fingerprint is specific to the example Mac; compare your own Mac’s fingerprint independently.](images/vicinia-startup.png)
+![The first-connection Verify this Mac dialog. The displayed fingerprint is specific to the example Mac; compare your own Mac’s fingerprint independently.](images/vicinia-startup.PNG)
 
 *The first-connection Verify this Mac dialog. The displayed fingerprint is specific to the example Mac; compare your own Mac’s fingerprint independently.*
 
@@ -142,7 +144,7 @@ The first time you connect to a particular host address, Vicinia displays a dial
 3. If the fingerprints match, tap **Trust and Pin**.
 4. If they differ, or you cannot establish that the connection is trustworthy, tap **Cancel**.
 
-Vicinia does not provide a separate host-side fingerprint retrieval utility in version 2.0. If you own the Mac and choose to accept a fingerprint without independently comparing it, you are using *trust on first use* (TOFU). This remembers the identity presented during the first connection but does not independently authenticate it. Only consider this on a network you control and trust.
+Vicinia does not provide a separate host-side fingerprint retrieval utility in version 2.1. If you own the Mac and choose to accept a fingerprint without independently comparing it, you are using *trust on first use* (TOFU). This remembers the identity presented during the first connection but does not independently authenticate it. Only consider this on a network you control and trust.
 
 Once accepted, the fingerprint is saved on the current iPhone or iPad for the host address you entered. Subsequent connections to that address are checked against the saved fingerprint. If the key changes, Vicinia refuses the connection rather than silently trusting the new identity.
 
@@ -154,17 +156,17 @@ You can now open applications and interact with the Mac. A virtual display is ne
 
 The initial session uses **Retina** display mode and **Trackpad** input mode. The on-screen keyboard is initially hidden. The **radial controls** appear when the desktop opens and hide automatically after five seconds of inactivity; see [section 4](#4-session-controls).
 
-![The remote Mac desktop displayed on iPad, with the radial controls hidden.](images/hero-ipad.png)
+![The remote Mac desktop displayed on iPad, with the radial controls hidden.](images/hero-ipad.PNG)
 
 *The remote Mac desktop displayed on iPad, with the radial controls hidden.*
 
 ## 4. Session controls
 
-Vicinia 2.0 uses **radial immersive controls** with eight dedicated commands. The menu appears over the remote desktop and can be moved out of the way without changing the remote pointer or the desktop view. The central **X** dismisses the menu without disconnecting.
+Vicinia 2.1 uses **radial immersive controls** with eight dedicated commands. The menu appears over the remote desktop and can be moved out of the way without changing the remote pointer or the desktop view. The central **X** dismisses the menu without disconnecting.
 
 When the controls are hidden, the remote desktop occupies the full screen without a persistent Vicinia overlay.
 
-![The eight radial commands and central dismissal button on iPad.](images/radial-menu-ipad.png)
+![The eight radial commands and central dismissal button on iPad.](images/radial-menu-ipad.PNG)
 
 *The eight radial commands and central dismissal button on iPad.*
 
@@ -220,11 +222,11 @@ Tap **Display** to select a display mode or adjust the local view.
 
 Tap **Input** to select **Trackpad** or **Direct**. Choosing either mode, even if it is already selected, turns off Local pan without changing the local zoom or viewport offset.
 
-![The Display menu with Retina selected, and More Space and Fit available.](images/display-menu-ipad.png)
+![The Display menu with Retina selected, and More Space and Fit available.](images/display-menu-ipad.PNG)
 
 *The Display menu with Retina selected, and More Space and Fit available.*
 
-![The Input menu with Trackpad selected and Direct available.](images/input-menu-ipad.png)
+![The Input menu with Trackpad selected and Direct available.](images/input-menu-ipad.PNG)
 
 *The Input menu with Trackpad selected and Direct available.*
 
@@ -334,7 +336,7 @@ During renegotiation, Vicinia may show **Updating display… Last complete deskt
 
 The exact remote resolution depends on the available display area and the Mac's supported limits. A proportional fit may be used when the requested dimensions exceed those limits. The [desktop screenshot in section 3.3](#33-start-using-the-remote-desktop) shows the default Retina view. The following screenshot shows More Space selected, with multiple Mac windows visible.
 
-![More Space provides additional logical workspace for multiple Mac windows; the Display menu shows the selected mode.](images/more-space-ipad.png)
+![More Space provides additional logical workspace for multiple Mac windows; the Display menu shows the selected mode.](images/more-space-ipad.PNG)
 
 *More Space provides additional logical workspace for multiple Mac windows; the Display menu shows the selected mode.*
 
@@ -386,26 +388,13 @@ These improvements do not eliminate every rendering artifact. In particular, hor
 
 The on-screen keyboard supports basic ASCII text (English letters, numbers and standard punctuation), Return and Backspace. Vicinia disables automatic correction, capitalization and smart punctuation for remote text entry.
 
-In Vicinia 2.0, the accessory bar provides these controls:
+The keyboard accessory bar above the system keyboard adds Esc, Tab, the Mac modifiers, symbols, function keys and arrow keys. See [section 7.2](#72-keyboard-accessory-bar).
 
-| Control | Purpose |
-| --- | --- |
-| **Esc** | Sends Escape to the Mac. |
-| `@` `#` `[` `]` `{` `}` | Sends the selected symbol. |
-| `\` `\|` `~` `` ` `` | Sends the selected symbol. |
-| **Hide** | Dismisses the on-screen keyboard. |
-
-Swipe horizontally along the accessory bar to reveal additional buttons if they do not all fit on your screen.
-
-The virtual keyboard is intended for basic text entry. Accented characters, emoji, non-Latin text, dictation, input methods and full modifier-key combinations are not supported as a complete remote text-entry solution in version 2.0. The actual characters produced by key events can also depend on the Mac's active keyboard layout.
-
-![The iPad on-screen keyboard and Vicinia accessory bar over a remote Xcode editor.](images/keyboard-ipad.png)
-
-*The iPad on-screen keyboard and the Vicinia 2.0 accessory bar over a remote Xcode editor.*
+The virtual keyboard is intended for basic text entry. Accented characters, emoji, non-Latin text, dictation and input methods are not supported as a complete remote text-entry solution. The actual characters produced by key events can also depend on the Mac's active keyboard layout.
 
 ### 7.2 Keyboard accessory bar
 
-**Development source.** The accessory bar described in this section is complete in the development source after Vicinia 2.0. It is not part of the `v2.0.0` source release or of the App Store version of Vicinia 2.0, which provide the accessory bar described in [section 7.1](#71-on-screen-keyboard).
+**New in version 2.1.** This accessory bar replaces the smaller bar of Vicinia 2.0, which offered only Esc, a few symbols and the hide button.
 
 The accessory bar appears directly above the iPhone or iPad keyboard whenever the keyboard is open, and disappears with it. It adds the Mac keys that the system keyboard does not provide. The system keyboard itself is unchanged: type letters, numbers, punctuation, Return and Backspace on it as before. Open and dismiss the keyboard as described in [section 7.1](#71-on-screen-keyboard).
 
@@ -421,12 +410,24 @@ On iPad, all the keys share one row, in five groups from left to right:
 | Arrows | ←, ↑, ↓ and →. |
 | Keyboard | Hide keyboard (keyboard icon). |
 
+![The keyboard accessory bar above the iPad keyboard, over a remote Xcode editor.](images/keyboard-ipad.png)
+
+*The keyboard accessory bar on iPad: Esc and Tab, the four modifiers, the Symbols and Functions buttons, the arrow keys and the hide button.*
+
 Tap **#+=** or **F1…** to expand a panel above the row:
 
 - **Symbols** adds one row: `@` `#` `[` `]` `{` `}` `\` `|` `~` `` ` `` `<` `>`.
 - **Functions** adds two rows: F1 to F12, then Home, End, Page Up, Page Down and Forward Delete (⌦). Forward Delete deletes the character after the insertion point; Backspace on the system keyboard deletes the one before it.
 
 Tap the same button again to close the panel, or tap the other button to switch panels. Only one panel is open at a time, and the button of the open panel is shown inverted. On iPad, an open panel stays open while you type and use its keys.
+
+![The Symbols panel expanded above the accessory bar on iPad.](images/keyboard-ipad-symbols.png)
+
+*The Symbols panel, open above the bar. The **#+=** button is shown inverted.*
+
+![The Functions panel expanded above the accessory bar on iPad.](images/keyboard-ipad-functions.png)
+
+*The Functions panel: F1 to F12, then Home, End, Page Up, Page Down and Forward Delete. The **F1…** button is shown inverted.*
 
 #### iPhone: compact bar with popups
 
@@ -553,7 +554,7 @@ The implemented physical keyboard input includes:
 - Arrow keys.
 - Command, Option, Control and Shift modifiers.
 
-On a Mac running macOS 27.2.1, the Option key of a physical keyboard reaches the Mac as Command in Vicinia 2.0. The development source sends it as the key that macOS reads as Option. This correction has automated test coverage but has not yet been checked with a physical keyboard, and neither has the use of a physical keyboard together with the accessory bar of [section 7.2](#72-keyboard-accessory-bar).
+Vicinia 2.1 sends the Option key of a physical keyboard as the key that macOS reads as Option. In Vicinia 2.0, it reaches a Mac running macOS 27.2.1 as Command. This correction has automated test coverage but has not yet been checked with a physical keyboard, and neither has the use of a physical keyboard together with the accessory bar of [section 7.2](#72-keyboard-accessory-bar).
 
 Common Mac shortcuts include:
 
@@ -623,7 +624,7 @@ Vicinia can play audio from the remote Mac alongside the desktop picture. The au
 
 Muting playback in Vicinia controls what you hear on your device. It is not a substitute for changing the Mac application's own audio settings.
 
-![The Audio menu with Mac Audio playing, and Mute and Play Mac Audio controls.](images/audio-ipad.png)
+![The Audio menu with Mac Audio playing, and Mute and Play Mac Audio controls.](images/audio-ipad.PNG)
 
 *The Audio menu with Mac Audio playing, and Mute and Play Mac Audio controls.*
 
@@ -671,7 +672,7 @@ If iOS or iPadOS asks for permission to paste from another application, allow it
 
 Copying may replace the existing clipboard on the receiving device. Check the content before pasting, particularly when working with private or important data.
 
-![The Clipboard menu with automatic synchronization, Get Mac Clipboard and Send Clipboard to Mac… actions.](images/clipboard-ipad.png)
+![The Clipboard menu with automatic synchronization, Get Mac Clipboard and Send Clipboard to Mac… actions.](images/clipboard-ipad.PNG)
 
 *The Clipboard menu with automatic synchronization, Get Mac Clipboard and Send Clipboard to Mac… actions.*
 
@@ -704,7 +705,7 @@ Vicinia copies regular files between your iPhone or iPad and the Mac through the
 
 The Mac handles upload name conflicts. Vicinia displays the outcome reported by the Mac; do not assume that a same-named file has been replaced.
 
-![The Files menu. Choose Send Files to Mac Desktop… to open the system document picker, or Transfers to view transfer results.](images/file-transfer-ipad.png)
+![The Files menu. Choose Send Files to Mac Desktop… to open the system document picker, or Transfers to view transfer results.](images/file-transfer-ipad.PNG)
 
 *The Files menu. Choose Send Files to Mac Desktop… to open the system document picker, or Transfers to view transfer results.*
 
@@ -720,7 +721,7 @@ The completed downloads are stored locally. You can subsequently open them, move
 
 A Finder drag by itself does not copy files to your device. Use the explicit Copy action to start the transfer. There is no continuous drag-and-drop between the remote desktop and other local apps.
 
-![After a remote Finder drag, the explicit Copy action offers to copy the selected file to iPad.](images/file-copy-from-mac-ipad.png)
+![After a remote Finder drag, the explicit Copy action offers to copy the selected file to iPad.](images/file-copy-from-mac-ipad.PNG)
 
 *After a remote Finder drag, the explicit Copy action offers to copy the selected file to iPad.*
 
@@ -730,7 +731,7 @@ Open **Files → Transfers** to view transfer progress, results or cancel a tran
 
 Keep the session connected and Vicinia in the foreground until the transfer has completed. Transfers have no resume feature; if a transfer is interrupted, check its reported result and start a new transfer if necessary.
 
-![The Transfers panel reporting a completed download and its location in Files.](images/transfers-ipad.png)
+![The Transfers panel reporting a completed download and its location in Files.](images/transfers-ipad.PNG)
 
 *The Transfers panel reporting a completed download and its location in Files.*
 
@@ -752,7 +753,7 @@ Choose Replace only when you intend to overwrite the existing file. These choice
 - Folders, packages and symbolic links are excluded. If appropriate, create an archive on the source device and transfer that regular archive file instead.
 - There is no interrupted-transfer resume.
 - Check the transfer result before relying on the destination file or deleting the original.
-- Physical transfer checks on iPad have included repeated downloads. Physical end-to-end file checksum and session-interruption checks remain outstanding for the 2.0 source release.
+- Physical transfer checks on iPad have included repeated downloads. Physical end-to-end file checksum and session-interruption checks remain outstanding.
 
 If a transfer fails, keep the original file and check the connection, available storage, file type and transfer result before trying again.
 
@@ -781,7 +782,7 @@ Vicinia can recover from certain temporary media or display interruptions. Durin
 
 If no new picture arrives, Vicinia may show a message indicating how long it has been waiting. The media watchdog is configured to end the session after 10 seconds without media; this is not a guarantee that all types of connection failure are detected within 10 seconds.
 
-Keep Vicinia in the foreground during important operations, including file transfers and clipboard synchronization. Switching apps, locking your device or losing the network may interrupt or end the session. Advanced automatic reconnection and continuous background operation are not available in version 2.0. If necessary, reconnect manually. An interrupted file transfer cannot be resumed automatically; check its result and start a new transfer if needed.
+Keep Vicinia in the foreground during important operations, including file transfers and clipboard synchronization. Switching apps, locking your device or losing the network may interrupt or end the session. Advanced automatic reconnection and continuous background operation are not available in version 2.1. If necessary, reconnect manually. An interrupted file transfer cannot be resumed automatically; check its result and start a new transfer if needed.
 
 ## 13. Security and privacy
 
@@ -800,7 +801,7 @@ No Vicinia account or cloud relay is required. Use only Macs you own or have exp
 | Password | Not retained for future logins; the password field is cleared when a connection is started. |
 | Host identity fingerprint | Stored in the device's Keychain for the entered host address. It is not a saved password. |
 
-There is no saved connection-profile list, automatic password login or Face ID-based connection unlocking in version 2.0.
+There is no saved connection-profile list, automatic password login or Face ID-based connection unlocking in version 2.1.
 
 ### 13.3 What to do if the Mac's identity changes
 
@@ -870,7 +871,7 @@ Received files are stored locally in the Vicinia Download folder. They remain yo
 | Touching a control clicks elsewhere. | Check the input mode. Use **Direct** for position-based touch or move the pointer first in **Trackpad** mode. |
 | A one-finger swipe selects or drags items. | This is normal in Direct mode. Scroll with two fingers, or switch to Trackpad mode. |
 | The on-screen keyboard is missing. | Tap **Keyboard** in the radial controls and select an editable field on the Mac. Check whether a physical keyboard is connected. |
-| A symbol, accent or shortcut does not work. | Check the Mac's keyboard layout. Use the accessory symbols or a physical keyboard where appropriate. Full Unicode entry is not supported. Version 2.0 does not provide virtual modifiers; the development source adds them to the accessory bar ([section 7.2](#72-keyboard-accessory-bar)). |
+| A symbol, accent or shortcut does not work. | Check the Mac's keyboard layout. Use the accessory symbols or a physical keyboard where appropriate. Full Unicode entry is not supported. For shortcuts, use the modifiers of the accessory bar ([section 7.2](#72-keyboard-accessory-bar)). |
 | A shortcut or click includes an unexpected modifier. | Check the accessory bar: a blue modifier is active, and one with a lock stays active until you tap it. Tap it to turn it off, or hide the keyboard to turn all accessory modifiers off. |
 | Text or actions are missing after an input recovery notice. | Wait for input to return, inspect the result on the Mac and repeat only the missing input. |
 | A two-finger right-click appears slightly later than a one-finger click. | This is expected: Vicinia waits about a third of a second to distinguish it from the two-finger double tap that shows or hides the radial controls. |
@@ -920,17 +921,21 @@ Never include your macOS password. Redact private desktop content, host details 
 
 No. Vicinia uses the native macOS Screen Sharing service on a compatible Mac.
 
+### What changed in Vicinia 2.1?
+
+Version 2.1 adds an adaptive keyboard accessory bar for iPad and iPhone, with one-shot and locked Mac modifiers, symbols, function keys and navigation controls. Modifiers combine for keyboard shortcuts and apply to clicks, selections and drags. Option is now sent as the key that macOS Screen Sharing reads as Option. See [section 7.2](#72-keyboard-accessory-bar).
+
 ### What changed in Vicinia 2.0?
 
 Version 2.0 adds remote audio, manual and opt-in automatic clipboard synchronization, native bidirectional file transfer, a larger repositionable eight-command radial menu, more precise scrolling and pointer movement, improved gesture handling and more coherent desktop updates. See the [README](../../README.md) for the release overview.
 
 ### Is Vicinia a standard VNC client?
 
-No. Vicinia 2.0 uses Apple High Performance Screen Sharing and does not provide a standard VNC fallback.
+No. Vicinia 2.1 uses Apple High Performance Screen Sharing and does not provide a standard VNC fallback.
 
 ### Can I use Vicinia outside my home or office?
 
-Version 2.0 is designed for reachable local networks. Internet access, relay services and dedicated VPN access workflows are not supported release features. Do not expose your Mac's Screen Sharing service directly to the Internet.
+Version 2.1 is designed for reachable local networks. Internet access, relay services and dedicated VPN access workflows are not supported release features. Do not expose your Mac's Screen Sharing service directly to the Internet.
 
 ### Can I use my Mac while its physical display is off?
 
@@ -950,11 +955,11 @@ Yes. Use **Files → Send Files to Mac Desktop…** to upload files, or drag fil
 
 ### Can I save multiple Macs or log in using Face ID?
 
-No. Version 2.0 remembers the last address and user name and stores trusted host identities, but does not provide a connection-profile manager or biometric login with saved credentials.
+No. Version 2.1 remembers the last address and user name and stores trusted host identities, but does not provide a connection-profile manager or biometric login with saved credentials.
 
 ### Can I use Vicinia without a physical keyboard or mouse?
 
-Yes, for basic pointing, clicking, scrolling, dragging and text entry. For extensive editing, advanced shortcuts or applications requiring special keys, a physical keyboard and pointing device are recommended with version 2.0. The keyboard accessory bar of the development source adds modifiers, function keys and navigation keys ([section 7.2](#72-keyboard-accessory-bar)).
+Yes, for basic pointing, clicking, scrolling, dragging and text entry. The keyboard accessory bar adds modifiers, function keys and navigation keys for shortcuts and special keys ([section 7.2](#72-keyboard-accessory-bar)). For extensive editing, a physical keyboard and pointing device are still recommended.
 
 ### Can I connect to several Macs at the same time?
 
@@ -964,18 +969,18 @@ No. Vicinia supports one active Mac session at a time, including when multiple a
 
 No. Vicinia is a client for compatible Macs using Apple's native High Performance Screen Sharing service.
 
-### Is version 2.0 available on the App Store?
+### Is version 2.1 available on the App Store?
 
-This manual describes the Vicinia 2.0 source release, identified by Git tag `v2.0.0`. App Store availability is separate. Check the installed version before using this manual.
+This manual describes the Vicinia 2.1 source release, identified by Git tag `v2.1.0`. App Store availability is separate. Check the installed version before using this manual: version 2.0 does not include the keyboard accessory bar of [section 7.2](#72-keyboard-accessory-bar).
 
 ## 16. Current limitations
 
-Vicinia 2.0 focuses on native High Performance Screen Sharing and the core remote desktop experience. The following are not included as supported features in this version:
+Vicinia 2.1 focuses on native High Performance Screen Sharing and the core remote desktop experience. The following are not included as supported features in this version:
 
 - Automatic Mac discovery, saved connection profiles and local desktop previews.
 - Face ID login and saved passwords for remote connections.
 - Continuous inter-app drag-and-drop of files, folder transfers and interrupted-transfer resume.
-- Complete Unicode keyboard entry, advanced virtual keyboard shortcuts and full accessory-free desktop operation. Shared clipboard synchronization can transfer supported Unicode text. The development source adds the keyboard accessory bar described in [section 7.2](#72-keyboard-accessory-bar).
+- Complete Unicode keyboard entry, a Fn or Globe key and full accessory-free desktop operation. Shared clipboard synchronization can transfer supported Unicode text.
 - Advanced automatic reconnection, background session continuity and dedicated remote-access/VPN workflows.
 - Multiple simultaneous sessions, advanced multi-display management and standard VNC fallback.
 - Dedicated cloud relay services or non-Mac host support.
@@ -989,7 +994,8 @@ The following limitations apply to existing features:
 - Clipboard formats and payload sizes are bounded. A late remote clipboard reply may replace local clipboard contents with older remote data.
 - Physical end-to-end file checksum and session-interruption checks remain outstanding. Folders, packages and symbolic links are excluded from native transfer.
 - Physical mouse, physical trackpad and Apple Pencil behavior remains unverified for the changes in 2.0, including pointer-lock transitions with external pointing devices.
-- On a Mac running macOS 27.2.1, the Option key of a physical keyboard reaches the Mac as Command in version 2.0. The development source corrects this, but the correction has not yet been checked with a physical keyboard.
+- In version 2.0, the Option key of a physical keyboard reaches a Mac running macOS 27.2.1 as Command. Version 2.1 corrects this, but the correction has not yet been checked with a physical keyboard.
+- The keyboard accessory bar was checked with a Mac running macOS 27.2.1; other macOS releases may interpret keys differently. Accessory modifiers have not been checked with a physical keyboard, mouse, trackpad or Apple Pencil.
 - Live host-name and IPv6 connectivity, extended-session resource behavior and delivery of very long physical text-input sequences remain limited in verification.
 
 Actual compatibility and performance may vary with hardware, network and application workload.
@@ -998,4 +1004,4 @@ For protocol-level information, see the [HPSS Protocol Documentation](../HPSS_PR
 
 ---
 
-**Vicinia 2.0** — Control your Mac from your iPhone or iPad using native High Performance Screen Sharing, repositionable radial controls, remote audio, shared clipboard and native file transfer.
+**Vicinia 2.1** — Control your Mac from your iPhone or iPad using native High Performance Screen Sharing, repositionable radial controls, a keyboard accessory bar with Mac modifiers, remote audio, shared clipboard and native file transfer.

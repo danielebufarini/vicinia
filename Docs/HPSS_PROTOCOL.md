@@ -1053,12 +1053,11 @@ belongs to the host, which maps each keysym to a macOS key, and may differ
 between macOS releases. A wire test can establish the first but not the
 second.
 
-The development source after Vicinia 2.0 sends Meta_L and Meta_R for Option
-and Super_L and Super_R for Command, from both the keyboard accessory and a
-physical keyboard. Shift and Control use their usual keysyms, and left and
-right keys keep distinct keysyms. The Vicinia 2.0 source release sends Alt_L
-and Alt_R for the Option keys of a physical keyboard, which the host
-interprets as Command.
+Vicinia 2.1 sends Meta_L and Meta_R for Option and Super_L and Super_R for
+Command, from both the keyboard accessory and a physical keyboard. Shift and
+Control use their usual keysyms, and left and right keys keep distinct
+keysyms. Vicinia 2.0 sends Alt_L and Alt_R for the Option keys of a physical
+keyboard, which the host interprets as Command.
 
 #### Ordering around keys and pointer actions
 
@@ -1461,8 +1460,8 @@ In particular, it does not establish:
 The description is based on the protocol and media implementation in Vicinia,
 its regression tests and the underlying host observations. The Vicinia 2.0
 source includes HEVC LTRP and desktop update finalization, AAC-ELD audio,
-clipboard exchange and file copy in both directions. The development source
-after 2.0 adds the keyboard modifier behavior described above. The source and
+clipboard exchange and file copy in both directions. Vicinia 2.1 adds the
+keyboard modifier behavior described above. The source and
 test coverage establish what the client implements. Physical interoperability
 and observed wire behavior retain the scope stated in each section.
 
