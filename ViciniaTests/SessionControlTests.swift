@@ -12,6 +12,7 @@ import Foundation
 import Synchronization
 import Testing
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 @testable import Vicinia
 
 /// Server side of the control channel after a valid login: prelude, 1103
@@ -301,7 +302,7 @@ struct SessionControlTests {
         }
     }
 
-    @MainActor private struct ControllerRig {
+    @MainActor struct ControllerRig {
         let controller: SessionController
         let view: DesktopView
         let session: HPSSSession
@@ -317,11 +318,15 @@ struct SessionControlTests {
     /// `presentingFirstDesktop: false` runs `body` while the first desktop is still awaited.
     /// `toolbar` defaults to an isolated one (own defaults domain, timers that never fire).
     /// Audio runs through the production pipeline with an offline output and a fake session.
-    @MainActor private func withController(presentingFirstDesktop: Bool = true, toolbar: SessionToolbar? = nil,
-                                           profile: ProfileBinding? = nil, peer: FakeControlPeer = FakeControlPeer(),
-                                           decodeAccessUnit: (@Sendable (AACELDDecoder, Data) throws -> AVAudioPCMBuffer)? = nil,
-                                           _ body: @MainActor (ControllerRig) async throws -> Void) async throws {
-        try? HostKeyPinStore.forget(host: Self.pinHost)
+    /// `pinHost` names the Mac whose host key is pinned; another suite passes its own
+    /// loopback literal, so pins never race with this suite's.
+    @MainActor func withController(presentingFirstDesktop: Bool = true, toolbar: SessionToolbar? = nil,
+                                   pinHost: String = Self.pinHost,
+                                   profile: ProfileBinding? = nil, peer: FakeControlPeer = FakeControlPeer(),
+                                   protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+                                   decodeAccessUnit: (@Sendable (AACELDDecoder, Data) throws -> AVAudioPCMBuffer)? = nil,
+                                   _ body: @MainActor (ControllerRig) async throws -> Void) async throws {
+        try? HostKeyPinStore.forget(host: pinHost)
         let host = try FakeHost(behavior: .valid)
         host.afterAuthentication = { channel, key in await peer.serve(channel, wrapKey: key) }
         let port = try await host.start()
@@ -333,6 +338,7 @@ struct SessionControlTests {
         let decode = decodeAccessUnit ?? { try $0.decode($1) }
         let controller = SessionController(channel: channel, evidence: EvidenceLog(), toolbar: toolbar ?? SessionToolbar(
             defaults: toolbarDefaults.defaults, assistiveTechnologyRunning: { false }, schedule: ManualSchedule().schedule),
+            protectedDataAvailable: protectedDataAvailable,
             makeAudio: { AudioPipeline(enabled: $0, session: audioSession, output: .offline, decodeAccessUnit: decode) },
             slot: LiveSessionSlot())  // parallel suites: not the app's single-session owner
         let view = DesktopView(frame: .zero)
@@ -354,7 +360,7 @@ struct SessionControlTests {
             } else { controller.stop() }
             await channel.close()
             host.stop()
-            try? HostKeyPinStore.forget(host: Self.pinHost)
+            try? HostKeyPinStore.forget(host: pinHost)
         }
 
         do {
@@ -365,7 +371,7 @@ struct SessionControlTests {
                                               drawablePixels: CGSize(width: 2328, height: 1200),
                                               interfaceOrientation: "landscapeRight", maximumFramesPerSecond: 60))
             controller.start(SessionSource(id: "controller-test", clipURL: nil,
-                                           live: LiveRequest(host: Self.pinHost, username: "tester",
+                                           live: LiveRequest(host: pinHost, username: "tester",
                                                              password: SecretBytes("correct horse"), profile: profile)), window: nil)
             try #require(await eventually(.seconds(2)) { await controller.trustPrompt != nil })
             #expect(controller.connectionProgress == "Authenticating with the Mac…")
@@ -854,6 +860,904 @@ struct SessionControlTests {
             #expect(await rig.peer.keyEvents(from: rig.base).count == 4)
             #expect(rig.controller.session === rig.session && rig.controller.phase == .streaming)
         }
+    }
+
+    /// Accessory modifiers reach the Mac around the keys they modify: a
+    /// one-shot Command around one keystroke, a locked one across several
+    /// until it is turned off.
+    @MainActor @Test func accessoryShortcutsReachTheMacInOrder() async throws {
+        try await withController { rig in
+            rig.view.toggleModifier(.command)
+            rig.view.insertText("c")
+            rig.view.lockModifier(.command)
+            rig.view.stroke(0xff09)
+            rig.view.stroke(0xff09)
+            rig.view.toggleModifier(.command)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 10 })
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([
+                (0xffeb, true), (0x63, true), (0x63, false), (0xffeb, false),
+                (0xffeb, true), (0xff09, true), (0xff09, false), (0xff09, true), (0xff09, false), (0xffeb, false),
+            ]))
+        }
+    }
+
+    /// A brief accessory arrow reaches the Mac with Option as Meta_L, which
+    /// the Mac's screen sharing server reads as Option, and Command as
+    /// Super_L: one-shot and locked Option, then Command, then a plain arrow,
+    /// each one keystroke with no other modifier.
+    @MainActor @Test func accessoryOptionAndCommandArrowsReachTheMacAsDistinctKeys() async throws {
+        try await withController { rig in
+            @MainActor func briefLeft() { rig.view.endKeyRepeat(rig.view.beginKeyRepeat(0xff51)) }
+            rig.view.toggleModifier(.option)
+            briefLeft()
+            rig.view.lockModifier(.option)
+            briefLeft()
+            rig.view.toggleModifier(.option)
+            rig.view.toggleModifier(.command)
+            briefLeft()
+            briefLeft()
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 14 })
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([
+                (0xffe7, true), (0xff51, true), (0xff51, false), (0xffe7, false),
+                (0xffe7, true), (0xff51, true), (0xff51, false), (0xffe7, false),
+                (0xffeb, true), (0xff51, true), (0xff51, false), (0xffeb, false),
+                (0xff51, true), (0xff51, false),
+            ]))
+        }
+    }
+
+    /// An overflow while Command is locked and Option armed: the release
+    /// barrier lifts Command once, the armed Option never reaches the Mac, and
+    /// the next keystroke is plain.
+    @MainActor @Test func overflowWithALockedModifierReleasesItOnceAndRecoversClean() async throws {
+        try await withController { rig in
+            rig.view.lockModifier(.command)
+            rig.view.toggleModifier(.option)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 1 })
+            rig.view.insertText(String(repeating: "x", count: 257))
+            #expect(rig.controller.inputOverflowNotice == .recovering)
+            #expect(VirtualModifier.allCases.allSatisfy { rig.view.modifierState($0) == .off })
+            await rig.controller.inputTask?.value
+            #expect(rig.controller.inputReady)
+            rig.view.insertText("z")
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) {
+                await rig.peer.keyEvents(from: rig.base).last == .init(key: 0x7a, down: false)
+            })
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([(0xffeb, true), (0xffeb, false), (0x7a, true), (0x7a, false)]))
+        }
+    }
+
+    /// The input epoch changes while Command is locked and Shift armed: both
+    /// end with the old epoch and never return in the new one.
+    @MainActor @Test func anEpochChangeCannotReviveAnAccessoryModifier() async throws {
+        try await withController { rig in
+            let epoch = rig.controller.inputEpoch
+            rig.view.lockModifier(.command)
+            rig.view.toggleModifier(.shift)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 1 })
+            try await rig.peer.sendUnchangedLayout()
+            try #require(await eventually(.seconds(1)) { await rig.controller.inputEpoch > epoch })
+            try #require(await eventually(.seconds(1)) { await rig.controller.inputReady })
+            #expect(VirtualModifier.allCases.allSatisfy { rig.view.modifierState($0) == .off })
+            rig.view.insertText("n")
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) {
+                await rig.peer.keyEvents(from: rig.base).last == .init(key: 0x6e, down: false)
+            })
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([(0xffeb, true), (0xffeb, false), (0x6e, true), (0x6e, false)]))
+        }
+    }
+
+    /// Focus loss with a physical Shift held, Command locked and Control
+    /// armed: the barrier lifts what the Mac holds, once each, and the later
+    /// physical key-up sends nothing.
+    @MainActor @Test func focusLossReleasesAccessoryAndPhysicalModifiers() async throws {
+        try await withController { rig in
+            rig.view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+            rig.view.lockModifier(.command)
+            rig.view.toggleModifier(.control)
+            rig.view.cancelInput()
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: rig.base).count == 4 })
+            #expect(VirtualModifier.allCases.allSatisfy { rig.view.modifierState($0) == .off })
+            rig.view.keyUp(.keyboardLeftShift)
+            rig.view.insertText("q")
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) {
+                await rig.peer.keyEvents(from: rig.base).last == .init(key: 0x71, down: false)
+            })
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([
+                (0xffe1, true), (0xffeb, true), (0xffeb, false), (0xffe1, false), (0x71, true), (0x71, false),
+            ]))
+        }
+    }
+
+    /// A tap with Command armed, in Direct and Trackpad mode: Command goes
+    /// down before the press and up after the release.
+    @MainActor @Test(arguments: [false, true]) func aModifiedClickReachesTheMacInsideItsModifier(_ trackpad: Bool) async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: trackpad)
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            rig.view.toggleModifier(.command)
+            tap(hand, taps: 1)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.keyEvents(from: base).count == 2 })
+            #expect(await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) } == [4, 0x10, 0x10, 4])
+            #expect(await rig.peer.keyEvents(from: base) == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(await rig.peer.pointerMasks(from: base) == [1, 0])
+        }
+    }
+
+    /// A Direct tap outside the desktop is no remote action: Command stays
+    /// armed and nothing reaches the Mac until a tap on the desktop uses it.
+    @MainActor @Test func aTapOutsideTheDesktopKeepsTheModifierArmed() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: false)
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            rig.view.toggleModifier(.command)
+            tap(hand, taps: 1, at: CGPoint(x: 1500, y: 300))
+            #expect(rig.view.modifierState(.command) == .armed)
+            hand.clock.now += 6
+            tap(hand, taps: 1, at: CGPoint(x: 300, y: 200))
+            #expect(rig.view.modifierState(.command) == .off)
+            await rig.controller.inputTask?.value
+            try #require(await eventually(.seconds(1)) { await rig.peer.pointerMasks(from: base) == [1, 0] })
+            _ = await eventually(.seconds(1)) { await rig.peer.keyEvents(from: base).count >= 2 }  // Command's up follows the release
+            #expect(await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) } == [4, 0x10, 0x10, 4])
+            #expect(await rig.peer.keyEvents(from: base) == Self.keys([(0xffeb, true), (0xffeb, false)]))
+        }
+    }
+
+    /// A physical Command and C pressed while input recovers from an overflow
+    /// are rejected and hold nothing: once input reopens, locking the
+    /// accessory's Command sends its own down, the shortcut reaches the Mac
+    /// inside it, the late key-ups send nothing and unlocking releases Command once.
+    @MainActor @Test func physicalKeysRejectedDuringRecoveryHoldNothingAfterIt() async throws {
+        try await withController { rig in
+            rig.view.insertText(String(repeating: "x", count: 257))
+            #expect(rig.controller.inputOverflowNotice == .recovering && !rig.controller.inputReady)
+            rig.view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
+            rig.view.keyDown(.keyboardC, symbol: 0x63)
+            await rig.controller.inputTask?.value
+            try #require(rig.controller.inputReady)
+            rig.view.lockModifier(.command)
+            rig.view.keyUp(.keyboardLeftGUI)
+            rig.view.insertText("c")
+            rig.view.keyUp(.keyboardC)
+            rig.view.toggleModifier(.command)
+            await rig.controller.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: rig.base).count >= 4 }
+            #expect(await rig.peer.keyEvents(from: rig.base) == Self.keys([(0xffeb, true), (0x63, true), (0x63, false), (0xffeb, false)]))
+        }
+    }
+
+    /// A pointer device's button pressed on the desktop with Command armed and
+    /// let go off it: the release reaches the Mac at the last position on the
+    /// desktop before Command goes up, and the next move and click are plain.
+    /// A press or a click off the desktop that holds nothing stays rejected.
+    @MainActor @Test func aPointerReleaseOffTheDesktopCompletesBeforeItsModifier() async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: false)
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            let fingers = FingerSet([.zero]), touch = FingerTouch(fingers, 0), event = PointerEventSample()
+            touch.touchType = .indirectPointer
+            @MainActor func pointer(_ phase: UITouch.Phase, at point: CGPoint, _ buttons: UIEvent.ButtonMask) {
+                fingers.points[0] = point
+                touch.touchPhase = phase
+                event.buttons = buttons
+                switch phase {
+                case .began: rig.view.touchesBegan([touch], with: event)
+                case .ended: rig.view.touchesEnded([touch], with: event)
+                default: rig.view.touchesMoved([touch], with: event)
+                }
+            }
+            let inside = CGPoint(x: 300, y: 200), off = CGPoint(x: 1500, y: 300)
+            rig.view.toggleModifier(.command)
+            pointer(.began, at: inside, [.primary])
+            pointer(.moved, at: off, [.primary])
+            pointer(.ended, at: off, [])
+            #expect(rig.view.modifierState(.command) == .off)
+            pointer(.began, at: off, [.primary])
+            pointer(.ended, at: off, [])
+            tap(hand, taps: 1, at: off)
+            let hover = HoverSample()
+            hover.point = CGPoint(x: 320, y: 220)
+            _ = rig.view.perform(NSSelectorFromString("hovered:"), with: hover)
+            hand.clock.now += 6
+            tap(hand, taps: 1, at: CGPoint(x: 340, y: 240))
+            await rig.controller.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.pointerEvents(from: base).count >= 5 }
+            let events = await rig.peer.pointerEvents(from: base)
+            #expect(events.map(\.mask) == [1, 0, 0, 1, 0])
+            #expect(events.count == 5 && events[1].position == events[0].position)
+            #expect(await rig.peer.keyEvents(from: base) == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) } == [4, 0x10, 0x10, 4, 0x10, 0x10, 0x10])
+        }
+    }
+
+    /// A tap just off the desktop and at once one just on it, which UIKit
+    /// counts as its second tap, with Command armed: the rejected tap counts
+    /// for nothing, so the accepted one is a single click inside Command. A
+    /// quick tap after it continues the run as a double click. The rejected
+    /// tap is the first of UIKit's new series, so the single click of an
+    /// earlier series never continues into it.
+    @MainActor @Test(arguments: [false, true])
+    func aRejectedTapNeverMakesTheNextAcceptedOneADoubleClick(_ afterAnEarlierClick: Bool) async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: false)
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            if afterAnEarlierClick {
+                tap(hand, taps: 1, at: CGPoint(x: 1100, y: 300))
+                hand.clock.now += 1
+            }
+            rig.view.toggleModifier(.command)
+            tap(hand, taps: 1, at: CGPoint(x: 1170, y: 300))
+            #expect(rig.view.modifierState(.command) == .armed)
+            tap(hand, taps: 2, at: CGPoint(x: 1158, y: 300))
+            tap(hand, taps: 3, at: CGPoint(x: 1159, y: 301))
+            await rig.controller.inputTask?.value
+            let earlier: [UInt8] = afterAnEarlierClick ? [1, 0] : []
+            _ = await eventually(.seconds(2)) { pointerTransitions(await rig.peer.pointerEvents(from: base)).count >= earlier.count + 4 }
+            let edges = pointerTransitions(await rig.peer.pointerEvents(from: base))
+            #expect(edges.map(\.mask) == earlier + [1, 0, 1, 0])
+            #expect(edges.map(\.flags) == earlier.map { _ in singleClick } + [singleClick, singleClick, doubleClick, doubleClick])
+            #expect(await rig.peer.keyEvents(from: base) == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) }
+                    == earlier.map { _ in UInt8(0x10) } + [4, 0x10, 0x10, 4, 0x10, 0x10])
+        }
+    }
+
+    /// The session's scene going to the background, or the device locking,
+    /// ends accessory input with no other callback: a locked Command is
+    /// released once, even as the other signal and app resignation follow,
+    /// and the held arrow never repeats again. Until the scene is active again
+    /// with nothing locked, no new input reaches the Mac: physical keys, a
+    /// lock, typing, a new arrow, a tap and Escape send nothing, their late
+    /// key-ups send nothing, and a modifier armed meanwhile is gone after the
+    /// return. Unlocking in the background, or the foreground while still
+    /// locked, opens nothing. The next keystroke is plain and a fresh one-shot
+    /// click works. Transient inactivity ends nothing.
+    @MainActor @Test(.appLifecycleExclusive, arguments: [SceneSignal.didEnterBackground, .protectedDataWillBecomeUnavailable])
+    func sceneRevocationEndsAccessoryInputOnce(_ revocation: SceneSignal) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: false), clock = hand.clock
+            let backgroundFirst = revocation == .didEnterBackground
+            view.lockModifier(.command)
+            let press = view.beginKeyRepeat(0xff51)
+            await c.inputTask?.value
+            clock.now += 0.6
+            view.advanceKeyRepeat()
+            await c.inputTask?.value
+            c.sceneSignal(.willDeactivate)
+            #expect(view.modifierState(.command) == .locked)
+            c.sceneSignal(revocation)
+            #expect(view.modifierState(.command) == .off)
+            view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
+            view.keyDown(.keyboardA, symbol: 0x61)
+            view.lockModifier(.option)
+            view.insertText("z")
+            let arrow = view.beginKeyRepeat(0xff53)
+            tap(hand, taps: 1, at: CGPoint(x: 300, y: 200))
+            c.escape()
+            clock.now += 1
+            view.advanceKeyRepeat()
+            view.endKeyRepeat(arrow)
+            view.keyUp(.keyboardA)
+            #expect(view.modifierState(.option) == .off)
+            c.sceneSignal(backgroundFirst ? .protectedDataWillBecomeUnavailable : .didEnterBackground)
+            _ = view.perform(NSSelectorFromString("focusLost"))
+            // One source ends: unlocked on the way back from the background, or in the foreground still locked.
+            let partial: [SceneSignal] = backgroundFirst ? [.protectedDataDidBecomeAvailable, .willEnterForeground] : [.willEnterForeground, .didActivate]
+            for signal in partial { c.sceneSignal(signal) }
+            #expect(c.sceneState.activity == (backgroundFirst ? .inactive : .locked))
+            view.toggleModifier(.shift)
+            view.insertText("y")
+            view.keyDown(.keyboardB, symbol: 0x62)
+            view.keyUp(.keyboardB)
+            await c.inputTask?.value
+            let released = Self.keys([(0xffeb, true), (0xff51, true), (0xff51, false), (0xff51, true), (0xff51, false), (0xffeb, false)])
+            _ = await eventually(.milliseconds(500)) { await rig.peer.keyEvents(from: rig.base).count > released.count }
+            let keysWhileRevoked = await rig.peer.keyEvents(from: rig.base)
+            let pointerWhileRevoked = await rig.peer.pointerEvents(from: rig.base)
+            #expect(keysWhileRevoked == released)
+            #expect(pointerWhileRevoked.isEmpty)
+            #expect(view.modifierState(.shift) == .armed)
+            let returnBase = await rig.peer.received.count
+            c.sceneSignal(backgroundFirst ? .didActivate : .protectedDataDidBecomeAvailable)
+            #expect(c.sceneState.activity == .active)
+            #expect(view.modifierState(.shift) == .off)
+            clock.now += 1
+            view.advanceKeyRepeat()
+            view.endKeyRepeat(press)
+            view.keyUp(.keyboardLeftGUI)
+            view.insertText("q")
+            view.toggleModifier(.command)
+            tap(hand, taps: 1, at: CGPoint(x: 320, y: 220))
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: rig.base).last == .init(key: 0xffeb, down: false) }
+            let keys = await rig.peer.keyEvents(from: rig.base)
+            #expect(keys == released + Self.keys([(0x71, true), (0x71, false), (0xffeb, true), (0xffeb, false)]))
+            let edges = pointerTransitions(await rig.peer.pointerEvents(from: rig.base))
+            #expect(edges.map(\.mask) == [1, 0] && edges.map(\.flags) == [singleClick, singleClick])
+            #expect(await rig.peer.kinds(from: returnBase).filter { [UInt8(4), 0x10].contains($0) } == [4, 4, 4, 0x10, 0x10, 4])
+        }
+    }
+
+    /// Input that recovers from an overflow while the scene is in the
+    /// background is ready on the transport only: physical keys, a lock,
+    /// typing and Escape still send nothing until the scene is active again,
+    /// a modifier armed meanwhile is gone, and the next keystroke is plain.
+    @MainActor @Test(.appLifecycleExclusive) func overflowRecoveryInTheBackgroundOpensNoInput() async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            view.insertText(String(repeating: "x", count: 257))
+            #expect(c.inputOverflowNotice == .recovering && !c.inputReady)
+            c.sceneSignal(.didEnterBackground)
+            await c.inputTask?.value
+            try #require(c.inputReady)
+            view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
+            view.lockModifier(.option)
+            view.toggleModifier(.shift)
+            view.insertText("q")
+            c.escape()
+            view.keyUp(.keyboardLeftGUI)
+            await c.inputTask?.value
+            #expect(view.modifierState(.option) == .off)
+            for signal: SceneSignal in [.willEnterForeground, .didActivate] { c.sceneSignal(signal) }
+            #expect(view.modifierState(.shift) == .off)
+            view.insertText("w")
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: rig.base).last == .init(key: 0x77, down: false) }
+            let keys = await rig.peer.keyEvents(from: rig.base)
+            #expect(keys == Self.keys([(0x77, true), (0x77, false)]))
+        }
+    }
+
+    /// A session started while the device is locked becomes ready on the
+    /// transport, yet nothing reaches the Mac while the lock lasts: not after
+    /// the view's scene is bound again, nor once the scene is active. Unlocking
+    /// opens input and the next keystroke is plain.
+    @MainActor @Test(.appLifecycleExclusive) func aSessionStartedWhileLockedSendsNothingUntilUnlocked() async throws {
+        try await withController(protectedDataAvailable: { false }) { rig in
+            let c = rig.controller, view = rig.view
+            #expect(c.sceneState.activity == .locked && c.inputReady)
+            view.onWindowSceneChanged?(nil)
+            c.sceneSignal(.didActivate)
+            #expect(c.sceneState.activity == .locked)
+            view.keyDown(.keyboardLeftGUI, symbol: 0xffeb)
+            view.lockModifier(.command)
+            view.insertText("q")
+            c.escape()
+            view.keyUp(.keyboardLeftGUI)
+            await c.inputTask?.value
+            #expect(view.modifierState(.command) == .off)
+            c.sceneSignal(.protectedDataDidBecomeAvailable)
+            #expect(c.sceneState.activity == .active)
+            view.insertText("w")
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: rig.base).last == .init(key: 0x77, down: false) }
+            let keys = await rig.peer.keyEvents(from: rig.base)
+            #expect(keys == Self.keys([(0x77, true), (0x77, false)]))
+        }
+    }
+
+    /// A tap whose fingers land while the scene is in the background and
+    /// lift only once it is active again, when UIKit recognizes it, clicks
+    /// nothing: the return ended every touch under way. Command armed after
+    /// the return stays armed, and the next tap is a single click inside it,
+    /// even where UIKit counts it as the second tap of a series.
+    @MainActor @Test(.appLifecycleExclusive, arguments: [1, 2])
+    func aTapBegunWhileRevokedNeverClicksAfterTheReturn(_ fingers: Int) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: false)
+            hand.fingers.points = [CGPoint(x: 300, y: 200), CGPoint(x: 360, y: 200)]
+            await c.inputTask?.value
+            let base = await rig.peer.received.count
+            c.sceneSignal(.didEnterBackground)
+            for i in 0..<fingers { touchDown(hand, i) }
+            for signal: SceneSignal in [.willEnterForeground, .didActivate] { c.sceneSignal(signal) }
+            #expect(c.sceneState.activity == .active)
+            view.toggleModifier(.command)
+            for i in 0..<fingers { hand.lift(i) }
+            recognizeTap(hand, fingers: fingers)
+            #expect(view.modifierState(.command) == .armed)
+            for i in 0..<fingers { touchDown(hand, i).touchTapCount = 2 }
+            for i in 0..<fingers { hand.lift(i) }
+            recognizeTap(hand, fingers: fingers)
+            #expect(view.modifierState(.command) == .off)
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: base).count >= 2 }
+            _ = await eventually(.milliseconds(300)) { pointerTransitions(await rig.peer.pointerEvents(from: base)).count > 2 }
+            let edges = pointerTransitions(await rig.peer.pointerEvents(from: base))
+            let masks = edges.map(\.mask), flags = edges.map(\.flags)
+            let keys = await rig.peer.keyEvents(from: base)
+            let kinds = await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) }
+            #expect(masks == [fingers == 1 ? 1 : 2, 0])
+            if fingers == 1 { #expect(flags == [singleClick, singleClick]) }
+            #expect(keys == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(kinds == [4, 0x10, 0x10, 4])
+        }
+    }
+
+    /// A tap whose fingers land and lift while the scene is in the background
+    /// may be recognized only after the return: a two-finger tap waits for
+    /// the local two-finger double tap to fail, a one-finger tap for the
+    /// two-finger one. It clicks nothing then, not even once a new finger is
+    /// down, moving the pointer, and seen by the waiting tap. That finger
+    /// only moves the pointer; the next tap clicks once inside Command armed
+    /// after the return.
+    @MainActor @Test(.appLifecycleExclusive, arguments: [1, 2])
+    func aTapRecognizedOnlyAfterTheReturnNeverClicks(_ fingers: Int) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: true)
+            hand.fingers.points = [CGPoint(x: 300, y: 200), CGPoint(x: 360, y: 200)]
+            await c.inputTask?.value
+            let base = await rig.peer.received.count
+            c.sceneSignal(.didEnterBackground)
+            for i in 0..<fingers { touchDown(hand, i) }
+            for i in 0..<fingers { hand.lift(i) }
+            for signal: SceneSignal in [.willEnterForeground, .didActivate] { c.sceneSignal(signal) }
+            view.toggleModifier(.command)
+            touchDown(hand, 0)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.clock.now += DesktopView.secondFingerWindow
+            hand.move(0, by: CGPoint(x: 9, y: 5))
+            recognizeTap(hand, fingers: fingers)
+            #expect(view.modifierState(.command) == .armed)
+            hand.move(0, by: CGPoint(x: 9, y: 5))
+            hand.lift(0)
+            hand.report(.ended)
+            for i in 0..<fingers { touchDown(hand, i) }
+            for i in 0..<fingers { hand.lift(i) }
+            recognizeTap(hand, fingers: fingers)
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: base).count >= 2 }
+            _ = await eventually(.milliseconds(300)) { pointerTransitions(await rig.peer.pointerEvents(from: base)).count > 2 }
+            let masks = pointerTransitions(await rig.peer.pointerEvents(from: base)).map(\.mask)
+            let keys = await rig.peer.keyEvents(from: base)
+            let kinds = await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) }
+            #expect(masks == [fingers == 1 ? 1 : 2, 0])
+            #expect(keys == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(Array(kinds.suffix(4)) == [4, 0x10, 0x10, 4])
+        }
+    }
+
+    /// A pointer device's button pressed on the desktop while the scene is in
+    /// the background is refused; held through the return, it only moves the
+    /// pointer: no press and no release reach the Mac, and Command armed after
+    /// the return stays armed. The device's next press presses inside it.
+    @MainActor @Test(.appLifecycleExclusive) func aPointerPressRefusedWhileRevokedNeverPressesAfterTheReturn() async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            await c.inputTask?.value
+            let base = await rig.peer.received.count
+            c.sceneSignal(.didEnterBackground)
+            let held = PointerContact(view)
+            held.send(.began, at: CGPoint(x: 300, y: 200), [.primary])
+            for signal: SceneSignal in [.willEnterForeground, .didActivate] { c.sceneSignal(signal) }
+            view.toggleModifier(.command)
+            held.send(.moved, at: CGPoint(x: 320, y: 210), [.primary])
+            held.send(.moved, at: CGPoint(x: 340, y: 220), [.primary])
+            held.send(.ended, at: CGPoint(x: 340, y: 220), [])
+            #expect(view.modifierState(.command) == .armed)
+            let next = PointerContact(view)
+            next.send(.began, at: CGPoint(x: 360, y: 230), [.primary])
+            next.send(.ended, at: CGPoint(x: 360, y: 230), [])
+            await c.inputTask?.value
+            _ = await eventually(.seconds(2)) { await rig.peer.keyEvents(from: base).count >= 2 }
+            _ = await eventually(.milliseconds(300)) { pointerTransitions(await rig.peer.pointerEvents(from: base)).count > 2 }
+            let masks = pointerTransitions(await rig.peer.pointerEvents(from: base)).map(\.mask)
+            let keys = await rig.peer.keyEvents(from: base)
+            let kinds = await rig.peer.kinds(from: base).filter { [UInt8(4), 0x10].contains($0) }
+            #expect(masks == [1, 0])
+            #expect(keys == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            #expect(Array(kinds.suffix(4)) == [4, 0x10, 0x10, 4])
+        }
+    }
+
+    /// A reset of input (here, focus loss) while touches are under way
+    /// releases what they hold once; what they do afterwards never presses or
+    /// clicks. A pointer device's button still held only moves the pointer,
+    /// and a finger already down lifts into a tap that UIKit still recognizes
+    /// and that clicks nothing. Nothing touches a modifier. The next tap is a
+    /// plain single click, even where UIKit counts it as the second tap of a
+    /// series, and the device's next press presses.
+    @MainActor @Test func aResetEndsTouchesUnderWayWithoutAFreshPressOrClick() async throws {
+        try await withController { rig in
+            let view = rig.view
+            let hand = controllerHand(rig, trackpad: false)
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            let held = PointerContact(view)
+            held.send(.began, at: CGPoint(x: 300, y: 200), [.primary])
+            _ = view.perform(NSSelectorFromString("focusLost"))
+            held.send(.moved, at: CGPoint(x: 320, y: 210), [.primary])
+            held.send(.ended, at: CGPoint(x: 320, y: 210), [])
+            touchDown(hand, 0)
+            _ = view.perform(NSSelectorFromString("focusLost"))
+            hand.lift(0)
+            recognizeTap(hand, fingers: 1)
+            touchDown(hand, 0).touchTapCount = 2
+            hand.lift(0)
+            recognizeTap(hand, fingers: 1)
+            let next = PointerContact(view)
+            next.send(.began, at: CGPoint(x: 360, y: 230), [.primary])
+            next.send(.ended, at: CGPoint(x: 360, y: 230), [])
+            await rig.controller.inputTask?.value
+            let peer = rig.peer
+            _ = await eventually(.seconds(2)) { pointerTransitions(await peer.pointerEvents(from: base)).count >= 6 }
+            _ = await eventually(.milliseconds(300)) { pointerTransitions(await peer.pointerEvents(from: base)).count > 6 }
+            let edges = pointerTransitions(await rig.peer.pointerEvents(from: base))
+            let masks = edges.map(\.mask), flags = edges.map(\.flags)
+            let keys = await rig.peer.keyEvents(from: base)
+            #expect(masks == [1, 0, 1, 0, 1, 0])
+            #expect(flags.count == 6 && flags[2] == singleClick && flags[3] == singleClick)
+            #expect(keys.isEmpty)
+        }
+    }
+
+    /// A tap whose finger lands while input recovers from an overflow, and
+    /// that UIKit recognizes once input is open again, clicks nothing. The
+    /// next tap clicks once.
+    @MainActor @Test func aTapBegunDuringRecoveryNeverClicksAfterIt() async throws {
+        try await withController { rig in
+            let c = rig.controller
+            let hand = controllerHand(rig, trackpad: false)
+            rig.view.insertText(String(repeating: "x", count: 257))
+            #expect(c.inputOverflowNotice == .recovering && !c.inputReady)
+            touchDown(hand, 0)
+            await c.inputTask?.value
+            try #require(c.inputReady)
+            let base = await rig.peer.received.count
+            hand.lift(0)
+            recognizeTap(hand, fingers: 1)
+            touchDown(hand, 0)
+            hand.lift(0)
+            recognizeTap(hand, fingers: 1)
+            await c.inputTask?.value
+            let peer = rig.peer
+            _ = await eventually(.seconds(2)) { pointerTransitions(await peer.pointerEvents(from: base)).count >= 2 }
+            _ = await eventually(.milliseconds(300)) { pointerTransitions(await peer.pointerEvents(from: base)).count > 2 }
+            let edges = pointerTransitions(await rig.peer.pointerEvents(from: base))
+            let masks = edges.map(\.mask), flags = edges.map(\.flags)
+            #expect(masks == [1, 0])
+            #expect(flags == [singleClick, singleClick])
+        }
+    }
+
+    /// A Direct finger that lands while input is closed on the transport alone
+    /// (`reopening`, with no scene change) starts to drag only once input is
+    /// ready again. Its held-back press never goes out: it only moves the
+    /// pointer, and its lift sends nothing. Command armed while input was
+    /// closed survives the reopening, and the next drag presses and releases
+    /// inside it.
+    @MainActor @Test(arguments: ["overflow", "epoch"])
+    func aDirectDragBegunWhileTheTransportRecoversNeverPresses(_ reopening: String) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: false)
+            try await closeTransport(rig, by: reopening)
+            touchDown(hand, 0)
+            #expect(!c.inputReady)
+            view.toggleModifier(.command)
+            try await reopenTransport(rig, by: reopening)
+            #expect(view.modifierState(.command) == .armed)
+            let base = await rig.peer.received.count
+            let mark = hand.inputs.count
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.clock.now += DesktopView.secondFingerWindow
+            for _ in 0..<2 { hand.move(0, by: CGPoint(x: 9, y: 5)) }
+            hand.lift(0)
+            hand.report(.ended)
+            endTaps(view)
+            let stale = hand.since(mark)
+            #expect(stale.presses == 0 && !stale.absolutes.isEmpty)
+            #expect(view.modifierState(.command) == .armed)
+            slide(hand)
+            #expect(view.modifierState(.command) == .off)
+            try await expectOneModifiedPress(rig, from: base)
+        }
+    }
+
+    /// A Direct finger that lands while input is closed on the transport alone
+    /// is not eligible for the long press once input is ready again, and the
+    /// long press that UIKit reports only then never presses, nor does the
+    /// finger's drag, nor a later long press after a second finger landed and
+    /// lifted beside it. Command armed while input was closed goes to the next
+    /// long press, which presses inside it.
+    @MainActor @Test(arguments: ["overflow", "epoch"])
+    func aDirectLongPressBegunWhileTheTransportRecoversNeverPresses(_ reopening: String) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: false)
+            hand.fingers.points = [CGPoint(x: 300, y: 200), CGPoint(x: 420, y: 260)]
+            try await closeTransport(rig, by: reopening)
+            touchDown(hand, 0)
+            #expect(!c.inputReady)
+            view.toggleModifier(.command)
+            try await reopenTransport(rig, by: reopening)
+            let base = await rig.peer.received.count
+            let mark = hand.inputs.count
+            hand.clock.now += 0.4
+            let eligible = hand.mayBegin(view.longPressRecognizer)
+            #expect(!eligible)
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.move(0, by: CGPoint(x: 9, y: 5))
+            hand.sendHold(.changed)
+            hand.land(1)
+            hand.lift(1)
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 9, y: 5))
+            hand.lift(0)
+            hand.report(.ended)
+            hand.sendHold(.ended)
+            endTaps(view)
+            #expect(hand.since(mark).presses == 0)
+            #expect(view.modifierState(.command) == .armed)
+            longPressDrag(hand)
+            #expect(view.modifierState(.command) == .off)
+            try await expectOneModifiedPress(rig, from: base)
+        }
+    }
+
+    /// A Trackpad long press armed while input is closed on the transport
+    /// alone arms nothing and shows no drag indicator: once input is ready
+    /// again, the finger's first movement never presses, only moving the
+    /// pointer, and its lift sends nothing. Command armed while input was
+    /// closed goes to the next long-press drag, whose first movement presses
+    /// inside it.
+    @MainActor @Test(arguments: ["overflow", "epoch"])
+    func aTrackpadLongPressArmedWhileTheTransportRecoversNeverPresses(_ reopening: String) async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: true)
+            let renderer = try #require(c.renderer)
+            try await closeTransport(rig, by: reopening)
+            touchDown(hand, 0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            let indicated = renderer.showsPressIndicator
+            #expect(!c.inputReady && !indicated)
+            view.toggleModifier(.command)
+            try await reopenTransport(rig, by: reopening)
+            let base = await rig.peer.received.count
+            let mark = hand.inputs.count
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            for _ in 0..<2 { hand.move(0, by: CGPoint(x: 6, y: 4)) }
+            hand.lift(0)
+            hand.report(.ended)
+            hand.sendHold(.ended)
+            endTaps(view)
+            let stale = hand.since(mark)
+            #expect(stale.presses == 0 && !stale.relatives.isEmpty)
+            #expect(view.modifierState(.command) == .armed)
+            longPressDrag(hand)
+            #expect(view.modifierState(.command) == .off)
+            try await expectOneModifiedPress(rig, from: base)
+        }
+    }
+
+    /// A Direct finger that landed while input was open and still rests when
+    /// pending input overflows owns nothing afterwards: the long press UIKit
+    /// reports during the recovery is refused, and once input is ready again
+    /// neither a long press nor its drag presses. Command armed during the
+    /// recovery goes to the next drag.
+    @MainActor @Test func aFingerRestingThroughARecoveryNeverPressesAfterIt() async throws {
+        try await withController { rig in
+            let c = rig.controller, view = rig.view
+            let hand = controllerHand(rig, trackpad: false)
+            await c.inputTask?.value
+            touchDown(hand, 0)
+            try await closeTransport(rig, by: "overflow")
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            view.toggleModifier(.command)
+            try await reopenTransport(rig, by: "overflow")
+            let base = await rig.peer.received.count
+            let mark = hand.inputs.count
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+            hand.move(0, by: CGPoint(x: 9, y: 5))
+            hand.lift(0)
+            hand.report(.ended)
+            hand.sendHold(.ended)
+            endTaps(view)
+            #expect(hand.since(mark).presses == 0)
+            #expect(view.modifierState(.command) == .armed)
+            slide(hand)
+            #expect(view.modifierState(.command) == .off)
+            try await expectOneModifiedPress(rig, from: base)
+        }
+    }
+
+    @MainActor @Test(arguments: ["drag", "hold", "delayed tap"])
+    func aFingerThatOverflowsInputWhenItStopsMomentumNeverPresses(_ gesture: String) async throws {
+        try await withController { rig in
+            let view = rig.view, c = rig.controller, peer = rig.peer
+            let hand = controllerHand(rig, trackpad: false)
+            let renderer = try #require(c.renderer)
+            hand.fingers.points.append(CGPoint(x: 420, y: 200))
+            let epoch = c.inputEpoch
+            view.keyDown(.keyboardLeftShift, symbol: 0xffe1)
+            await c.inputTask?.value
+            try #require(await eventually { await peer.keyEvents(from: rig.base) == Self.keys([(0xffe1, true)]) })
+            rig.gate.close()
+            defer { rig.gate.open() }
+
+            // One uninterrupted main-actor turn fills the FIFO with 508 key
+            // transitions and the four phases of a flick. Both fingers lift.
+            let fill = hand.inputs.count
+            view.insertText(String(repeating: "x", count: 254))
+            hand.land(0)
+            hand.land(1)
+            hand.report(.began)
+            for _ in 0..<3 { hand.move([0, 1], by: CGPoint(x: 0, y: 10)) }
+            hand.lift(0)
+            hand.lift(1)
+            hand.report(.ended)
+            try #require(hand.inputs.count - fill == 512)
+            try #require(hand.wheels.map { $0.1 } == [.began, .changed, .changed, .ended])
+            try #require(c.inputReady && c.inputOverflowNotice == nil)
+
+            let landing = hand.inputs.count
+            let finger = hand.land(0)
+            let crossed = hand.since(landing)
+            try #require(crossed.inputs.count == 2 && crossed.wheels == 1 && crossed.releases == 1)
+            guard case .wheel(_, .momentumEnded, _) = crossed.inputs[0], case .release = crossed.inputs[1] else {
+                Issue.record("Expected momentum end followed synchronously by full cancellation")
+                return
+            }
+            try #require(!c.inputReady && c.inputOverflowNotice == .recovering)
+            view.toggleModifier(.command)
+            try #require(await eventually { rig.gate.waiting == 1 })
+            #expect(!c.inputReady)
+            rig.gate.open()
+            try await reopenTransport(rig, by: "overflow")
+            #expect(c.inputEpoch == epoch && c.inputOverflowNotice == .recovered)
+            try #require(await eventually { await peer.keyEvents(from: rig.base).count >= 2 })
+            #expect(await peer.keyEvents(from: rig.base) == Self.keys([(0xffe1, true), (0xffe1, false)]))
+            let base = await peer.received.count
+
+            let mark = hand.inputs.count
+            _ = view.gestureRecognizer(view.longPressRecognizer, shouldReceive: finger)
+            _ = view.gestureRecognizer(view.singleTapRecognizer, shouldReceive: finger)
+            if gesture == "delayed tap" {
+                hand.lift(0)
+                // A new finger lands before UIKit resolves the old tap's dependency.
+                touchDown(hand, 0)
+                recognizeTap(hand, fingers: 1)
+                hand.lift(0)
+            } else {
+                if gesture == "hold" {
+                    hand.clock.now += 0.4
+                    #expect(!hand.mayBegin(view.longPressRecognizer))
+                    hand.sendHold(.began)
+                }
+                hand.move(0, by: CGPoint(x: 0, y: 12), pan: .began)
+                hand.clock.now += DesktopView.secondFingerWindow
+                hand.move(0, by: CGPoint(x: 8, y: 5))
+                #expect(!renderer.showsPressIndicator)
+                hand.land(1)
+                hand.lift(1)
+                hand.sendHold(.began)
+                #expect(!renderer.showsPressIndicator)
+                hand.lift(0)
+                hand.report(.ended)
+                hand.sendHold(.ended)
+            }
+            let stale = hand.since(mark)
+            #expect(stale.presses == 0 && stale.pointerReleases == 0 && stale.releases == 0)
+            #expect(view.modifierState(.command) == .armed)
+            slide(hand)
+            #expect(view.modifierState(.command) == .off)
+            try await expectOneModifiedPress(rig, from: base)
+            let dragMasks = await peer.pointerMasks(from: base).drop(while: { $0 == 0 })
+            #expect(dragMasks.count >= 3 && dragMasks.dropLast().allSatisfy { $0 == 1 } && dragMasks.last == 0)
+        }
+    }
+
+    @MainActor @Test(arguments: [UIGestureRecognizer.State.ended, .cancelled, .failed])
+    func aRefusedPanFinishesWhileAnotherPointerKeepsDragging(_ terminal: UIGestureRecognizer.State) async throws {
+        try await withController { rig in
+            let view = rig.view, c = rig.controller, peer = rig.peer
+            let hand = controllerHand(rig, trackpad: false)
+            try await closeTransport(rig, by: "overflow")
+            hand.land(0)
+            try await reopenTransport(rig, by: "overflow")
+            let base = await peer.received.count
+            hand.move(0, by: CGPoint(x: 8, y: 0), pan: .began)
+            hand.move(0, by: CGPoint(x: 8, y: 0))
+            try #require(await eventually { await peer.pointerMasks(from: base) == [0] })
+
+            let holder = PointerContact(view)
+            view.toggleModifier(.command)
+            holder.send(.began, at: CGPoint(x: 340, y: 220), [.primary])
+            try #require(await eventually { await peer.pointerMasks(from: base) == [0, 1] })
+            #expect(await keysAndEdges(peer, from: base) == ["key 0xffeb down", "press 1"])
+            let down = try #require(await peer.pointerPositions(from: base).last)
+            let mark = hand.inputs.count
+            hand.lift(0)
+            hand.report(terminal)
+            #expect(hand.since(mark).inputs.isEmpty)
+            #expect(view.modifierState(.command) == .armed)
+
+            // Motion at a distinct position fences the completion on the peer.
+            // Unlike another button sample it cannot reassert a lost mask.
+            let hover = HoverSample()
+            hover.point = CGPoint(x: 380, y: 240)
+            _ = view.perform(NSSelectorFromString("hovered:"), with: hover)
+            try #require(await eventually { await peer.pointerPositions(from: base).last != down })
+            let probeMasks = await peer.pointerMasks(from: base)
+            #expect(probeMasks == [0, 1, 1])
+            let probeOrder = await keysAndEdges(peer, from: base)
+            #expect(probeOrder == ["key 0xffeb down", "press 1"])
+
+            let drag = CGPoint(x: 410, y: 260)
+            let probe = try #require(await peer.pointerPositions(from: base).last)
+            holder.send(.moved, at: drag, [.primary])
+            try #require(await eventually { await peer.pointerPositions(from: base).last != probe })
+            let dragMasks = await peer.pointerMasks(from: base)
+            #expect(dragMasks == [0, 1, 1, 1])
+            let dragOrder = await keysAndEdges(peer, from: base)
+            #expect(dragOrder == ["key 0xffeb down", "press 1"])
+            holder.send(.ended, at: drag, [])
+            await c.inputTask?.value
+            try #require(await eventually { await peer.pointerMasks(from: base).last == 0 })
+            _ = await eventually(.seconds(2)) { await peer.keyEvents(from: base).count >= 2 }
+            let finalMasks = await peer.pointerMasks(from: base)
+            #expect(finalMasks == [0, 1, 1, 1, 0])
+            #expect(await peer.keyEvents(from: base) == Self.keys([(0xffeb, true), (0xffeb, false)]))
+            let finalOrder = await keysAndEdges(peer, from: base)
+            #expect(finalOrder == ["key 0xffeb down", "press 1", "release", "key 0xffeb up"])
+            #expect(view.modifierState(.command) == .off)
+            let fresh = await peer.received.count
+            view.toggleModifier(.command)
+            slide(hand)
+            try await expectOneModifiedPress(rig, from: fresh)
+        }
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func aDragStillReleasesWhenTheNextFingerLandsBeforeItsHoldEnds(_ trackpad: Bool) async throws {
+        try await withController { rig in
+            let hand = controllerHand(rig, trackpad: trackpad)
+            hand.fingers.points.append(CGPoint(x: 440, y: 240))
+            await rig.controller.inputTask?.value
+            let base = await rig.peer.received.count
+            rig.view.toggleModifier(.command)
+            hand.land(0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+            try #require(await eventually { await rig.peer.pointerMasks(from: base).last == 1 })
+            hand.lift(0)
+            hand.land(1)
+            hand.sendHold(.ended)
+            hand.lift(1)
+            hand.report(.ended)
+            try await expectOneModifiedPress(rig, from: base)
+            let second = await rig.peer.received.count
+            rig.view.toggleModifier(.command)
+            longPressDrag(hand)
+            try await expectOneModifiedPress(rig, from: second)
+        }
+    }
+
+    private static func keys(_ events: [(UInt32, Bool)]) -> [FakeControlPeer.KeyEvent] {
+        events.map { .init(key: $0.0, down: $0.1) }
     }
 
     /// A lock release with both a button and Command held releases
@@ -1778,6 +2682,42 @@ struct SessionControlTests {
 private let undeclared: UInt8 = 0x00
 private let singleClick: UInt8 = 0x03, doubleClick: UInt8 = 0x05, tripleClick: UInt8 = 0x07
 
+/// The event of a pointer device's touch, with the buttons it reports.
+@MainActor private final class PointerEventSample: UIEvent {
+    var buttons: UIEvent.ButtonMask = []
+    override var buttonMask: UIEvent.ButtonMask { buttons }
+}
+
+/// A pointer device's contact on a view, from its first button down until it
+/// lets go of every button: each sample reports the buttons it holds.
+@MainActor private final class PointerContact {
+    private let view: DesktopView
+    private let fingers = FingerSet([.zero])
+    private let touch: FingerTouch
+    private let event = PointerEventSample()
+    init(_ view: DesktopView) {
+        self.view = view
+        touch = FingerTouch(fingers, 0)
+        touch.touchType = .indirectPointer
+    }
+    func send(_ phase: UITouch.Phase, at point: CGPoint, _ buttons: UIEvent.ButtonMask) {
+        fingers.points[0] = point
+        touch.touchPhase = phase
+        event.buttons = buttons
+        switch phase {
+        case .began: view.touchesBegan([touch], with: event)
+        case .ended: view.touchesEnded([touch], with: event)
+        default: view.touchesMoved([touch], with: event)
+        }
+    }
+}
+
+/// A hovering pointer at a set point.
+@MainActor private final class HoverSample: UIHoverGestureRecognizer {
+    var point = CGPoint.zero
+    override func location(in view: UIView?) -> CGPoint { point }
+}
+
 /// The presses and releases among `events`: every event whose button mask
 /// differs from the one before it.
 private func pointerTransitions(_ events: [FakeControlPeer.PointerEvent]) -> [FakeControlPeer.PointerEvent] {
@@ -1800,11 +2740,104 @@ private func pointerMotion(_ events: [FakeControlPeer.PointerEvent]) -> [FakeCon
 extension SessionControlTests {
     /// A hand on the controller's view: what the view emits is recorded and
     /// still reaches the controller.
-    @MainActor private func controllerHand(_ rig: ControllerRig, trackpad: Bool) -> Hand {
+    @MainActor func controllerHand(_ rig: ControllerRig, trackpad: Bool) -> Hand {
         let controllerInput = rig.view.onInput
         let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 200)], view: rig.view)
         rig.view.onInput = { [weak hand] input in hand?.inputs.append(input); controllerInput?(input) }
         return hand
+    }
+
+    /// Finger `i` lands and every desktop recognizer sees it, the taps
+    /// included, as UIKit's would.
+    @MainActor @discardableResult private func touchDown(_ hand: Hand, _ i: Int) -> FingerTouch {
+        let touch = hand.land(i)
+        for g in [hand.view.singleTapRecognizer, hand.view.rightTapRecognizer] {
+            _ = (hand.view as UIGestureRecognizerDelegate).gestureRecognizer?(g, shouldReceive: touch)
+        }
+        return touch
+    }
+
+    /// UIKit recognizes the tap of the first `fingers` fingers; the other tap
+    /// has failed. Both attempts end.
+    @MainActor private func recognizeTap(_ hand: Hand, fingers: Int) {
+        let sample = TapSample()
+        sample.point = centroid(Array(hand.fingers.points.prefix(fingers)))
+        sample.send(to: hand.view, fingers == 1 ? "tapped:" : "rightTapped:")
+        endTaps(hand.view)
+    }
+
+    /// UIKit resets both taps once their attempts end, recognized or failed.
+    @MainActor private func endTaps(_ view: DesktopView) {
+        for g in [view.singleTapRecognizer, view.rightTapRecognizer] { g.reset() }
+    }
+
+    /// Input closes on the transport alone, with no scene change: pending
+    /// input overflows (`overflow`), or the host's layout starts a new input
+    /// epoch, which stays not ready while the send gate holds back the epoch's
+    /// barrier and rearm (`epoch`).
+    @MainActor private func closeTransport(_ rig: ControllerRig, by reopening: String) async throws {
+        let c = rig.controller
+        await c.inputTask?.value
+        if reopening == "overflow" {
+            rig.view.insertText(String(repeating: "x", count: 257))
+            #expect(c.inputOverflowNotice == .recovering)
+        } else {
+            let epoch = c.inputEpoch
+            rig.gate.close()
+            try await rig.peer.sendUnchangedLayout()
+            try #require(await eventually(.seconds(2)) { await c.inputEpoch > epoch })
+        }
+        try #require(!c.inputReady)
+    }
+
+    /// Input is ready again on the transport alone: the overflow recovery
+    /// completes, or the gate lets the epoch's barrier and rearm through.
+    @MainActor private func reopenTransport(_ rig: ControllerRig, by reopening: String) async throws {
+        let c = rig.controller
+        if reopening == "epoch" { rig.gate.open() }
+        try #require(await eventually(.seconds(2)) { await c.inputReady })
+        await c.inputTask?.value
+    }
+
+    /// What reached the Mac from `base` on: one single-click press and its
+    /// release inside Command, which goes down before the press and up after
+    /// the release, and no other press, release or key. Pointer motion that
+    /// keeps the buttons is no edge.
+    @MainActor private func expectOneModifiedPress(_ rig: ControllerRig, from base: Int) async throws {
+        await rig.controller.inputTask?.value
+        let peer = rig.peer
+        _ = await eventually(.seconds(2)) { await peer.keyEvents(from: base).count >= 2 }
+        _ = await eventually(.milliseconds(300)) { pointerTransitions(await peer.pointerEvents(from: base)).count > 2 }
+        let edges = pointerTransitions(await peer.pointerEvents(from: base))
+        let masks = edges.map(\.mask), flags = edges.map(\.flags)
+        let keys = await peer.keyEvents(from: base)
+        let order = await keysAndEdges(peer, from: base)
+        #expect(masks == [1, 0])
+        #expect(flags == [singleClick, singleClick])
+        #expect(keys == Self.keys([(0xffeb, true), (0xffeb, false)]))
+        #expect(order == ["key 0xffeb down", "press 1", "release", "key 0xffeb up"])
+    }
+
+    /// The keys and the pointer presses and releases the host received from
+    /// `base` on, in wire order; pointer motion that keeps the buttons is left out.
+    private func keysAndEdges(_ peer: FakeControlPeer, from base: Int) async -> [String] {
+        var order: [String] = [], mask: UInt8 = 0
+        for i in base..<(await peer.received.count) {
+            switch await peer.kinds(from: i).first {
+            case 4:
+                if let key = await peer.keyEvents(from: i).first {
+                    order.append("key 0x\(String(key.key, radix: 16)) \(key.down ? "down" : "up")")
+                }
+            case 0x10:
+                let here = await peer.pointerEvents(from: i), later = await peer.pointerEvents(from: i + 1)
+                for event in here.prefix(here.count - later.count) where event.mask != mask {
+                    order.append(event.mask == 0 ? "release" : "press \(event.mask)")
+                    mask = event.mask
+                }
+            default: break
+            }
+        }
+        return order
     }
 
     /// One finger taps; UIKit reports `taps` for its touch.

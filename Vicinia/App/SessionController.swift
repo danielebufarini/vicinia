@@ -147,6 +147,10 @@ final class SessionController {
     /// The session's preference snapshot; saved explicitly for its own profile only.
     @ObservationIgnored private(set) var preferences = ProfilePreferences()
     @ObservationIgnored private(set) var sceneState = SceneState()
+    /// The owning scene's background or the device lock revoked ordinary
+    /// input, until the scene is active again. Distinct from `inputReady`,
+    /// which only says the transport takes input.
+    @ObservationIgnored private var sceneRevokedInput = false
     @ObservationIgnored private weak var windowScene: UIWindowScene?
     @ObservationIgnored private var hasAttachedScene = false
     @ObservationIgnored private var sceneObservers: [any NSObjectProtocol] = []
@@ -229,6 +233,12 @@ final class SessionController {
 
     private func enqueue(_ event: RemoteInput, at time: TimeInterval = 0) {
         guard inputReady, !stopped, let session else { return }
+        // While the scene is revoked only the release barriers are queued:
+        // they end what was held before, behind anything already queued.
+        switch event {
+        case .release, .pointerRelease: break
+        default: guard !sceneRevokedInput else { return }
+        }
         if event.isMove, inputQueue.last?.event.isMove == true { inputQueue.removeLast() }
         // Momentum is synthetic: a step still waiting behind a slow connection
         // is replaced, never accumulated, so pressure can shorten inertia but
@@ -293,8 +303,31 @@ final class SessionController {
         }
     }
 
+    /// Ordinary input needs the transport ready and the owning scene not
+    /// revoked; the release barriers need only the transport.
+    private func eligible(_ event: ViewInput) -> Bool {
+        switch event {
+        case .release, .pointerRelease: inputReady
+        default: inputReady && !sceneRevokedInput
+        }
+    }
+
+    /// Whether `handleInput` would queue `event` now: input is open, the
+    /// desktop is mapped and an absolute press lies on the desktop (or
+    /// releases every held button). The view asks before applying one-shot
+    /// modifiers, so an action that never becomes remote input leaves them
+    /// armed and sends no modifier.
+    private func admits(_ event: ViewInput) -> Bool {
+        guard eligible(event), !stopped, session != nil, let t = renderer?.viewportTransform else { return false }
+        switch event {
+        case .button(let p, let mask, false, _): return t.desktopPoint(fromView: p) != nil || (mask == 0 && buttonMask != 0)
+        case .click(let p, _, false, _): return t.desktopPoint(fromView: p) != nil
+        default: return true
+        }
+    }
+
     private func handleInput(_ event: ViewInput) {
-        guard inputReady, let t = renderer?.viewportTransform else { return }
+        guard eligible(event), let t = renderer?.viewportTransform else { return }
         if !cursorInitialized { cursor = CGPoint(x: t.geometry.logical.midX, y: t.geometry.logical.midY); cursorInitialized = true }
         func position(_ p: CGPoint, relative: Bool) -> Bool {
             if relative { return true }
@@ -328,7 +361,10 @@ final class SessionController {
                                y: min(rect.maxY - 0.001, max(rect.minY, anchor.y + d.y)))
             guard position(view, relative: false) else { return }; enqueue(.move(cursor))
         case .button(let p, let mask, let relative, let clicks):
-            guard position(p, relative: relative) else { return }; buttonMask = mask; enqueue(.buttons(cursor, mask, clicks: clicks))
+            // Letting go of every held button completes off the desktop too, at
+            // the last position on it, so the Mac never keeps a button the device released.
+            guard position(p, relative: relative) || (mask == 0 && buttonMask != 0) else { return }
+            buttonMask = mask; enqueue(.buttons(cursor, mask, clicks: clicks))
         case .click(let p, let mask, let relative, let clicks):
             guard position(p, relative: relative) else { return }
             enqueue(.buttons(cursor, mask, clicks: clicks)); enqueue(.buttons(cursor, buttonMask))
@@ -413,6 +449,8 @@ final class SessionController {
         }
         view.onKeyboardShown = { [weak self] shown in self?.keyboardShown = shown }
         view.onInput = { [weak self] event in self?.handleInput(event) }
+        view.admitsInput = { [weak self] event in self?.admits(event) ?? false }
+        view.inputPending = { [weak self] in !(self?.inputQueue.isEmpty ?? true) }
         view.onTouchDrag = { [weak self] active in self?.renderer?.showsPressIndicator = active }
         view.onToolbarToggle = { [weak self] in self?.toolbar.toggle(at: nil) }
         view.onToolbarToggleAt = { [weak self] point in self?.toolbar.toggle(at: point) }
@@ -1002,6 +1040,22 @@ final class SessionController {
     }
 
     private func propagateScene() {
+        // True background or the device lock revokes ordinary input until the
+        // scene is active again, as for the session's features; transient
+        // inactivity changes nothing. Entering it ends everything held from
+        // the view, as focus loss does, once however many signals overlap;
+        // admission closes first, so nothing the cancellation calls back gets
+        // in. Leaving it forgets what the view kept meanwhile (an armed
+        // modifier) before admission opens, so none of it applies after the
+        // return. Transport readiness alone never ends it.
+        let revoked = sceneState.activity == .background || sceneState.activity == .locked
+        if revoked, !sceneRevokedInput {
+            sceneRevokedInput = true
+            inputView?.cancelInput()
+        } else if sceneRevokedInput, sceneState.activity == .active {
+            inputView?.cancelInput()
+            sceneRevokedInput = false
+        }
         let active = sceneState.activity == .active
         mailbox.setDisplayActive(active)
         toolbar.setSceneActive(active)

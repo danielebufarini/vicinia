@@ -10,7 +10,7 @@ With Vicinia, you can open applications, browse files in Finder, interact with w
 
 Version 2.0 adds remote audio, bidirectional clipboard synchronization, native file transfer and more precise desktop interaction. The **radial immersive controls** now provide eight dedicated commands, with a larger layout that can be moved locally without changing the desktop view. The two-finger double-tap gesture and five-second auto-hide behavior remain available.
 
-This manual describes the 2.0 source release. App Store availability is separate. See the [project README](../../README.md) for the release overview and the [Vicinia 1.1 user manual](../v1/USER_MANUAL.md) for the earlier release.
+This manual describes the 2.0 source release. App Store availability is separate. [Section 7.2](#72-keyboard-accessory-bar) also describes the keyboard accessory bar of the current development source, which is not part of the 2.0 release or of the App Store version. See the [project README](../../README.md) for the release overview and the [Vicinia 1.1 user manual](../v1/USER_MANUAL.md) for the earlier release.
 
 ## Contents
 
@@ -382,11 +382,11 @@ These improvements do not eliminate every rendering artifact. In particular, hor
 1. Click or tap an editable field in a Mac application.
 2. Open the radial controls and tap **Keyboard**.
 3. Enter text using the iPhone or iPad keyboard.
-4. To dismiss it, tap **Hide** on the keyboard accessory bar or turn off **Keyboard** from the radial controls.
+4. To dismiss it, tap the hide button at the right end of the keyboard accessory bar or turn off **Keyboard** from the radial controls.
 
 The on-screen keyboard supports basic ASCII text (English letters, numbers and standard punctuation), Return and Backspace. Vicinia disables automatic correction, capitalization and smart punctuation for remote text entry.
 
-The accessory bar provides these controls:
+In Vicinia 2.0, the accessory bar provides these controls:
 
 | Control | Purpose |
 | --- | --- |
@@ -401,9 +401,148 @@ The virtual keyboard is intended for basic text entry. Accented characters, emoj
 
 ![The iPad on-screen keyboard and Vicinia accessory bar over a remote Xcode editor.](images/keyboard-ipad.png)
 
-*The iPad on-screen keyboard and Vicinia accessory bar over a remote Xcode editor.*
+*The iPad on-screen keyboard and the Vicinia 2.0 accessory bar over a remote Xcode editor.*
 
-### 7.2 Physical keyboard
+### 7.2 Keyboard accessory bar
+
+**Development source.** The accessory bar described in this section is complete in the development source after Vicinia 2.0. It is not part of the `v2.0.0` source release or of the App Store version of Vicinia 2.0, which provide the accessory bar described in [section 7.1](#71-on-screen-keyboard).
+
+The accessory bar appears directly above the iPhone or iPad keyboard whenever the keyboard is open, and disappears with it. It adds the Mac keys that the system keyboard does not provide. The system keyboard itself is unchanged: type letters, numbers, punctuation, Return and Backspace on it as before. Open and dismiss the keyboard as described in [section 7.1](#71-on-screen-keyboard).
+
+#### iPad: full bar with expandable panels
+
+On iPad, all the keys share one row, in five groups from left to right:
+
+| Group | Keys |
+| --- | --- |
+| Keys | **Esc** and **Tab** (⇥). |
+| Modifiers | Control (⌃), Option (⌥), Shift (⇧) and Command (⌘). |
+| Panels | **#+=** (Symbols) and **F1…** (Function Keys). |
+| Arrows | ←, ↑, ↓ and →. |
+| Keyboard | Hide keyboard (keyboard icon). |
+
+Tap **#+=** or **F1…** to expand a panel above the row:
+
+- **Symbols** adds one row: `@` `#` `[` `]` `{` `}` `\` `|` `~` `` ` `` `<` `>`.
+- **Functions** adds two rows: F1 to F12, then Home, End, Page Up, Page Down and Forward Delete (⌦). Forward Delete deletes the character after the insertion point; Backspace on the system keyboard deletes the one before it.
+
+Tap the same button again to close the panel, or tap the other button to switch panels. Only one panel is open at a time, and the button of the open panel is shown inverted. On iPad, an open panel stays open while you type and use its keys.
+
+#### iPhone: compact bar with popups
+
+On iPhone, the bar is a single row: **Esc**, **Tab** and the four modifiers, followed by **Arrow Keys** (four-arrow icon), **#+=**, **F1…** and hide keyboard. The arrows, symbols and function keys open in a popup above the row:
+
+- The arrows popup stays open while you use it, so you can press arrows repeatedly. Tap **Arrow Keys** again to close it.
+- The **Symbols** and **Functions** popups close after you use one of their keys.
+- Opening another popup replaces the one that is open.
+
+On narrow screens, a popup can use more than one row. The keys of the main row always stay on one row.
+
+The bar follows the available width, not the device model. On iPad, Vicinia uses the compact bar when its window is too narrow for the full one, for example when it shares the screen with another app.
+
+#### Panels and keyboard changes
+
+- Each time you open the keyboard, the bar starts with no panel open. Hiding the keyboard closes any open panel.
+- Rotating the device or resizing Vicinia's window keeps an open panel as long as the bar keeps the same layout. When the bar switches between the full and the compact layout, the panel closes.
+- Opening, closing or switching panels sends nothing to the Mac and does not change the remote display resolution.
+
+#### One-shot and locked modifiers
+
+Each modifier key has three states:
+
+| State | How to set it | Appearance | Effect |
+| --- | --- | --- | --- |
+| Off | Tap an active modifier. | Plain key. | No effect. |
+| One-shot | Tap an inactive modifier. | Blue. | Applies to the next action, then turns off. |
+| Locked | Touch and hold the modifier for about half a second. | Blue, with a lock. | Applies to every action until you tap it again. |
+
+A one-shot modifier applies to your next action on the Mac: a character typed on the system keyboard, a key on the accessory bar, a click or a drag. It turns off when that action ends; for a click or drag, that is when you lift your finger. Moving the pointer and using Vicinia's own controls, such as panels or the radial controls, do not use it.
+
+A locked modifier is held down on the Mac from the moment you lock it until you tap it again. Use it for several shortcuts in a row, for selecting several items or for repeated drags.
+
+When you type text with a one-shot modifier active, it applies to the first character only. A locked modifier applies to every character until you unlock it. While Shift is active, letters are sent as capitals.
+
+#### Combine modifiers
+
+Modifiers are independent, and you can tap or lock several of them together. For example, to redo with ⇧⌘Z:
+
+1. Tap **⇧** and **⌘**. Both turn blue.
+2. Type `z` on the system keyboard.
+3. The Mac receives ⇧⌘Z, and both modifiers turn off.
+
+You can also mix states. For example, lock **⌘** and tap **⇧**: Shift applies to the next action only, while Command stays locked.
+
+#### Keyboard shortcuts
+
+| Shortcut | How to enter it | Typical action on the Mac |
+| --- | --- | --- |
+| `⌘C`, `⌘V`, `⌘X` | Tap ⌘, then type `c`, `v` or `x`. | Copy, paste or cut within the Mac. |
+| `⌘A`, `⌘S` | Tap ⌘, then type `a` or `s`. | Select all, save. |
+| `⌘Z`, `⇧⌘Z` | Tap ⌘ (and ⇧ for redo), then type `z`. | Undo, redo. |
+| `⌘Tab` | Lock ⌘, tap **Tab** until the app you want is selected, then tap ⌘ to unlock it. | Switch applications. |
+| `⌘Space` | Tap ⌘, then tap the space bar. | Open Spotlight. |
+| `⌃C` | Tap ⌃, then type `c`. | Interrupt a command in Terminal. |
+| `⌥←`, `⌥→` | Tap ⌥, then an arrow. | Move the insertion point by word. |
+| `⌘←`, `⌘→` | Tap ⌘, then an arrow. | Move to the start or end of the line. |
+| `⇧` + arrow | Tap or lock ⇧, then use the arrows. | Extend the selection. |
+
+The accessory bar sends these keys to the Mac directly, so iPhone and iPad do not intercept them. The result of each shortcut depends on the Mac application and its keyboard layout.
+
+#### Modified clicks, selections and drags
+
+Accessory modifiers also apply to clicks and drags made with the touch gestures of Trackpad and Direct modes ([section 5](#5-control-the-mac-with-touch-gestures)). There are no separate click or drag buttons.
+
+| Action | Steps | Typical result in Finder |
+| --- | --- | --- |
+| Command-click | Tap ⌘, then click an item. | Adds the item to the selection or removes it. |
+| Shift-click | Tap ⇧, then click another item. | Selects the range between the two items, in list view. |
+| Control-click | Tap ⌃, then click an item. | Shows the contextual menu. |
+| Option-drag | Tap ⌥, then drag an item to another folder. | Copies the item. See below. |
+
+To select several separate items, lock ⌘, click each item, then tap ⌘ to unlock it.
+
+A one-shot modifier stays active for the whole click or drag, until you lift your finger, and then turns off. A locked modifier stays active across clicks and drags.
+
+#### Copy a file in Finder with Option-drag
+
+In Finder, dragging a file to another folder on the same disk moves it. Holding Option while dragging copies it instead:
+
+1. Tap **⌥**. To make several copies in a row, lock it instead.
+2. Drag the file to the destination folder with the drag gesture of your input mode ([section 5.3](#53-drag-files-or-windows-within-the-mac)).
+3. Lift your finger at the destination. Finder copies the file and leaves the original in place.
+4. A one-shot ⌥ turns off when the drag ends. A locked ⌥ stays on until you tap it.
+
+#### Arrow keys and repetition
+
+Tap an arrow to move one step. Touch and hold an arrow to repeat it: after about half a second, it repeats about 15 times per second until you lift your finger. A one-shot modifier applies to every repetition and turns off when you lift your finger. For example, tap **⇧**, then hold **→** to extend the selection one character at a time for as long as you hold the arrow.
+
+On iPhone, open **Arrow Keys** first. With VoiceOver, activating an arrow sends a single keystroke.
+
+#### When modifiers turn off
+
+Accessory modifiers turn off, and an arrow that is repeating stops:
+
+- When you hide the keyboard, with the hide button or with **Keyboard** in the radial controls. Keys held on a physical keyboard are not affected.
+- When Vicinia loses focus: for example, when you switch to another app, lock the device or a system alert appears.
+- When you rotate the device, resize Vicinia's window, change the input mode or turn **Pan** on or off.
+- When the session ends, or when Vicinia recovers input after an [input recovery notice](#74-input-recovery-notices).
+
+In all these cases except hiding the keyboard, Vicinia also releases every key and mouse button that it holds on the Mac. Nothing is replayed afterwards: set the modifiers again if you still need them.
+
+#### Accessibility
+
+- With VoiceOver, each modifier reports its state: **Off**, **Next action** or **Locked**. Activate it to switch between off and one-shot, or use its **Lock** or **Unlock** action.
+- A locked modifier shows a lock as well as a color, so you can tell it apart from a one-shot modifier without relying on color.
+- The keys support the Large Content Viewer: with an accessibility text size, holding a key shows it enlarged. Holding a modifier also locks it.
+
+#### Accessory bar limitations
+
+- The bar has no Fn or Globe key. **F1…** opens the function keys F1–F12; it is not the Fn key.
+- Text entry remains limited to the ASCII characters described in [section 7.1](#71-on-screen-keyboard).
+- The bar was checked on iPad and iPhone with a Mac running macOS 27.2.1. Other macOS releases may interpret keys differently.
+- Modifiers combined with a physical mouse, a physical trackpad or Apple Pencil have not been checked.
+
+### 7.3 Physical keyboard
 
 Pair or attach a compatible keyboard to your iPhone or iPad using the normal iOS or iPadOS procedure. Then open a Vicinia session and type into the remote application.
 
@@ -413,6 +552,8 @@ The implemented physical keyboard input includes:
 - Return, Escape, Backspace and Tab.
 - Arrow keys.
 - Command, Option, Control and Shift modifiers.
+
+On a Mac running macOS 27.2.1, the Option key of a physical keyboard reaches the Mac as Command in Vicinia 2.0. The development source sends it as the key that macOS reads as Option. This correction has automated test coverage but has not yet been checked with a physical keyboard, and neither has the use of a physical keyboard together with the accessory bar of [section 7.2](#72-keyboard-accessory-bar).
 
 Common Mac shortcuts include:
 
@@ -433,7 +574,7 @@ Copying and pasting within the remote Mac uses the Mac's clipboard. To copy supp
 
 Held physical keyboard modifiers remain active through ordinary touch releases and gesture transitions. Losing focus or disconnecting can still release held input.
 
-### 7.3 Input recovery notices
+### 7.4 Input recovery notices
 
 If input accumulates faster than it can be sent, Vicinia can discard pending input to recover safely. You may see one of these notices:
 
@@ -729,7 +870,8 @@ Received files are stored locally in the Vicinia Download folder. They remain yo
 | Touching a control clicks elsewhere. | Check the input mode. Use **Direct** for position-based touch or move the pointer first in **Trackpad** mode. |
 | A one-finger swipe selects or drags items. | This is normal in Direct mode. Scroll with two fingers, or switch to Trackpad mode. |
 | The on-screen keyboard is missing. | Tap **Keyboard** in the radial controls and select an editable field on the Mac. Check whether a physical keyboard is connected. |
-| A symbol, accent or shortcut does not work. | Check the Mac's keyboard layout. Use the accessory symbols or a physical keyboard where appropriate. Full Unicode entry and advanced virtual modifiers are not supported. |
+| A symbol, accent or shortcut does not work. | Check the Mac's keyboard layout. Use the accessory symbols or a physical keyboard where appropriate. Full Unicode entry is not supported. Version 2.0 does not provide virtual modifiers; the development source adds them to the accessory bar ([section 7.2](#72-keyboard-accessory-bar)). |
+| A shortcut or click includes an unexpected modifier. | Check the accessory bar: a blue modifier is active, and one with a lock stays active until you tap it. Tap it to turn it off, or hide the keyboard to turn all accessory modifiers off. |
 | Text or actions are missing after an input recovery notice. | Wait for input to return, inspect the result on the Mac and repeat only the missing input. |
 | A two-finger right-click appears slightly later than a one-finger click. | This is expected: Vicinia waits about a third of a second to distinguish it from the two-finger double tap that shows or hides the radial controls. |
 | The mouse or trackpad pointer cannot reach the radial controls. | Show the radial controls with a two-finger double tap on the screen: the pointer is released while they are visible. |
@@ -812,7 +954,7 @@ No. Version 2.0 remembers the last address and user name and stores trusted host
 
 ### Can I use Vicinia without a physical keyboard or mouse?
 
-Yes, for basic pointing, clicking, scrolling, dragging and text entry. For extensive editing, advanced shortcuts or applications requiring special keys, a physical keyboard and pointing device are recommended.
+Yes, for basic pointing, clicking, scrolling, dragging and text entry. For extensive editing, advanced shortcuts or applications requiring special keys, a physical keyboard and pointing device are recommended with version 2.0. The keyboard accessory bar of the development source adds modifiers, function keys and navigation keys ([section 7.2](#72-keyboard-accessory-bar)).
 
 ### Can I connect to several Macs at the same time?
 
@@ -833,7 +975,7 @@ Vicinia 2.0 focuses on native High Performance Screen Sharing and the core remot
 - Automatic Mac discovery, saved connection profiles and local desktop previews.
 - Face ID login and saved passwords for remote connections.
 - Continuous inter-app drag-and-drop of files, folder transfers and interrupted-transfer resume.
-- Complete Unicode keyboard entry, advanced virtual keyboard shortcuts and full accessory-free desktop operation. Shared clipboard synchronization can transfer supported Unicode text.
+- Complete Unicode keyboard entry, advanced virtual keyboard shortcuts and full accessory-free desktop operation. Shared clipboard synchronization can transfer supported Unicode text. The development source adds the keyboard accessory bar described in [section 7.2](#72-keyboard-accessory-bar).
 - Advanced automatic reconnection, background session continuity and dedicated remote-access/VPN workflows.
 - Multiple simultaneous sessions, advanced multi-display management and standard VNC fallback.
 - Dedicated cloud relay services or non-Mac host support.
@@ -847,6 +989,7 @@ The following limitations apply to existing features:
 - Clipboard formats and payload sizes are bounded. A late remote clipboard reply may replace local clipboard contents with older remote data.
 - Physical end-to-end file checksum and session-interruption checks remain outstanding. Folders, packages and symbolic links are excluded from native transfer.
 - Physical mouse, physical trackpad and Apple Pencil behavior remains unverified for the changes in 2.0, including pointer-lock transitions with external pointing devices.
+- On a Mac running macOS 27.2.1, the Option key of a physical keyboard reaches the Mac as Command in version 2.0. The development source corrects this, but the correction has not yet been checked with a physical keyboard.
 - Live host-name and IPv6 connectivity, extended-session resource behavior and delivery of very long physical text-input sequences remain limited in verification.
 
 Actual compatibility and performance may vary with hardware, network and application workload.

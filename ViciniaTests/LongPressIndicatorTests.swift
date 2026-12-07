@@ -109,25 +109,28 @@ struct LongPressIndicatorTests {
 
     /// The session's renderer draws the indicator only during the drag, and
     /// closing the session clears it.
-    @MainActor @Test func theRendererFollowsTheDragAndTheSession() throws {
-        let controller = SessionController()
-        let view = DesktopView(frame: CGRect(x: 0, y: 0, width: 800, height: 400))
-        controller.attach(view)
-        let renderer = try #require(controller.renderer)
-        let hand = Hand(trackpad: true, [CGPoint(x: 300, y: 300), CGPoint(x: 400, y: 200)], view: view)
-        hand.land(0)
-        hand.clock.now += 0.4
-        hand.sendHold(.began)
-        #expect(renderer.showsPressIndicator)
-        hand.lift(0)
-        hand.sendHold(.ended)
-        #expect(!renderer.showsPressIndicator)
-        hand.land(1)
-        hand.clock.now += 0.4
-        hand.sendHold(.began)
-        #expect(renderer.showsPressIndicator)
-        controller.stop()
-        #expect(!renderer.showsPressIndicator)
+    /// The session streams, so its controller admits the drag.
+    @MainActor @Test func theRendererFollowsTheDragAndTheSession() async throws {
+        let rigs = SessionControlTests()
+        try await rigs.withController(pinHost: "127.0.0.79") { rig in
+            let controller = rig.controller
+            let renderer = try #require(controller.renderer)
+            let hand = rigs.controllerHand(rig, trackpad: true)
+            hand.fingers.points = [CGPoint(x: 300, y: 300), CGPoint(x: 400, y: 200)]
+            hand.land(0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            #expect(renderer.showsPressIndicator)
+            hand.lift(0)
+            hand.sendHold(.ended)
+            #expect(!renderer.showsPressIndicator)
+            hand.land(1)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            #expect(renderer.showsPressIndicator)
+            controller.stop()
+            #expect(!renderer.showsPressIndicator)
+        }
     }
 
     /// The indicator is centred on the cursor hotspot wherever local zoom and

@@ -528,7 +528,7 @@ struct HeldKeysAcrossTouchesTests {
     @MainActor @Test(arguments: [false, true], [false, true])
     func aLongPressDragKeepsOptionHeld(_ trackpad: Bool, _ holdEndsFirst: Bool) {
         let hand = Hand(trackpad: trackpad, [CGPoint(x: 300, y: 300)])
-        hand.view.keyDown(.keyboardLeftAlt, symbol: 0xffe9)
+        hand.view.keyDown(.keyboardLeftAlt, symbol: 0xffe7)
         hand.land(0)
         hand.clock.now += 0.4
         hand.sendHold(.began)
@@ -539,9 +539,9 @@ struct HeldKeysAcrossTouchesTests {
         if holdEndsFirst { hand.sendHold(.ended); hand.report(.ended) } else { hand.report(.ended); hand.sendHold(.ended) }
         #expect(hand.presses == [1])
         #expect(hand.releases == 0 && hand.pointerReleases == 1)
-        #expect(keys(hand.inputs) == ["65513↓"])
+        #expect(keys(hand.inputs) == ["65511↓"])
         hand.view.keyUp(.keyboardLeftAlt)
-        #expect(keys(hand.inputs) == ["65513↓", "65513↑"])
+        #expect(keys(hand.inputs) == ["65511↓", "65511↑"])
     }
 
     /// Strokes and clicks alternate while Shift stays down: every click is

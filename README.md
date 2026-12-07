@@ -11,8 +11,10 @@ mouse or trackpad.
 Vicinia 2.0 brings native file copy, remote audio, clipboard synchronization,
 and more precise desktop interaction to iPhone and iPad.
 
-This is the Vicinia 2.0 source release, identified by tag `v2.0.0`.
-App Store availability is separate.
+Vicinia 2.0 is the current source release, identified by tag `v2.0.0`.
+App Store availability is separate. Work completed after the 2.0 release is
+described under [In development](#in-development-keyboard-accessory-bar) and
+is not part of `v2.0.0`.
 
 ![Vicinia 2.0 displaying the Mac desktop on iPad](Docs/v2/images/hero-ipad.png)
 
@@ -142,6 +144,52 @@ session-interruption checks remain outstanding.
 - Physical mouse, physical trackpad and Apple Pencil behavior remain
   unverified for these changes, including pointer-lock transitions with
   external pointing devices.
+- On a Mac running macOS 27.2.1, the Option key of a physical keyboard
+  reaches the Mac as Command, because of the key code Vicinia 2.0 sends for
+  it. The development source corrects this; see
+  [In development](#in-development-keyboard-accessory-bar).
+
+## In development: keyboard accessory bar
+
+The development source after Vicinia 2.0 includes a new keyboard accessory
+bar. It is not part of the `v2.0.0` source release or of the App Store
+version of Vicinia 2.0.
+
+The bar sits directly above the iPhone or iPad keyboard and adds the Mac keys
+that the system keyboard does not provide:
+
+- **Esc** and **Tab**.
+- The **Control**, **Option**, **Shift** and **Command** modifiers.
+- **Symbols** (`#+=`): `@` `#` `[` `]` `{` `}` `\` `|` `~` `` ` `` `<` `>`.
+- **Functions** (`F1…`): F1–F12, Home, End, Page Up, Page Down and Forward
+  Delete (⌦).
+- Left, up, down and right arrow keys, which repeat while you hold them.
+- A button that hides the keyboard.
+
+The layout adapts to the available width:
+
+- **iPad.** All the keys share one row. **Symbols** expands one row above it
+  and **Functions** two rows. A panel stays open while you type, until you
+  close it, switch to the other panel or hide the keyboard.
+- **iPhone, and iPad in a narrow window.** A compact row keeps Esc, Tab and
+  the four modifiers within reach. The arrows, symbols and function keys open
+  as temporary popups above it.
+
+Tap a modifier to apply it once, to the next action. Touch and hold it to lock
+it until you tap it again. Modifiers combine with each other and apply to text
+typed on the system keyboard, to the accessory's keys and to clicks and drags
+made with the existing touch gestures. For example: ⌘C, ⇧⌘Z, ⌘Tab, ⌘-click,
+⇧-click, ⌃-click, or an Option-drag in Finder to copy a file. Hiding the
+keyboard turns all accessory modifiers off. Losing focus or ending the session
+also releases them on the Mac.
+
+Option is now sent as the key that macOS reads as Option, from both the
+accessory and a physical keyboard. The accessory bar was checked on iPad and
+iPhone with a Mac running macOS 27.2.1. The physical keyboard correction has
+automated test coverage but has not yet been checked with a physical keyboard.
+
+See [Keyboard accessory bar](Docs/v2/USER_MANUAL.md#72-keyboard-accessory-bar)
+in the user manual for complete instructions.
 
 ## Features
 
@@ -238,6 +286,17 @@ Vicinia is being developed incrementally.
 - Native pinch recognition, third-finger handling and more consistent input-mode
   switching.
 
+### Completed in development
+
+These features are complete in the development source, but not yet in a
+release:
+
+- Keyboard accessory bar with one-shot and locked modifiers, symbols,
+  function and navigation keys, arrow repeat and adaptive iPad and iPhone
+  layouts.
+- Option sent as the key macOS reads as Option, from the accessory and from
+  a physical keyboard.
+
 ### Next priorities
 
 - **Connections.** Find nearby Macs with Bonjour, manage saved Macs and add
@@ -249,7 +308,7 @@ Vicinia is being developed incrementally.
   and transitions between touch and external pointing devices.
 - Local desktop previews.
 - Face ID and Keychain integration.
-- Improved keyboard accessory controls.
+- Native text entry beyond ASCII and further physical keyboard support.
 - Live Text for the remote desktop.
 - Focus Zones and Workspaces.
 - Customizable radial session controls.

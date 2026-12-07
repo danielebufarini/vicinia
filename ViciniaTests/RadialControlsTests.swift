@@ -843,7 +843,14 @@ struct RadialControlsLiveViewTests {
         desktop.trackpad = false
         remoteInputs.removeAll()
         pan.point = outsidePoint
+        // A synthetic eligible landing: the drag's finger lands with the view's
+        // admission cleared, restored at once. This window's controller has no
+        // session and still refuses every remote input, so this checks what the
+        // view emits, not admission, and the menu stays up.
+        let sessionAdmission = desktop.admitsInput
+        desktop.admitsInput = nil
         touchDown()
+        desktop.admitsInput = sessionAdmission
         pan.sampleState = .began; pan.fingers = 1
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         pan.sampleState = .changed; pan.point = CGPoint(x: outsidePoint.x + 20, y: outsidePoint.y + 12)
@@ -1240,10 +1247,9 @@ struct RadialControlsLiveViewTests {
         // On-screen keyboard accessory bar Escape path.
         keys.removeAll()
         view.keyboardShown = true
-        let scroll = try #require(view.inputAccessoryView as? UIScrollView)
-        let bar = try #require(scroll.subviews.first as? UIToolbar)
-        let escItem = try #require(bar.items?.first { $0.title == "Esc" })
-        _ = view.perform(NSSelectorFromString("accessory:"), with: escItem)
+        let accessory = try #require(view.inputAccessoryView as? KeyboardAccessoryView)
+        let esc = try #require(accessory.button(for: .escape))
+        esc.sendActions(for: .touchUpInside)
         #expect(keys.count == 2 && keys[0] == (0xff1b, true) && keys[1] == (0xff1b, false))
     }
 
@@ -1395,7 +1401,14 @@ struct RadialControlsLiveViewTests {
         pan.point = CGPoint(x: 160, y: 300)
         let finger = FingerSet([pan.point])
         pan.finger = finger
+        // A synthetic eligible landing: the stroke's finger lands with the
+        // view's admission cleared, restored at once. This window's controller
+        // has no session and still refuses every remote input, so this checks
+        // what the view emits, not admission.
+        let sessionAdmission = desktop.admitsInput
+        desktop.admitsInput = nil
         let touch = land(desktop, finger, 0)
+        desktop.admitsInput = sessionAdmission
         pan.sampleState = .began; pan.delta = .zero
         _ = desktop.perform(NSSelectorFromString("moved:"), with: pan)
         pan.sampleState = .changed; pan.point = CGPoint(x: 175, y: 310); pan.delta = CGPoint(x: 15, y: 10)

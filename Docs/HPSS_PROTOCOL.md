@@ -1020,6 +1020,96 @@ research suggests that the host may infer repeat clicks for undeclared events.
 The host's full click-count reconstruction and its behavior across other
 modalities and macOS versions remain unverified.
 
+### Keyboard modifiers
+
+Modifier keys use the same KeyEvent as every other key. The message carries
+only the keysym and the down flag, and the pointer message has no modifier
+field. A modified keystroke, click or drag is therefore expressed only by the
+order of the events: the modifier goes down before the action and up after it.
+
+The keysym names come from X11, but the Mac decides what each keysym means.
+X11 does not bind Alt, Meta and Super to particular physical keys, and many
+clients send Alt for the key labeled Option or Alt. The macOS Screen Sharing
+host does not follow that convention. On macOS 27.2.1, it interprets the
+modifier keysyms as follows:
+
+| X11 keysym | Value | Native macOS interpretation |
+| --- | --- | --- |
+| Shift_L / Shift_R | `0xffe1` / `0xffe2` | Left / Right Shift |
+| Control_L / Control_R | `0xffe3` / `0xffe4` | Left / Right Control |
+| Meta_L / Meta_R | `0xffe7` / `0xffe8` | Left / Right Option |
+| Alt_L / Alt_R | `0xffe9` / `0xffea` | Left / Right Command |
+| Super_L / Super_R | `0xffeb` / `0xffec` | Left / Right Command |
+
+A client that sends Alt_L for Option therefore produces Command on the Mac.
+The message is well formed and the host accepts it, but the action changes:
+Option–Left Arrow moves to the beginning of the line instead of to the
+previous word, and an Option-drag in Finder moves an item instead of copying
+it.
+
+This separates two questions. Protocol encoding is the client's
+responsibility: which keysym it sends, and in which order. Interpretation
+belongs to the host, which maps each keysym to a macOS key, and may differ
+between macOS releases. A wire test can establish the first but not the
+second.
+
+The development source after Vicinia 2.0 sends Meta_L and Meta_R for Option
+and Super_L and Super_R for Command, from both the keyboard accessory and a
+physical keyboard. Shift and Control use their usual keysyms, and left and
+right keys keep distinct keysyms. The Vicinia 2.0 source release sends Alt_L
+and Alt_R for the Option keys of a physical keyboard, which the host
+interprets as Command.
+
+#### Ordering around keys and pointer actions
+
+Vicinia sends a modifier's key-down before the first event of the action it
+modifies, and its key-up after the action's last event. Several modifiers go
+down in a fixed order and up in the reverse order. Option–Left Arrow followed
+by Command–Left Arrow is sent as:
+
+```text
+KeyEvent down 0xffe7 | KeyEvent down 0xff51 | KeyEvent up 0xff51 | KeyEvent up 0xffe7
+KeyEvent down 0xffeb | KeyEvent down 0xff51 | KeyEvent up 0xff51 | KeyEvent up 0xffeb
+```
+
+A modifier stays down for the whole of a click or drag. For a drag, it goes
+down before the button press, remains down through every movement event and
+goes up only after the button release:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant M as Mac
+    C->>M: KeyEvent down Meta_L (0xffe7)
+    C->>M: Pointer event, left button pressed
+    loop While dragging
+        C->>M: Pointer event, left button held, new position
+    end
+    C->>M: Pointer event, buttons released
+    C->>M: KeyEvent up Meta_L (0xffe7)
+```
+
+The following are Vicinia's client policies, not host requirements:
+
+- Pointer movement alone does not send a modifier.
+- An accessory arrow that repeats while held is sent as separate down and up
+  pairs. The key is never left down on the Mac, so the host's own key repeat
+  cannot add keystrokes and a lost release cannot leave a key down.
+- When the keyboard accessory and a physical key hold the same modifier, the
+  Mac receives one key-down and one key-up.
+- When input is reset, for example after a loss of focus or during input
+  recovery, Vicinia first releases any pressed button and then sends a key-up
+  for every key it holds, in reverse order.
+
+The evidence behind these statements differs:
+
+| Finding | Basis |
+| --- | --- |
+| The interpretation of each keysym in the table above | Static inspection of the keyboard mapping in the Screen Sharing host of macOS 27.2.1. Other macOS releases are unverified. |
+| The keysyms Vicinia sends and their order, including modified keystrokes and drags | Automated tests that check the encoded KeyEvent and pointer messages received by a simulated host. |
+| Option, Command, Shift and Control from the keyboard accessory | Physical interoperability from an iPad and an iPhone with a Mac running macOS 27.2.1, including Option–Left and Command–Left Arrow, same-volume Finder copies with an Option-drag in Direct and Trackpad modes, Command shortcuts, Shift selection and Control-click. |
+| Option on a physical keyboard | Static host evidence and automated tests only. Delivery from a physical keyboard and its interoperability with the Mac remain unverified. |
+
 ### Precision scrolling
 
 Vicinia sends native `0x17` for continuous touch or supported trackpad
@@ -1355,6 +1445,8 @@ In particular, it does not establish:
 - Folder or link transfers, pause and continue, client-started drags,
   the complete drag pasteboard, or fulfillment of pasteboard promises.
 - Full Unicode keyboard input, IME composition or all login-window transitions.
+- The Fn or Globe key, or the host's interpretation of modifier keysyms on
+  macOS releases other than 27.2.1.
 - The host's internal click-count reconstruction and the complete meaning of
   the pointer and precision-scroll fields whose semantics remain unknown.
 - The complete HEVC trailer syntax, end-of-update support in other profiles,
@@ -1369,9 +1461,10 @@ In particular, it does not establish:
 The description is based on the protocol and media implementation in Vicinia,
 its regression tests and the underlying host observations. The Vicinia 2.0
 source includes HEVC LTRP and desktop update finalization, AAC-ELD audio,
-clipboard exchange and file copy in both directions. The source and test
-coverage establish what the client implements. Physical interoperability and
-observed wire behavior retain the scope stated in each section.
+clipboard exchange and file copy in both directions. The development source
+after 2.0 adds the keyboard modifier behavior described above. The source and
+test coverage establish what the client implements. Physical interoperability
+and observed wire behavior retain the scope stated in each section.
 
 The relevant source files are under `Vicinia/Session/`, `Vicinia/Media/`,
 `Vicinia/Render/` and `Vicinia/Input/`. The tests under `ViciniaTests/` include fixed wire vectors,
@@ -1384,6 +1477,7 @@ exchanges. Useful starting points are:
 | Control and record framing | `HPSSSession.swift`, `RecordLayer.swift`, `RFBMessages.swift` | `TransportSecurityTests.swift`, `SessionControlTests.swift` |
 | Display and input | `RFBMessages.swift`, `DisplayGeometry.swift`, `InputState.swift`, `Cursor.swift` | `DisplayTests.swift`, `InputTests.swift`, `MediaPathTests.swift` |
 | Click counts | `InputState.swift`, `DesktopView.swift`, `SessionController.swift` | `InputTests.swift`, `SessionControlTests.swift` |
+| Keyboard modifiers | `KeyboardAccessory.swift`, `DesktopView.swift`, `InputState.swift` | `KeyboardAccessoryTests.swift`, `SessionControlTests.swift`, `GestureOwnershipTests.swift` |
 | Precision scrolling | `HPSSSession.swift`, `PrecisionScroll.swift`, `InputState.swift`, `DisplayGeometry.swift` | `PrecisionScrollTests.swift`, `ScrollMomentumTests.swift`, `SessionControlTests.swift` |
 | Media negotiation and HEVC | `MediaOffer.swift`, `HEVCAssembler.swift`, `MediaTransport.swift`, `MediaPipeline.swift` | `MediaPathTests.swift`, `RecoveryTests.swift`, `HEVC444Fixture.swift` |
 | HEVC update finality | `HEVCAssembler.swift`, `MediaPipeline.swift`, `DesktopUpdates.swift` | `UpdateFinalityTests.swift` |

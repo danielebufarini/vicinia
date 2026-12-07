@@ -145,7 +145,7 @@ struct DeferredLongPressTests {
     }
 }
 
-@Suite("Touch-drag indicator")
+@Suite("Touch-drag indicator", .serialized)
 struct TouchDragIndicatorTests {
     @MainActor private func session(trackpad: Bool) throws -> (SessionController, Hand, DesktopRenderer) {
         let controller = SessionController()
@@ -156,39 +156,52 @@ struct TouchDragIndicatorTests {
         return (controller, hand, renderer)
     }
 
+    /// A streaming session, whose controller admits the drag's press: its
+    /// controller, a hand on its view whose input still reaches it, and its renderer.
+    @MainActor private func live(trackpad: Bool,
+                                 _ body: @MainActor (SessionController, Hand, DesktopRenderer) async throws -> Void) async throws {
+        let rigs = SessionControlTests()
+        try await rigs.withController(pinHost: "127.0.0.78") { rig in
+            let renderer = try #require(rig.controller.renderer)
+            let hand = rigs.controllerHand(rig, trackpad: trackpad)
+            hand.fingers.points = [CGPoint(x: 300, y: 200), CGPoint(x: 520, y: 200), CGPoint(x: 100, y: 100)]
+            try await body(rig.controller, hand, renderer)
+        }
+    }
+
     /// Armed, then dragging: the indicator shows from the moment the long
     /// press is recognized until the finger lifts.
-    @MainActor @Test func anArmedLongPressShowsTheIndicatorThroughItsDrag() throws {
-        let (controller, hand, renderer) = try session(trackpad: true)
-        defer { controller.stop() }
-        hand.land(0)
-        hand.clock.now += 0.4
-        hand.sendHold(.began)
-        #expect(renderer.showsPressIndicator)
-        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
-        hand.move(0, by: CGPoint(x: 4, y: 0))
-        #expect(renderer.showsPressIndicator)
-        hand.lift(0)
-        hand.sendHold(.ended)
-        hand.report(.ended)
-        #expect(!renderer.showsPressIndicator)
+    @MainActor @Test func anArmedLongPressShowsTheIndicatorThroughItsDrag() async throws {
+        try await live(trackpad: true) { _, hand, renderer in
+            hand.land(0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            #expect(renderer.showsPressIndicator)
+            hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+            hand.move(0, by: CGPoint(x: 4, y: 0))
+            #expect(renderer.showsPressIndicator)
+            hand.lift(0)
+            hand.sendHold(.ended)
+            hand.report(.ended)
+            #expect(!renderer.showsPressIndicator)
+        }
     }
 
     /// A Direct drag holds the button from its press: text selection, window
     /// moves and resizing show the same indicator until the release.
-    @MainActor @Test func aDirectDragShowsTheIndicator() throws {
-        let (controller, hand, renderer) = try session(trackpad: false)
-        defer { controller.stop() }
-        hand.land(0)
-        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
-        #expect(!renderer.showsPressIndicator)                                        // the press is still held back
-        hand.clock.now += DesktopView.secondFingerWindow
-        hand.move(0, by: CGPoint(x: 4, y: 0))
-        #expect(renderer.showsPressIndicator)
-        hand.move(0, by: CGPoint(x: 4, y: 0))
-        hand.lift(0)
-        hand.report(.ended)
-        #expect(!renderer.showsPressIndicator)
+    @MainActor @Test func aDirectDragShowsTheIndicator() async throws {
+        try await live(trackpad: false) { _, hand, renderer in
+            hand.land(0)
+            hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+            #expect(!renderer.showsPressIndicator)                                        // the press is still held back
+            hand.clock.now += DesktopView.secondFingerWindow
+            hand.move(0, by: CGPoint(x: 4, y: 0))
+            #expect(renderer.showsPressIndicator)
+            hand.move(0, by: CGPoint(x: 4, y: 0))
+            hand.lift(0)
+            hand.report(.ended)
+            #expect(!renderer.showsPressIndicator)
+        }
     }
 
     /// Unpressed pointer motion, a click, a scroll, a pinch and an ignored
@@ -218,23 +231,24 @@ struct TouchDragIndicatorTests {
 
     /// Every way the drag can end hides it at once.
     @MainActor @Test(arguments: ["pointer", "input", "stop"])
-    func everyEndHidesTheIndicator(_ how: String) throws {
-        let (controller, hand, renderer) = try session(trackpad: true)
-        hand.land(0)
-        hand.clock.now += 0.4
-        hand.sendHold(.began)
-        hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
-        #expect(renderer.showsPressIndicator)
-        switch how {
-        case "pointer": hand.view.cancelPointer()
-        case "input": hand.view.cancelInput()
-        default: controller.stop()
+    func everyEndHidesTheIndicator(_ how: String) async throws {
+        try await live(trackpad: true) { controller, hand, renderer in
+            hand.land(0)
+            hand.clock.now += 0.4
+            hand.sendHold(.began)
+            hand.move(0, by: CGPoint(x: 12, y: 0), pan: .began)
+            #expect(renderer.showsPressIndicator)
+            switch how {
+            case "pointer": hand.view.cancelPointer()
+            case "input": hand.view.cancelInput()
+            default: controller.stop()
+            }
+            #expect(!renderer.showsPressIndicator)
+            hand.move(0, by: CGPoint(x: 4, y: 0))
+            hand.sendHold(.changed)
+            #expect(!renderer.showsPressIndicator)
+            if how != "stop" { controller.stop() }
         }
-        #expect(!renderer.showsPressIndicator)
-        hand.move(0, by: CGPoint(x: 4, y: 0))
-        hand.sendHold(.changed)
-        #expect(!renderer.showsPressIndicator)
-        if how != "stop" { controller.stop() }
     }
 }
 
