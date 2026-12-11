@@ -1,4 +1,5 @@
-// Vicinia tests — SRP-6a math reference vectors and type-33 negative paths.
+// Vicinia tests — SRP-6a math reference vectors, type-33 negative paths and
+// the host-key check before the account is sent.
 // SPDX-License-Identifier: MIT
 
 import Foundation
@@ -48,28 +49,44 @@ struct AuthenticationTests {
     // MARK: against the fake host
 
     private func authenticate(_ behavior: FakeHost.Behavior, pinKey: String = "fake-\(UUID().uuidString)",
-                              password: String = "correct horse", trust: Bool = true)
-        async throws -> (key: [UInt8], transcript: AuthTranscript, host: FakeHost) {
-        let host = try FakeHost(behavior: behavior)
+                              password: String = "correct horse", host given: FakeHost? = nil)
+        async throws -> (outcome: HPSSAuthenticator.Outcome, transcript: AuthTranscript, host: FakeHost) {
+        let host = try given ?? FakeHost(behavior: behavior)
         let port = try await host.start()
         defer { host.stop() }
         let channel = ControlChannel(host: "127.0.0.1", port: port)
         try await channel.open(timeout: .seconds(5))
         defer { Task { await channel.close() } }
-        let auth = HPSSAuthenticator(channel: channel, host: pinKey, trustOnFirstUse: { _, _ in trust })
+        let auth = HPSSAuthenticator(channel: channel, trustIdentifier: pinKey)
         var t = AuthTranscript()
-        let key = try await auth.run(username: "tester", password: SecretBytes(password), transcript: &t)
-        return (key, t, host)
+        let outcome = try await auth.run(username: "tester", password: SecretBytes(password), transcript: &t)
+        return (outcome, t, host)
     }
 
-    @Test func validLoginVerifiesM2AndPins() async throws {
+    /// The authenticator only reports a first-use key; the session saves it
+    /// once authenticated (see the host identity session tests).
+    @Test func validLoginVerifiesM2AndSavesNoIdentity() async throws {
         let pinKey = "fake-\(UUID().uuidString)"
         defer { try? HostKeyPinStore.forget(host: pinKey) }
         let r = try await authenticate(.valid, pinKey: pinKey)
         #expect(r.transcript.m2Verified)
-        #expect(r.key == r.host.serverSessionKey)
-        #expect(r.transcript.pinStatus.contains("TOFU"))
-        #expect(try HostKeyPinStore.pinned(host: pinKey) == r.host.fingerprint)
+        #expect(r.outcome.wrapKey == r.host.serverSessionKey)
+        #expect(r.outcome.hostKey == .firstUse(fingerprint: r.host.fingerprint))
+        #expect(try HostKeyPinStore.pinned(host: pinKey) == nil)
+    }
+
+    @Test func aSavedIdentityIsVerifiedAndLeftUnchanged() async throws {
+        let pinKey = "fake-\(UUID().uuidString)"
+        defer { try? HostKeyPinStore.forget(host: pinKey) }
+        let host = try FakeHost(behavior: .valid)
+        try HostKeyPinStore.pin(host: pinKey, fingerprint: host.fingerprint)
+        let r = try await authenticate(.valid, pinKey: pinKey, host: host)
+        #expect(r.outcome.hostKey == .matchesPin && r.transcript.m2Verified)
+        #expect(try HostKeyPinStore.pinned(host: pinKey) == host.fingerprint)
+    }
+
+    @Test func aFailedSecurityResultIsRejectedDespiteAValidProof() async {
+        await #expect(throws: AuthFailure.rejected("SecurityResult 1")) { _ = try await authenticate(.securityResultFailure) }
     }
 
     @Test func invalidM2IsRefused() async {
@@ -103,17 +120,29 @@ struct AuthenticationTests {
         await #expect(throws: AuthFailure.typeNotOffered([30, 36])) { _ = try await authenticate(.noType33) }
     }
 
-    @Test func changedHostKeyIsRefused() async throws {
+    /// Refused before the identity envelope (the account name) or any proof is sent; the pin is unchanged.
+    @Test func changedHostKeyIsRefusedBeforeTheAccountIsSent() async throws {
         let pinKey = "fake-\(UUID().uuidString)"
-        try HostKeyPinStore.pin(host: pinKey, fingerprint: String(repeating: "ab", count: 32))
+        let saved = String(repeating: "ab", count: 32)
+        try HostKeyPinStore.pin(host: pinKey, fingerprint: saved)
         defer { try? HostKeyPinStore.forget(host: pinKey) }
-        await #expect { _ = try await authenticate(.valid, pinKey: pinKey) } throws: { error in
+        let host = try FakeHost(behavior: .valid)
+        await #expect { _ = try await authenticate(.valid, pinKey: pinKey, host: host) } throws: { error in
             if case AuthFailure.hostKey(.changed) = error { return true }
             return false
         }
+        #expect(host.identityEnvelopes.all.isEmpty && host.proofs.all.isEmpty)
+        #expect(try HostKeyPinStore.pinned(host: pinKey) == saved)
     }
 
-    @Test func unacceptedHostKeyIsRefused() async {
-        await #expect(throws: AuthFailure.hostKey(.rejectedByUser)) { _ = try await authenticate(.valid, trust: false) }
+    /// Insert only: the same fingerprint again is success, another one is a
+    /// conflict, and the saved one is never overwritten.
+    @Test func pinsAreInsertOnly() throws {
+        let pinKey = "fake-\(UUID().uuidString)"
+        defer { try? HostKeyPinStore.forget(host: pinKey) }
+        try HostKeyPinStore.pin(host: pinKey, fingerprint: "aa")
+        try HostKeyPinStore.pin(host: pinKey, fingerprint: "aa")
+        #expect(throws: HostKeyError.conflictAtCommit) { try HostKeyPinStore.pin(host: pinKey, fingerprint: "bb") }
+        #expect(try HostKeyPinStore.pinned(host: pinKey) == "aa")
     }
 }

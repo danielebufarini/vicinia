@@ -127,6 +127,7 @@ private final class Rig {
     }
     var counters: DesktopUpdateMailbox.Counters { mailbox.counters }
     var recoveryRequests: Int { pipeline.counters.snapshot.recoveryRequests }
+    var deadline: UInt64? { pipeline.queue.sync { pipeline.nextDeadline } }
     func taken(_ ts: UInt32) -> [DesktopSnapshot] { taken.filter { $0.rtpTimestamp == ts } }
 
     func pictures(_ stripe: Int, _ tail: Tail, irap: Bool, parameterSets: Bool) -> [[UInt8]] {
@@ -642,6 +643,69 @@ struct UpdateFinalityTests {
         #expect(rig.counters.discardedIncomplete == 1 && rig.recoveryRequests == 1)
         let records = rig.mailbox.drainRecords().filter { $0.rtpTimestamp == 1400 }
         #expect(records.map(\.outcome) == [.abandoned])                          // one terminal record
+    }
+
+    /// An open update under the settle rule is due one settle wait after its
+    /// last submission; polling then closes it and nothing stays due.
+    @Test func anOpenUpdateIsDueWhenItsSettleWaitEnds() {
+        let rig = Rig()
+        #expect(rig.deadline == nil)
+        rig.send(0, ts: 1000, .end, at: 0, sps: rig.sps)
+        #expect(rig.deadline == MediaPipeline.updateSettleNanos)
+        rig.send(1, ts: 1000, .more, at: 2 * ms)
+        #expect(rig.deadline == 2 * ms + MediaPipeline.updateSettleNanos)
+        rig.decode(at: 3 * ms)
+        rig.poll(7 * ms - 1)
+        #expect(rig.state.open == 1000 && rig.deadline == 7 * ms)
+        rig.poll(7 * ms)
+        #expect(rig.state.open == nil && rig.deadline == nil)
+    }
+
+    /// While a stripe of the open update is still arriving the update cannot
+    /// settle: what is due is that stripe's own wait, and its loss ends the
+    /// update through recovery.
+    @Test func aSettleBlockedByAnArrivingStripeIsDueAtThatStripesWait() {
+        let rig = Rig()
+        rig.send(0, ts: 1000, .end, at: 0, sps: rig.sps)
+        rig.decode(at: ms)
+        rig.poll(after: ms, through: 6 * ms)
+        rig.send(0, ts: 1400, .more, at: 20 * ms)
+        rig.sendIncomplete(1, ts: 1400, at: 21 * ms)                             // its marker arrives at 21.5 ms
+        let gap = 21 * ms + ms / 2 + 20 * ms
+        #expect(rig.deadline == gap)                                             // not the settle time (25 ms)
+        rig.poll(gap - 1)
+        #expect(rig.state.open == 1400 && rig.recoveryRequests == 0)
+        rig.poll(gap)
+        #expect(rig.state.open == nil && rig.recoveryRequests == 1 && rig.taken(1400).isEmpty)
+        #expect(rig.deadline == gap + RecoveryRetry.intervalNanos)
+    }
+
+    /// A protected update is due at its horizon only: later members do not move it.
+    @Test func aProtectedUpdateIsDueAtItsHorizon() {
+        let rig = Rig()
+        rig.establish()
+        #expect(rig.deadline == nil)
+        let first: UInt64 = 20 * ms
+        rig.send(0, ts: 1400, .more, at: first)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos)
+        rig.send(1, ts: 1400, .more, at: first + 500 * ms)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos)
+        rig.poll(first + UpdateFinality.horizonNanos)
+        #expect(rig.recoveryRequests == 1 && rig.state.open == nil)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos + RecoveryRetry.intervalNanos)
+    }
+
+    /// The live timer closes a settling update at its deadline, with no further packet.
+    @Test func theLiveTimerSettlesAnOpenUpdateWithoutFurtherPackets() async throws {
+        let rig = Rig()
+        let now = DispatchTime.now().uptimeNanoseconds
+        rig.pipeline.queue.sync { rig.pipeline.startPolling() }
+        rig.send(0, ts: 1000, .end, at: now, sps: rig.sps)
+        rig.pipeline.queue.sync { rig.pipeline.poll(now: now) }                  // a batch of media work ends: the timer is armed
+        #expect(rig.state.open == 1000)
+        for _ in 0..<200 where rig.state.open != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(rig.state.open == nil)
+        rig.pipeline.queue.sync { rig.pipeline.stopPolling() }
     }
 
     /// Defence in depth, not a production path: a member of an update abandoned

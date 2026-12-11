@@ -37,9 +37,19 @@ struct MediaOffer {
     let keys: MediaKeys
     let videoSSRC: UInt32         // our viewer SSRC on the video leg
     let audioSSRC: UInt32
+    /// Stripe pictures per desktop update asked of the host (field 6 of the video description).
     static let tilesPerFrame = 4
     /// Big-endian: bit0 60 fps stream 1, bit2 do not send cursor; bit1 (stream 2) clear.
     static let configFlags: UInt32 = 0x05
+
+    /// Whether an answer settles the stream that was offered: it must confirm
+    /// the offered stripe count. Any other answered count is another stream
+    /// structure, never taken for the offered one. An answer that names no
+    /// count leaves the offered one, which is the most the host sends; the
+    /// stream's own parameter sets must then still fit the canvas.
+    static func answerConfirms(tiles answered: Int?) -> Bool {
+        (answered ?? tilesPerFrame) == tilesPerFrame
+    }
 
     static func make(clientName: String, hardwareModel: String, osBuild: String,
                      audio: AudioRequest = .suppressed) throws -> MediaOffer {
@@ -189,36 +199,51 @@ struct MediaOffer {
         return (18 ..< 18 + a, 18 + a ..< 18 + a + v, 18 + a + v ..< 18 + a + v + v2)
     }
 
+    /// What the video answer's stream description settles, each field read by
+    /// itself: one that is missing takes no other with it.
+    struct VideoAnswer: Equatable, Sendable {
+        /// Stripe pictures per update (field 6), when it names a count.
+        var tiles: Int?
+        var ltrp: LTRPNegotiation
+    }
+
     /// LTRP flag of the video answer only (field 7 of the first field-5 stream
     /// description of the video blob); the audio and second-video blobs are never read.
-    static func videoLTRP(inAnswer body: [UInt8]) -> LTRPNegotiation {
-        guard let blobs = answerBlobs(body) else { return .unparseable("answer layout") }
+    static func videoLTRP(inAnswer body: [UInt8]) -> LTRPNegotiation { videoAnswer(body).ltrp }
+
+    /// The first field-5 stream description of the video blob of an answer; the
+    /// audio and second-video blobs are never read.
+    static func videoAnswer(_ body: [UInt8]) -> VideoAnswer {
+        func unread(_ ltrp: LTRPNegotiation) -> VideoAnswer { VideoAnswer(ltrp: ltrp) }
+        guard let blobs = answerBlobs(body) else { return unread(.unparseable("answer layout")) }
         let blob = Array(body[blobs.video])
-        guard !blob.isEmpty else { return .absent("empty video answer") }
+        guard !blob.isEmpty else { return unread(.absent("empty video answer")) }
         let compressed: [UInt8]
         if blob.starts(with: Array("bplist".utf8)) {
             guard let dict = try? PropertyListSerialization.propertyList(from: Data(blob), format: nil) as? [String: Any],
                   let data = dict["avcMediaStreamNegotiatorMediaBlob"] as? Data else {
-                return .unparseable("video property list")
+                return unread(.unparseable("video property list"))
             }
             compressed = [UInt8](data)
         } else {
             compressed = blob                       // bare negotiator blob (offer without endpoint information)
         }
-        guard let pb = try? zlibDecompress(compressed, limit: 1 << 20) else { return .unparseable("video negotiator blob") }
+        guard let pb = try? zlibDecompress(compressed, limit: 1 << 20) else { return unread(.unparseable("video negotiator blob")) }
         var it = ProtoIterator(pb), stream: [UInt8]?
         while let (field, wire, _, bytes) = it.next() {
             if field == 5, wire == 2, stream == nil { stream = bytes }
         }
-        guard it.isAtEnd else { return .unparseable("video negotiator protobuf") }
-        guard let stream else { return .absent("no video stream description") }
-        var sub = ProtoIterator(stream), ltrp: UInt64?
+        guard it.isAtEnd else { return unread(.unparseable("video negotiator protobuf")) }
+        guard let stream else { return unread(.absent("no video stream description")) }
+        var sub = ProtoIterator(stream), tiles: UInt64?, ltrp: UInt64?
         while let (field, wire, value, _) = sub.next() {
-            if field == 7, wire == 0, ltrp == nil { ltrp = value }
+            guard wire == 0 else { continue }
+            if field == 6, tiles == nil { tiles = value }
+            if field == 7, ltrp == nil { ltrp = value }
         }
-        guard sub.isAtEnd else { return .unparseable("video stream description") }
-        guard let ltrp else { return .absent("no field 5.7") }
-        return ltrp != 0 ? .enabled : .disabled
+        guard sub.isAtEnd else { return unread(.unparseable("video stream description")) }
+        return VideoAnswer(tiles: tiles.map { Int(clamping: $0) },
+                           ltrp: ltrp.map { $0 != 0 ? .enabled : .disabled } ?? .absent("no field 5.7"))
     }
 
     private static func firstIndex(of needle: [UInt8], in hay: [UInt8], from: Int) -> Int? {

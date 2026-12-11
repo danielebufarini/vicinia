@@ -1,0 +1,76 @@
+// Vicinia tests — the display link rests while nothing changes.
+// SPDX-License-Identifier: MIT
+
+import CoreVideo
+import Foundation
+import QuartzCore
+import Testing
+@testable import Vicinia
+
+/// The decisions only: when the renderer lets the display link rest and what
+/// wakes it. The link itself is not run here.
+@MainActor
+@Suite("Display rest")
+struct DisplayRestTests {
+    private static let layout = StripeLayout(rule: .codedStack, stripeCount: 1, canvasWidth: 8, canvasHeight: 8,
+                                             pictureWidth: 8, pictureHeight: 8, cropTop: 0, visibleHeight: 8)
+    private let mailbox = DesktopUpdateMailbox()
+    private let renderer: DesktopRenderer
+
+    init() throws {
+        renderer = try DesktopRenderer(layer: CAMetalLayer(), mailbox: mailbox, stats: RenderStats(), evidence: EvidenceLog())
+        mailbox.reset(generation: 1, layout: Self.layout)
+    }
+
+    /// One whole desktop update: its only stripe is submitted and decoded.
+    nonisolated private func commit(_ ts: UInt32) {
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 8, 8, kCVPixelFormatType_32BGRA, nil, &pb)
+        mailbox.noteSubmitted(stripe: 0, rtpTimestamp: ts, generation: 1)
+        mailbox.deliver(DecodedStripe(pixelBuffer: pb!, stripe: 0, rtpTimestamp: ts, generation: 1, auSequence: 0,
+                                      submitNanos: 0, decodedNanos: 0))
+    }
+
+    private func idle(_ refreshes: Int) { for _ in 0..<refreshes { renderer.refreshWasIdle() } }
+
+    /// It rests only after enough idle refreshes in a row; whatever needs a
+    /// redraw wakes it at once and starts the count again; and a committed
+    /// desktop that was not taken yet (held for pacing) is never slept on.
+    /// One renderer for the three: creating one is the costly part here.
+    @Test func itRestsWhenIdleAndWakesForLocalChanges() throws {
+        idle(DesktopRenderer.idleRefreshesBeforeRest - 1)
+        #expect(!renderer.isResting)
+        idle(1)
+        #expect(renderer.isResting)
+
+        renderer.moveCursor(to: CGPoint(x: 3, y: 4))
+        #expect(!renderer.isResting && renderer.needsRedraw)
+        renderer.needsRedraw = false                                    // as after the frame that drew it
+        idle(DesktopRenderer.idleRefreshesBeforeRest - 1)
+        #expect(!renderer.isResting)
+        idle(1)
+        #expect(renderer.isResting)
+        renderer.showsPressIndicator = true
+        #expect(!renderer.isResting)
+        idle(DesktopRenderer.idleRefreshesBeforeRest)
+        #expect(renderer.isResting)
+        renderer.viewportPixels = CGRect(x: 0, y: 0, width: 8, height: 8)
+        #expect(!renderer.isResting)
+
+        commit(100)
+        idle(DesktopRenderer.idleRefreshesBeforeRest + 5)
+        #expect(!renderer.isResting)                                    // committed, untaken: the link keeps running
+        _ = try #require(mailbox.take())
+        idle(1)
+        #expect(renderer.isResting)
+    }
+
+    /// A desktop committed on another thread while the link rests wakes it.
+    @Test func aCommittedDesktopWakesIt() async throws {
+        idle(DesktopRenderer.idleRefreshesBeforeRest)
+        #expect(renderer.isResting)
+        await Task.detached { commit(100) }.value
+        for _ in 0..<400 where renderer.isResting { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!renderer.isResting)
+    }
+}

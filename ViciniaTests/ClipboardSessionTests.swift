@@ -110,14 +110,14 @@ struct ClipboardSessionTests {
         let binding = ProfileBinding(profileID: UUID(), preferences: ProfilePreferences(clipboard: ClipboardPreference(automaticSync: automatic)),
                                      save: { _ in }, recordSuccessfulConnection: {})
         return SessionSource(id: "clipboard-\(UUID())", clipURL: nil,
-                             live: LiveRequest(host: Self.pinHost, username: "tester", password: SecretBytes("correct horse"),
+                             live: LiveRequest(endpoint: ConnectionEndpoint(host: Self.pinHost, port: ConnectionEndpoint.defaultPort), username: "tester", password: SecretBytes("correct horse"),
                                                profile: binding, claim: claim))
     }
 
     /// Starts a live session up to the first presented desktop (feature grant).
     /// `beforeFirstDesktop` runs once the session exists, before that grant.
     private func live(port: UInt16, peers: FakePeerPool, peerIndex: Int, pasteboard: FakePasteboard,
-                      slot: LiveSessionSlot, automatic: Bool = false, trust: Bool = true,
+                      slot: LiveSessionSlot, automatic: Bool = false,
                       beforeFirstDesktop: (SessionController) -> Void = { _ in }) async throws -> Rig {
         let defaults = TestDefaults()
         let (controller, wiring) = await controller(port: port, pasteboard: pasteboard, slot: slot, defaults: defaults)
@@ -125,10 +125,6 @@ struct ClipboardSessionTests {
         controller.attach(view)
         Self.landscape(view)
         controller.start(source(automatic: automatic), window: nil)
-        if trust {
-            try #require(await eventually { controller.trustPrompt != nil })
-            controller.resolveTrust(true)
-        }
         try #require(await eventually { controller.phase == .awaitingRandomAccess })
         let session = try #require(controller.session)
         beforeFirstDesktop(controller)
@@ -568,11 +564,8 @@ struct ClipboardSessionTests {
         first.gate.open()
         #expect(await eventually { second.session != nil })
         #expect(first.controller.evidence?.value("session.teardown") != nil) // completed before the successor existed
-        // Same host and pin; a prompt is answered if one appears. The successor binds media and negotiates.
-        #expect(await eventually {
-            if second.trustPrompt != nil { second.resolveTrust(true) }
-            return second.phase == .awaitingRandomAccess
-        })
+        // Same host and saved identity: the successor binds media and negotiates.
+        #expect(await eventually { second.phase == .awaitingRandomAccess })
         #expect(await first.peer.keyEvents(from: first.base).last == .init(key: 0x63, down: false))
         let successor = try #require(second.session)
         await successor.disconnect()
@@ -811,7 +804,7 @@ struct ClipboardSessionTests {
         await finish(first)
 
         copy("between the sessions", to: pasteboard)
-        try? HostKeyPinStore.forget(host: Self.pinHost)                      // the same trust prompt as the first time
+        try? HostKeyPinStore.forget(host: Self.pinHost)                      // first use again, as the first time
         let second = try await live(port: port, peers: peers, peerIndex: 1, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
         second.controller.sceneSignal(.didActivate)
         try #require(await checks(2, after: second))

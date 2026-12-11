@@ -6,6 +6,11 @@
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<!-- Files shows Documents, where only completed downloads (Download) are kept. -->
+	<!-- Nearby Macs: the Bonjour service type announced by macOS Screen Sharing. -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_rfb._tcp</string>
+	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

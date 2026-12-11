@@ -11,13 +11,59 @@ import Metal
 import QuartzCore
 import UIKit
 
-/// Keeps decoded pixel buffers and their CVMetalTexture wrappers alive until
-/// the GPU finished reading them. Invariant (why @unchecked Sendable is sound):
-/// immutable after init and never dereferenced; the command-buffer completion
-/// handler merely releases it.
+/// Keeps what one pass reads alive until the GPU has finished with it: the
+/// textures it samples (the CVMetalTexture wrappers among them), the decoded
+/// pixel buffers those wrappers map, and the texture cache they came from. A
+/// pass may outlive the renderer, so this can hold the last reference to any
+/// of them: it lets go of them in that order, statement by statement, and a
+/// wrapper never outlives its pixel buffer or its cache. Invariant (why
+/// @unchecked Sendable is sound): written only by init and deinit and never
+/// dereferenced; the command-buffer completion handler merely releases it.
 final class GPURetainer: @unchecked Sendable {
-    let objects: [AnyObject]
-    init(_ objects: [AnyObject]) { self.objects = objects }
+    private var textures: [AnyObject]
+    private var pixelBuffers: [AnyObject]
+    private var cache: AnyObject?
+
+    init(textures: [AnyObject], pixelBuffers: [AnyObject], cache: AnyObject) {
+        self.textures = textures
+        self.pixelBuffers = pixelBuffers
+        self.cache = cache
+    }
+
+    deinit {
+        textures = []
+        pixelBuffers = []
+        cache = nil
+    }
+}
+
+/// The target of one still pass, read once the GPU has finished writing it.
+/// Invariant (why @unchecked Sendable is sound): immutable after init;
+/// `image()` is called once, from the command buffer's completion handler,
+/// after which nothing else touches the texture.
+private final class StillReadback: @unchecked Sendable {
+    private let target: any MTLTexture
+    private let sources: GPURetainer
+    private let colorSpace: CGColorSpace?
+
+    init(target: any MTLTexture, sources: GPURetainer, colorSpace: CGColorSpace?) {
+        self.target = target
+        self.sources = sources
+        self.colorSpace = colorSpace
+    }
+
+    func image() -> CGImage? {
+        let width = target.width, height = target.height
+        var bgra = Data(count: width * height * 4)
+        bgra.withUnsafeMutableBytes { p in
+            target.getBytes(p.baseAddress!, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        }
+        guard let colorSpace, let provider = CGDataProvider(data: bgra as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: colorSpace,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
 }
 
 struct ColorParams {
@@ -218,7 +264,14 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     private var describedGeneration: UInt64?
     private var unsupportedFormat = false
     // Internal for deterministic redraw tests without running the display link.
-    var needsRedraw = true
+    var needsRedraw = true { didSet { if needsRedraw { wake() } } }
+    /// Refreshes in a row that had nothing to draw, and how many of them let
+    /// the display link rest: more than pass between the frames of a moving
+    /// desktop or cursor, so only a still desktop stops the refresh callbacks.
+    private var idleRefreshes = 0
+    static let idleRefreshesBeforeRest = 30
+    /// The display link is paused; `wake()` resumes it. Internal for tests.
+    private(set) var isResting = false
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     private var lastTarget: CFTimeInterval = 0
     #endif
@@ -301,6 +354,8 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         link.preferredFrameLatency = 1     // measured: default 2.0 added a refresh of latency
         link.add(to: .main, forMode: .common)
         self.link = link
+        idleRefreshes = 0
+        isResting = false
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         startedAt = CACurrentMediaTime()
         if let w = stallWindow { evidence.set("fault.stallPresentation", "\(w.lowerBound)-\(w.upperBound) s after start") }
@@ -318,30 +373,40 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         lateTimer?.cancel()
         lateTimer = nil
         pendingFrame = nil
-        shown = nil
-        waiting = nil
+        idleRefreshes = 0
+        isResting = false
+        releaseSources()
         lastNewTarget = 0
         onPresented = nil
         onVideoPresented = nil
-        mapped.removeAll()
         CVMetalTextureCacheFlush(cache, 0)
     }
+
+    /// Lets go of the textures mapped for the GPU and then of the decoded
+    /// pictures they map. The cache they came from stays for as long as the
+    /// renderer does, so it outlives both.
+    private func releaseSources() {
+        mapped.removeAll()
+        shown = nil
+        waiting = nil
+    }
+
+    /// A renderer released without `stop()` lets go in the same order, not in
+    /// whatever order its storage is torn down.
+    isolated deinit { releaseSources() }
 
     // MARK: CAMetalDisplayLinkDelegate (main run loop)
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         let target = update.targetPresentationTimestamp
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+        // The tick count and the refresh intervals are read by instrumented builds only.
         let last = lastTarget
         lastTarget = target
-        #endif
         stats.update { v in
             v.displayTicks += 1
-            #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
             if last > 0, v.fresh.refreshIntervals.count < RenderStats.maxFresh { v.fresh.refreshIntervals.append(target - last) }
-            #endif
         }
-        #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         if let w = stallWindow, w.contains(CACurrentMediaTime() - startedAt) { return }
         #endif
         if pendingFrame != nil { stats.update { $0.lateDrawsMissed += 1 } }    // its deadline has passed: dropped
@@ -385,7 +450,7 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             stats.update { $0.obsoleteSnapshotsDropped += 1 }
         }
         let isNew = waiting != nil
-        guard let snapshot = waiting ?? (needsRedraw ? shown : nil) else { return }
+        guard let snapshot = waiting ?? (needsRedraw ? shown : nil) else { return refreshWasIdle() }
         guard stats.inFlight.load(ordering: .acquiring) < 2 else {     // never block: try next refresh
             stats.update { $0.skippedGPUBusy += 1 }
             return
@@ -395,7 +460,39 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             waiting = nil
             shown = snapshot
             needsRedraw = false
+            idleRefreshes = 0
         }
+    }
+
+    // MARK: Rest while nothing changes
+
+    /// A refresh had nothing to draw. After enough of them in a row the display
+    /// link is paused until a desktop is committed or something local needs a
+    /// redraw. Internal for deterministic tests without running the display link.
+    func refreshWasIdle() {
+        idleRefreshes += 1
+        guard !isResting, idleRefreshes >= Self.idleRefreshesBeforeRest else { return }
+        // A desktop committed but not yet taken (held for pacing) keeps the link
+        // running; any later commit wakes it. The mailbox decides both at once.
+        guard mailbox.wakeOnCommit({ [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.wake() } }
+        }) else { return }
+        isResting = true
+        link?.isPaused = true
+        // Housekeeping the cache does only when asked: the textures of earlier
+        // frames are unused by now, and no later frame would ask for it.
+        CVMetalTextureCacheFlush(cache, 0)
+    }
+
+    /// Something may need drawing: the display link runs again.
+    private func wake() {
+        idleRefreshes = 0
+        guard isResting else { return }
+        isResting = false
+        #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+        lastTarget = 0                      // the rest is not a refresh interval
+        #endif
+        link?.isPaused = false
     }
 
     // MARK: Drawing
@@ -436,12 +533,14 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         let clip = vp.intersection(CGRect(x: 0, y: 0, width: dw, height: dh))
         enc.setScissorRect(MTLScissorRect(x: Int(clip.minX), y: Int(clip.minY), width: Int(clip.width), height: Int(clip.height)))
 
-        var keep: [AnyObject] = []
+        var heldTextures: [AnyObject] = [], heldPixelBuffers: [AnyObject] = []
         for (i, stripe) in s.stripes.enumerated() {
             guard let stripe, let tex = nextMapped[ObjectIdentifier(stripe.pixelBuffer)],
                   let lumaTex = CVMetalTextureGetTexture(tex.luma),
                   let chromaTex = CVMetalTextureGetTexture(tex.chroma) else { continue }
-            keep += [stripe.pixelBuffer, tex.luma, tex.chroma]
+            heldTextures.append(tex.luma)
+            heldTextures.append(tex.chroma)
+            heldPixelBuffers.append(stripe.pixelBuffer)
             var p = L.placement(stripe: i)
             let bufferH = lumaTex.height, bufferW = lumaTex.width
             if bufferH == L.visibleHeight && L.pictureHeight != L.visibleHeight { p.srcTop = 0 }  // VT already cropped
@@ -466,7 +565,7 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             enc.setVertexBytes(&quad, length: MemoryLayout<StripeQuad>.stride, index: 0)
             enc.setFragmentTexture(texture, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            keep.append(texture)
+            heldTextures.append(texture)
         }
         if cursorVisible, let point = cursorPoint, let image = cursorImage, let texture = cursorTexture {
             let anchor = transform.viewPoint(fromDesktop: point)
@@ -480,12 +579,12 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             enc.setVertexBytes(&quad, length: MemoryLayout<StripeQuad>.stride, index: 0)
             enc.setFragmentTexture(texture, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            keep.append(texture)
+            heldTextures.append(texture)
         }
         enc.endEncoding()
         mapped = nextMapped
 
-        let retainer = GPURetainer(keep)
+        let retainer = GPURetainer(textures: heldTextures, pixelBuffers: heldPixelBuffers, cache: cache)
         let stats = self.stats
         stats.inFlight.add(1, ordering: .releasing)
         cb.addCompletedHandler { _ in
@@ -503,16 +602,21 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             let mailbox = self.mailbox, onPresented = self.onPresented
             let onVideoPresented = self.onVideoPresented
             let geometry = s.layout.desktopGeometry, offerID = s.layout.offerID
+            // The handler runs at scan-out: it keeps what identifies the
+            // snapshot, not the snapshot and its decoded pictures.
+            let generation = s.generation, stripeTimestamps = s.stripeTimestamps
             #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
             let record = timing
+            #else
+            let record = s.timing
             #endif
             Self.whenPresented(drawable) { t in
                 #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
                 var timing = record
                 #else
-                let timing = s.timing
+                let timing = record
                 #endif
-                guard mailbox.isCurrent(s) else {
+                guard mailbox.isCurrent(generation: generation, stripeTimestamps: stripeTimestamps) else {
                     mailbox.note(timing, .obsolete)
                     stats.update { $0.obsoleteSnapshotsDropped += 1 }
                     return
@@ -571,6 +675,73 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         #if !targetEnvironment(simulator)
         drawable.addPresentedHandler { body($0.presentedTime) }
         #endif
+    }
+
+    // MARK: Still picture
+
+    /// Longest side of a still, in pixels: bounds its one transient copy.
+    static let stillMaximumSide = 1920
+
+    /// The remote desktop as last drawn, whole and alone: every visible stripe
+    /// of one complete update, without the local cursor, the press indicator,
+    /// zoom or pan. Nil unless that update is current and a desktop of its
+    /// generation was presented. The pass is committed before this first
+    /// suspends and keeps what it reads until the GPU has finished, so a
+    /// renderer stopped meanwhile does not matter. One extra pass off the
+    /// display path: the drawable, the frame pacing and the in-flight count
+    /// are not involved.
+    func still() async -> CGImage? {
+        guard let s = shown, !unsupportedFormat, mailbox.isCurrent(s),
+              stats.counters.lastPresented?.generation == s.generation else { return nil }
+        let L = s.layout
+        let side = max(L.canvasWidth, L.canvasHeight)
+        guard side > 0 else { return nil }
+        let ratio = min(1, Double(Self.stillMaximumSide) / Double(side))
+        let width = max(1, Int((Double(L.canvasWidth) * ratio).rounded()))
+        let height = max(1, Int((Double(L.canvasHeight) * ratio).rounded()))
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        d.usage = .renderTarget
+        d.storageMode = .shared
+        guard let target = device.makeTexture(descriptor: d), let cb = queue.makeCommandBuffer() else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        enc.setRenderPipelineState(pipeline)
+        var params = color
+        enc.setFragmentBytes(&params, length: MemoryLayout<ColorParams>.stride, index: 0)
+        var heldTextures: [AnyObject] = [], heldPixelBuffers: [AnyObject] = []
+        // As in `draw`: never a partial desktop.
+        for i in 0..<L.stripeCount where L.placement(stripe: i).rows > 0 {
+            var p = L.placement(stripe: i)
+            guard let stripe = s.stripes[i], let tex = textures(for: stripe.pixelBuffer),
+                  let lumaTex = CVMetalTextureGetTexture(tex.luma), let chromaTex = CVMetalTextureGetTexture(tex.chroma),
+                  lumaTex.width >= L.canvasWidth else { enc.endEncoding(); return nil }
+            if lumaTex.height == L.visibleHeight && L.pictureHeight != L.visibleHeight { p.srcTop = 0 }  // VT already cropped
+            guard p.srcTop + p.rows <= lumaTex.height else { enc.endEncoding(); return nil }
+            heldTextures.append(tex.luma)
+            heldTextures.append(tex.chroma)
+            heldPixelBuffers.append(stripe.pixelBuffer)
+            let y0 = Double(p.dstY) / Double(L.canvasHeight), y1 = Double(p.dstY + p.rows) / Double(L.canvasHeight)
+            var quad = StripeQuad(
+                dst: SIMD4(-1, Float(1 - y0 * 2), 1, Float(1 - y1 * 2)),
+                src: SIMD4(0, Float(Double(p.srcTop) / Double(lumaTex.height)),
+                           Float(Double(L.canvasWidth) / Double(lumaTex.width)), Float(Double(p.srcTop + p.rows) / Double(lumaTex.height))))
+            enc.setVertexBytes(&quad, length: MemoryLayout<StripeQuad>.stride, index: 0)
+            enc.setFragmentTexture(lumaTex, index: 0)
+            enc.setFragmentTexture(chromaTex, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        enc.endEncoding()
+        let sources = GPURetainer(textures: heldTextures, pixelBuffers: heldPixelBuffers, cache: cache)
+        let readback = StillReadback(target: target, sources: sources,
+                                     colorSpace: layer.colorspace ?? CGColorSpace(name: CGColorSpace.sRGB))
+        return await withCheckedContinuation { continuation in
+            cb.addCompletedHandler { cb in continuation.resume(returning: cb.status == .completed ? readback.image() : nil) }
+            cb.commit()
+        }
     }
 
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS

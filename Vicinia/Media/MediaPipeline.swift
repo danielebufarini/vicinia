@@ -41,6 +41,11 @@ struct RecoveryRetry {
         lastRequest = now
         return .request
     }
+    /// When `poll` next repeats the request or gives up; nil while it has nothing to do.
+    var nextDeadline: UInt64? {
+        guard let since, !gaveUp else { return nil }
+        return min(since &+ Self.limitNanos, lastRequest &+ Self.intervalNanos)
+    }
 }
 
 /// What to do about a decoder failure. A random-access picture re-roots a
@@ -168,6 +173,18 @@ struct UpdateFinality {
     func settleCandidate(now: UInt64) -> UInt32? {
         guard let o = open, !o.protected, now &- o.lastSubmit >= MediaPipeline.updateSettleNanos else { return nil }
         return o.timestamp
+    }
+
+    /// The open update under the settle rule and when `settleCandidate` names it.
+    var settleDeadline: (timestamp: UInt32, due: UInt64)? {
+        guard let o = open, !o.protected else { return nil }
+        return (o.timestamp, o.lastSubmit &+ MediaPipeline.updateSettleNanos)
+    }
+
+    /// When the open update, if protected, reaches its horizon.
+    var horizonDeadline: UInt64? {
+        guard let o = open, o.protected else { return nil }
+        return o.firstSubmit &+ Self.horizonNanos
     }
 
     /// The settle rule closed the open update (S).
@@ -298,9 +315,11 @@ final class MediaPipeline: @unchecked Sendable {
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     private var lastSubmitted: (timestamp: UInt32, lastSubmit: UInt64)?
     #endif
-    private var pollTimer: DispatchSourceTimer?
-    /// One-shot, re-armed at every submission of a still-open update (live path).
-    private var settleTimer: DispatchSourceTimer?
+    /// Live path: one timer drives `poll`. It is armed for the earliest pending
+    /// deadline and idle when nothing is pending.
+    private var deadlineTimer: DispatchSourceTimer?
+    /// The time the timer is armed for; nil when it is idle.
+    private var armedDeadline: UInt64?
     /// Settle wait (5 ms) before finalizing an open desktop update when no further stripes arrive.
     static let updateSettleNanos: UInt64 = 5_000_000
 
@@ -348,8 +367,19 @@ final class MediaPipeline: @unchecked Sendable {
 
     func ingest(_ packet: Data, arrival: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
-        for output in assembler.ingest(packet, arrivalNanos: arrival) { handle(output, now: arrival) }
+        finishBatch(assembler.ingest(packet, arrivalNanos: arrival), now: arrival)
+    }
+
+    /// A packet that is already parsed (the live path parses each datagram once).
+    func ingest(_ packet: RTPPacket, arrival: UInt64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        finishBatch(assembler.ingest(packet, arrivalNanos: arrival), now: arrival)
+    }
+
+    private func finishBatch(_ outputs: [AssemblerOutput], now: UInt64) {
+        for output in outputs { handle(output, now: now) }
         flushReferenceAcknowledgment()
+        armDeadline()
     }
 
     /// LTRP acknowledgments for the current offer, as negotiated by the transport.
@@ -387,7 +417,7 @@ final class MediaPipeline: @unchecked Sendable {
 
     /// Expires assembler gaps/markers and decode-order gaps, closes settled
     /// updates and abandons a protected update at its horizon when no packet
-    /// arrives (replay pump, live `startPolling`).
+    /// arrives (replay pump, live deadline timer).
     func poll(now: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
         for output in assembler.poll(now: now) { handle(output, now: now) }
@@ -416,43 +446,61 @@ final class MediaPipeline: @unchecked Sendable {
             onFailure?("no random-access picture from the Mac for \(RecoveryRetry.limitNanos / 1_000_000_000) s after a media loss")
         }
         flushReferenceAcknowledgment()
+        armDeadline()
     }
 
-    /// Live path: drives `poll` on this serial queue even when no packet arrives.
-    func startPolling(every interval: DispatchTimeInterval = .milliseconds(5)) {
+    /// The earliest time at which `poll` has something to do; nil when nothing
+    /// is pending. Every deadline at or before `now` is one that `poll(now:)`
+    /// resolves, so a timer armed for it always makes progress.
+    var nextDeadline: UInt64? {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard pollTimer == nil else { return }
-        let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
-        t.setEventHandler { [weak self] in self?.poll(now: DispatchTime.now().uptimeNanoseconds) }
+        var earliest = min(min(assembler.nextDeadline ?? .max, order.nextDeadline ?? .max),
+                           min(finality.horizonDeadline ?? .max, recovery.nextDeadline ?? .max))
+        // An update settles only once nothing of it is still arriving. Until
+        // then its stripe waits on a deadline of the assembler or of the decode
+        // order, or on a packet: each of them is followed by this evaluation.
+        if let settle = finality.settleDeadline,
+           !assembler.isAssembling(timestamp: settle.timestamp), !order.holds(timestamp: settle.timestamp) {
+            earliest = min(earliest, settle.due)
+        }
+        return earliest == .max ? nil : earliest
+    }
+
+    /// Live path: drives `poll` on this serial queue when no packet arrives, at
+    /// the pending deadlines only (gap, marker and decode-order waits, the
+    /// settle rule, the horizon of a protected update, recovery retries).
+    func startPolling() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard deadlineTimer == nil else { return }
+        // Strict: the settle rule gates presentation and is checked when it falls due.
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            armedDeadline = nil
+            poll(now: DispatchTime.now().uptimeNanoseconds)
+        }
+        t.schedule(deadline: .distantFuture)
         t.resume()
-        pollTimer = t
+        deadlineTimer = t
+        armDeadline()
     }
 
     func stopPolling() {
         dispatchPrecondition(condition: .onQueue(queue))
-        pollTimer?.cancel()
-        pollTimer = nil
-        settleTimer?.cancel()
-        settleTimer = nil
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        armedDeadline = nil
     }
 
-    /// Measured: an update without the last stripe became final
-    /// only at the next 5 ms poll after its settle time, i.e. 5–10 ms after its
-    /// last submission. The rule is unchanged; this checks it exactly when the
-    /// settle time has passed. If a stripe is still arriving then, the periodic
-    /// poll closes the update later, as before.
-    private func armSettleCheck(lastSubmit: UInt64) {
-        guard pollTimer != nil else { return }              // live path only; replay is pumped
-        if settleTimer == nil {
-            let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-            t.setEventHandler { [weak self] in self?.poll(now: DispatchTime.now().uptimeNanoseconds) }
-            t.schedule(deadline: .distantFuture)
-            t.resume()
-            settleTimer = t
-        }
-        settleTimer?.schedule(deadline: DispatchTime(uptimeNanoseconds: lastSubmit &+ Self.updateSettleNanos),
-                              leeway: .microseconds(100))
+    /// Runs after every batch of media work. The timer is re-armed only for a
+    /// deadline earlier than the one it already waits for: packets push
+    /// deadlines back far more often than a deadline falls due, and a timer
+    /// that fires with nothing due just arms itself for the next deadline.
+    private func armDeadline() {
+        guard let deadlineTimer else { return }             // live path only; replay is pumped
+        guard let next = nextDeadline, next < armedDeadline ?? .max else { return }
+        armedDeadline = next
+        deadlineTimer.schedule(deadline: DispatchTime(uptimeNanoseconds: next), leeway: .microseconds(100))
     }
 
     /// Ends the current stream: decoder drained and invalidated off MainActor;
@@ -597,6 +645,8 @@ final class MediaPipeline: @unchecked Sendable {
             return
         }
         for event in order.realign(now: now) { handle(event, now: now) }
+        flushReferenceAcknowledgment()
+        armDeadline()
     }
 
     private func submit(_ au: AccessUnit, now: UInt64) {
@@ -690,8 +740,7 @@ final class MediaPipeline: @unchecked Sendable {
                                       lastStripe: au.stripe == stripeCount - 1, now: now)
         switch step {
         case .ended: mailbox.noteFinal(rtpTimestamp: au.rtpTimestamp, generation: generation, how: .endOfUpdate)
-        case .open(settles: true): armSettleCheck(lastSubmit: now)
-        case .open(settles: false), .closed: break
+        case .open, .closed: break                      // an open update closes at a deadline (`poll`)
         }
     }
 

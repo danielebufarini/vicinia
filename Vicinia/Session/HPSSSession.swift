@@ -11,6 +11,7 @@
 // one offer and at most one fresh-key retry.
 
 import Foundation
+import Network
 import Synchronization
 
 enum SessionPhase: String, Sendable {
@@ -27,6 +28,8 @@ enum SessionFailure: Error, CustomStringConvertible {
     case adaptiveUnavailable(String)
     case protocolViolation(String)
     case mediaLost(String)
+    /// The address the control connection reached is unknown, so media has no destination.
+    case mediaPathUnavailable
 
     var description: String {
         switch self {
@@ -37,6 +40,7 @@ enum SessionFailure: Error, CustomStringConvertible {
         case .adaptiveUnavailable(let w): "Adaptive unavailable: \(w)"
         case .protocolViolation(let w): "control protocol violation: \(w)"
         case .mediaLost(let w): "video from the Mac stopped (\(w)); close and reconnect"
+        case .mediaPathUnavailable: "media path unavailable: the control connection's address is unknown"
         }
     }
 }
@@ -54,6 +58,9 @@ struct SessionConfiguration: Sendable {
     var osVersion: (Int, Int, Int)
     /// What the audio description asks the host for (field 4 of the offer).
     var audio: AudioRequest = .suppressed
+    /// How long the control connection may take to open (shorter for an
+    /// automatic reconnection, within what remains of its budget).
+    var openTimeout: Duration = .seconds(45)
 }
 
 // MARK: shared accessory write boundary
@@ -92,6 +99,31 @@ enum AccessoryOutcome: Equatable, Sendable {
     case busy
     /// No authorized, established session: not queued.
     case unavailable
+}
+
+/// The one place a first-use host key is saved. Closing the session revokes
+/// the attempt synchronously; the save and the revocation take one lock, so
+/// they are ordered: a save that takes the lock first has completed before the
+/// close takes effect, and after `revoke()` returns nothing is saved.
+final class TrustCommitGate: Sendable {
+    private let revoked = Mutex(false)
+    func revoke() { revoked.withLock { $0 = true } }
+    var isRevoked: Bool { revoked.withLock { $0 } }
+    /// Runs `save` only while the attempt is not revoked, holding the lock throughout.
+    func commit(_ save: () throws -> Void) throws {
+        try revoked.withLock { revoked throws in
+            guard !revoked else { throw CancellationError() }
+            try save()
+        }
+    }
+}
+
+/// The identity a Mac presented when it did not match the one saved for its
+/// address: kept only for the person's review of that mismatch, never logged.
+final class PresentedIdentity: Sendable {
+    private let value = Mutex<String?>(nil)
+    func record(_ fingerprint: String) { value.withLock { $0 = fingerprint } }
+    var fingerprint: String? { value.withLock { $0 } }
 }
 
 /// The accessory authorization that the serialized drain checks before
@@ -139,15 +171,19 @@ actor HPSSSession {
     private let config: SessionConfiguration
     private var password: SecretBytes?
     private let channel: ControlChannel
-    private let pipeline: MediaPipeline
+    nonisolated let pipeline: MediaPipeline
     private let audio: AudioPipeline?
     private let evidence: EvidenceLog
-    private let onPhase: @Sendable (SessionPhase, String) -> Void
-    private let trust: @Sendable (String, String) async -> Bool
+    private let onPhase: @Sendable (SessionPhase, String, ConnectionIssue?) -> Void
+    /// The Keychain account of this endpoint's identity.
+    private let trustIdentifier: String
+    /// The address the control connection reached (family and IPv6 zone
+    /// included), sampled once it was ready; media is sent there.
+    private var controlPeer: NWEndpoint.Host?
     private var records: RecordLayer?
     private var transport: MediaTransport?
-    /// LTRP flag of the latest video answer, paired with the offer it answers.
-    private var answerLTRP: (offer: UInt64, value: LTRPNegotiation)?
+    /// The stream description of the latest video answer (stripe count, LTRP flag), paired with the offer it answers.
+    private var answerVideo: (offer: UInt64, value: MediaOffer.VideoAnswer)?
     private var pending: [UInt8] = []
     private(set) var phase: SessionPhase = .idle
     private var layout: DisplayLayout?
@@ -208,9 +244,7 @@ actor HPSSSession {
     /// input is released before the session ends with a readable failure.
     private func failMedia(_ reason: String) async {
         guard !finished, [.streaming, .awaitingRandomAccess].contains(phase) else { return }
-        let failure = SessionFailure.mediaLost(reason)
-        evidence.set("session.failure", "\(phase.rawValue): \(failure)")
-        enter(.failed, "\(phase.rawValue): \(failure)")
+        enterFailed(SessionFailure.mediaLost(reason))
         await teardown()
     }
 
@@ -265,15 +299,14 @@ actor HPSSSession {
     /// `channel`: tests inject their own; the app always uses the default.
     init(config: SessionConfiguration, password: SecretBytes, pipeline: MediaPipeline, evidence: EvidenceLog,
          channel: ControlChannel? = nil, audio: AudioPipeline? = nil,
-         trust: @escaping @Sendable (String, String) async -> Bool,
-         onPhase: @escaping @Sendable (SessionPhase, String) -> Void) {
+         onPhase: @escaping @Sendable (SessionPhase, String, ConnectionIssue?) -> Void) {
         self.config = config
         self.password = password
         self.channel = channel ?? ControlChannel(host: config.host, port: config.port)
         self.pipeline = pipeline
         self.audio = audio
         self.evidence = evidence
-        self.trust = trust
+        self.trustIdentifier = HostTrust.identifier(for: ConnectionEndpoint(host: config.host, port: config.port))
         self.onPhase = onPhase
         let initial = DisplayRequest(viewportPixels: CGSize(width: Double(config.logicalWidth) * config.hidpiScale,
                                                             height: Double(config.logicalHeight) * config.hidpiScale),
@@ -282,10 +315,31 @@ actor HPSSSession {
         lastRequested = initial
     }
 
-    private func enter(_ p: SessionPhase, _ detail: String = "") {
+    private func enter(_ p: SessionPhase, _ detail: String = "", issue: ConnectionIssue? = nil) {
         phase = p
         evidence.set("session.phase.\(p.rawValue)", ISO8601DateFormatter().string(from: Date()) + (detail.isEmpty ? "" : " \(detail)"))
-        onPhase(p, detail)
+        onPhase(p, detail, issue)
+    }
+
+    /// The address family only, never the address (diagnostics).
+    private static func family(_ host: NWEndpoint.Host?) -> String {
+        switch host {
+        case .ipv4?: "ipv4"
+        case .ipv6(let address)?: address.interface == nil ? "ipv6" : "ipv6 with zone"
+        default: "unknown"
+        }
+    }
+
+    /// The failure as shown and logged: its classification only.
+    private func enterFailed(_ error: any Error) {
+        let issue = ConnectionIssue(classifying: error)
+        if let auth = error as? AuthFailure, case .hostKey(.changed(_, let presented)) = auth {
+            mismatchedIdentity.record(presented)
+        } else if case .changed(_, let presented)? = error as? HostKeyError {
+            mismatchedIdentity.record(presented)
+        }
+        evidence.set("session.failure", "\(phase.rawValue): \(error)")
+        enter(.failed, issue.code, issue: issue)
     }
 
     // MARK: lifecycle
@@ -298,9 +352,12 @@ actor HPSSSession {
             try await controlLoop()
         } catch {
             if !finished {
-                evidence.set("session.failure", "\(phase.rawValue): \(error)")
-                enter(.failed, "\(phase.rawValue): \(error)")
-                await teardown(releasingInput: false)
+                if error is CancellationError, trustGate.isRevoked {
+                    await disconnect()                  // closed by the person: not a failure
+                } else {
+                    enterFailed(error)
+                    await teardown(releasingInput: false)
+                }
             }
         }
     }
@@ -371,8 +428,7 @@ actor HPSSSession {
 
     private func fail(_ error: Error) async {
         guard !finished else { return }
-        evidence.set("session.failure", "\(phase.rawValue): \(error)")
-        enter(.failed, "\(phase.rawValue): \(error)")
+        enterFailed(error)
         await teardown(releasingInput: false)
     }
 
@@ -394,6 +450,21 @@ actor HPSSSession {
         enter(.idle)
     }
 
+    /// The control connection is cancelled at once, from any context, without
+    /// waiting for this actor (background time ran out): nothing more reaches
+    /// the Mac, release or otherwise.
+    nonisolated func cancelControlImmediately() {
+        channel.cancelImmediately()
+    }
+
+    /// Ends a teardown that could not finish in time, fail closed: a queued
+    /// release is abandoned (never sent over a connection being cut), input
+    /// discarded and writes abandoned; the media and audio cleanup of the
+    /// teardown under way still completes before it reports completion.
+    func forceAbortTeardown() async {
+        await teardown(releasingInput: false)
+    }
+
     private func teardown(releasingInput: Bool = true) async {
         if tearingDown {
             if !releasingInput, !finished {
@@ -408,6 +479,7 @@ actor HPSSSession {
             return
         }
         tearingDown = true
+        trustGate.revoke()
         defer {
             teardownComplete = true
             for waiter in teardownWaiters { waiter.resume() }
@@ -455,16 +527,19 @@ actor HPSSSession {
     // MARK: negotiation
 
     private func negotiate() async throws {
-        enter(.connecting, "\(config.host):\(config.port)")
-        try await channel.open(timeout: .seconds(45))
+        enter(.connecting)
+        try await channel.open(timeout: config.openTimeout)
+        let reached = await channel.remoteHost
+        controlPeer = reached
+        evidence.set("control.path.family", Self.family(reached))
         enter(.rfbHandshake)
         guard let password else { throw SessionFailure.protocolViolation("credentials consumed") }
         var transcript = AuthTranscript()
-        let authenticator = HPSSAuthenticator(channel: channel, host: config.host, trustOnFirstUse: trust)
+        let authenticator = HPSSAuthenticator(channel: channel, trustIdentifier: trustIdentifier)
         enter(.authenticating)
-        let wrapKey: [UInt8]
+        let outcome: HPSSAuthenticator.Outcome
         do {
-            wrapKey = try await authenticator.run(username: config.username, password: password, transcript: &transcript)
+            outcome = try await authenticator.run(username: config.username, password: password, transcript: &transcript)
         } catch {
             recordAuth(transcript, outcome: "\(error)")
             throw error
@@ -477,7 +552,25 @@ actor HPSSSession {
             recordAuth(transcript, outcome: "M2 verified; discarded: session closed during authentication")
             throw CancellationError()
         }
+        // First use: the identity is saved only now, after SecurityResult 0
+        // and M2, while this attempt is still current (no await since the
+        // check above; the gate orders the save against a close).
+        if case .firstUse(let fingerprint) = outcome.hostKey {
+            let trustIdentifier = self.trustIdentifier
+            do {
+                try trustGate.commit { try HostKeyPinStore.pin(host: trustIdentifier, fingerprint: fingerprint) }
+            } catch {
+                recordAuth(transcript, outcome: "M2 verified; identity not saved")
+                throw error
+            }
+        } else if trustGate.isRevoked {
+            // The saved identity matched, but a Close revoked this attempt
+            // before its result was accepted: the late result starts nothing.
+            recordAuth(transcript, outcome: "M2 verified; discarded: session closed during authentication")
+            throw CancellationError()
+        }
         recordAuth(transcript, outcome: "accepted; M2 verified")
+        let wrapKey = outcome.wrapKey
 
         // ClientInit / ServerInit.
         try await channel.send([0xC1])
@@ -560,12 +653,24 @@ actor HPSSSession {
         if let existing = self.transport, let boundPorts, boundPorts == ports {
             transport = existing
         } else {
+            // Media goes to the address the control connection reached, in its
+            // family and zone; without one there is no destination (no fallback).
+            guard let remote = controlPeer else { throw SessionFailure.mediaPathUnavailable }
+            if case .name = remote { throw SessionFailure.mediaPathUnavailable }
             if let existing = self.transport { await onMediaQueue { existing.stop() } }
+            // Stopping the predecessor suspended this negotiation: if teardown
+            // began meanwhile, nothing new is published or bound.
+            guard !tearingDown, !finished else { throw CancellationError() }
             transport = MediaTransport(pipeline: pipeline, evidence: evidence, tiles: MediaOffer.tilesPerFrame, audio: audio)
             self.transport = transport
-            let host = config.host, pipeline = self.pipeline
+            evidence.set("media.path.family", Self.family(remote))
+            let pipeline = self.pipeline
+            // Queued in the same actor turn as the publication: a teardown that
+            // captures this transport queues its stop after this bind, and a
+            // transport that is already stopped refuses the bind and with it
+            // the callbacks below.
             try await onMediaQueueThrowing { [weak self] in
-                try transport.bind(host: host, audioPort: ports.audio, videoPort: ports.video)
+                try transport.bind(remote: remote, audioPort: ports.audio, videoPort: ports.video)
                 transport.onLiveness = { event in Task { await self?.mediaLiveness(event) } }
                 pipeline.onFailure = { reason in Task { await self?.failMedia(reason) } }
             }
@@ -597,10 +702,20 @@ actor HPSSSession {
               Int(geometry.backing.width) == cw, Int(geometry.backing.height) == ch else {
             throw SessionFailure.adaptiveUnavailable("media canvas disagrees with authoritative single-display layout")
         }
-        offeredGeometry = geometry
         let offerID = currentOffer
+        // The answer must confirm the offered stream structure, or name none:
+        // a stream of any other stripe count is not received as the offered one.
+        let video = answerVideo.flatMap { $0.offer == offerID ? $0.value : nil }
+        let answered = video?.tiles.map { "\($0)" } ?? "none"
+        guard MediaOffer.answerConfirms(tiles: video?.tiles) else {
+            evidence.set("media.tiles.offer\(offerID)", "offered \(MediaOffer.tilesPerFrame) answered \(answered) rejected")
+            throw SessionFailure.adaptiveUnavailable(
+                "the Mac answered \(answered) stripe pictures per update to an offer of \(MediaOffer.tilesPerFrame)")
+        }
+        evidence.set("media.tiles.offer\(offerID)", "offered \(MediaOffer.tilesPerFrame) answered \(answered)")
+        offeredGeometry = geometry
         enter(.awaitingRandomAccess, "canvas \(cw)x\(ch)")
-        let ltrp = answerLTRP.flatMap { $0.offer == offerID ? $0.value : nil } ?? .absent("no answer for this offer")
+        let ltrp = video?.ltrp ?? .absent("no answer for this offer")
         await onMediaQueue {
             // The video leg carries HEVC only: MediaTransport drops every other payload type.
             transport.referenceAcknowledgments(answer: ltrp, codec: .hevc, offerID: offerID)
@@ -631,10 +746,10 @@ actor HPSSSession {
                     answered = true
                     if let c = MediaOffer.canvas(inAnswer: mm.body) { answerCanvas = (c.0, c.1) }
                     evidence.set("media.answer", "\(mm.summary) canvas=\(answerCanvas.map { "\($0.0)x\($0.1)" } ?? "absent")")
-                    let ltrp = MediaOffer.videoLTRP(inAnswer: mm.body)       // video blob only, by the answer's lengths
-                    answerLTRP = (currentOffer, ltrp)
+                    let video = MediaOffer.videoAnswer(mm.body)              // video blob only, by the answer's lengths
+                    answerVideo = (currentOffer, video)
                     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
-                    evidence.set("media.answer.ltrp", ltrp.description)
+                    evidence.set("media.answer.ltrp", video.ltrp.description)
                     #endif
                 }
             }
@@ -672,6 +787,10 @@ actor HPSSSession {
     /// a 0x1f message is one indivisible RFB message, so it cannot be chunked.
     static let accessoryBudget = 768 << 10
     nonisolated let accessoryGate = AccessoryGate()
+    /// Revoked by teardown and, synchronously, by the controller's Close.
+    nonisolated let trustGate = TrustCommitGate()
+    /// Set when the Mac presented another identity than the saved one.
+    nonisolated let mismatchedIdentity = PresentedIdentity()
     /// Producers with one accessory message queued or in flight.
     private var accessoryProducers: Set<AccessoryProducer> = []
     /// The accessory write taken from the queue and being sealed or sent: no

@@ -3,8 +3,11 @@
 //
 // The RSA key only encrypts the identity envelope; it
 // has no certificate chain. Vicinia pins SHA-256(DER SubjectPublicKeyInfo)
-// per host in the Keychain on explicit first-use acceptance (TOFU) and refuses
-// any change unless the user explicitly forgets the pin and re-verifies.
+// per endpoint in the Keychain on first use (TOFU, without a prompt), only
+// after the Mac has authenticated the session and proved the shared key (M2);
+// it refuses any change unless the user explicitly forgets the saved identity.
+// The server proof does not cover the RSA key: a first connection made through
+// an active interceptor is not detected.
 
 import Foundation
 import Security
@@ -14,7 +17,8 @@ enum HostKeyError: Error, Equatable, CustomStringConvertible {
     case notRSA2048
     case encryption(String)
     case changed(pinned: String, presented: String)
-    case rejectedByUser
+    /// Another identity was saved for the endpoint while this session authenticated.
+    case conflictAtCommit
     case keychain(OSStatus)
 
     var description: String {
@@ -23,7 +27,7 @@ enum HostKeyError: Error, Equatable, CustomStringConvertible {
         case .notRSA2048: "host identity key is not RSA-2048"
         case .encryption(let w): "RSA encryption failed (\(w))"
         case .changed(let p, let n): "host key CHANGED: pinned \(p.prefix(16))…, presented \(n.prefix(16))…"
-        case .rejectedByUser: "host key not accepted"
+        case .conflictAtCommit: "another host key was saved for this endpoint during authentication"
         case .keychain(let s): "Keychain error \(s)"
         }
     }
@@ -100,7 +104,19 @@ private struct DERReader {
     }
 }
 
-/// Per-host fingerprint pin in the Keychain (this device only).
+/// The Keychain account under which an endpoint's identity is pinned: the
+/// host exactly as stored for the standard port (the key every earlier pin
+/// uses), `[host]:port` otherwise. No case folding, trailing-dot or address
+/// rewriting: another spelling of the same Mac is another identity, never a
+/// merge, and an existing pin keeps its key.
+enum HostTrust {
+    static func identifier(for endpoint: ConnectionEndpoint) -> String {
+        endpoint.port == ConnectionEndpoint.defaultPort ? endpoint.host : "[\(endpoint.host)]:\(endpoint.port)"
+    }
+}
+
+/// Per-endpoint fingerprint pin in the Keychain (this device only). `host`
+/// is the trust identifier (`HostTrust.identifier`).
 enum HostKeyPinStore {
     private static let service = "it.danielebufarini.vicinia.host-rsa-pin"
 
@@ -114,15 +130,21 @@ enum HostKeyPinStore {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Insert only, never an overwrite. When a pin appeared meanwhile it is
+    /// read back: the same fingerprint is success, another one is
+    /// `.conflictAtCommit`; every other outcome fails closed.
     static func pin(host: String, fingerprint: String) throws {
         let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
                                      kSecAttrAccount: host, kSecValueData: Data(fingerprint.utf8),
                                      kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         let st = SecItemAdd(item as CFDictionary, nil)
-        guard st == errSecSuccess else { throw HostKeyError.keychain(st) }
+        if st == errSecSuccess { return }
+        guard st == errSecDuplicateItem else { throw HostKeyError.keychain(st) }
+        guard let existing = try pinned(host: host) else { throw HostKeyError.keychain(st) }
+        guard Crypto.constantTimeEqual(Array(existing.utf8), Array(fingerprint.utf8)) else { throw HostKeyError.conflictAtCommit }
     }
 
-    /// Explicit user action only ("Forget host key"); never automatic.
+    /// Explicit user action only; never automatic.
     static func forget(host: String) throws {
         let q: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: host]
         let st = SecItemDelete(q as CFDictionary)

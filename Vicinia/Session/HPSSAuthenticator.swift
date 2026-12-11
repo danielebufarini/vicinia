@@ -5,12 +5,14 @@
 // 650 B), SRP challenge, c2s2 (1076 B), final proof. Server envelopes use
 // the framing observed on the macOS 27.2.1 host — u32 total | u32 step |
 // u16 x | u32 payload_len, with x = payload_len + 4 — exact length checks,
-// RSA pin/TOFU, mandatory M2.
+// RSA pin check before the account is sent, mandatory M2. A first-use key is
+// reported, never saved here: the session saves it once authenticated.
 
 import Foundation
 
 enum AuthFailure: Error, Equatable, CustomStringConvertible {
     case typeNotOffered([UInt8])
+    case unsupportedVersion
     case protocolViolation(String)
     case rejected(String)
     case invalidServerProof
@@ -20,6 +22,7 @@ enum AuthFailure: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .typeNotOffered(let t): "host does not offer security type 33 (offered \(t)); no downgrade"
+        case .unsupportedVersion: "host speaks another RFB version"
         case .protocolViolation(let w): "authentication protocol violation: \(w)"
         case .rejected(let detail): "host rejected the credentials (\(detail))"
         case .invalidServerProof: "server proof M2 INVALID; session refused"
@@ -43,18 +46,31 @@ struct AuthTranscript: Sendable {
     var rejectionWire = ""
 }
 
+/// How the presented host key relates to the endpoint's saved identity.
+enum HostKeyCheck: Equatable, Sendable {
+    case matchesPin
+    /// None is saved yet; this key may be saved once the session authenticated.
+    case firstUse(fingerprint: String)
+}
+
 struct HPSSAuthenticator {
     let channel: ControlChannel
-    let host: String
-    /// Asks the user to accept a not-yet-pinned host key (TOFU). Must not auto-accept.
-    let trustOnFirstUse: @Sendable (_ host: String, _ fingerprint: String) async -> Bool
+    /// The Keychain account of the endpoint's identity (`HostTrust.identifier`).
+    let trustIdentifier: String
     static let step: Duration = .seconds(15)
 
-    /// Runs the version exchange and type-33 authentication. Returns the
-    /// initial record-layer wrap key SHA-256(K)[0..<16] after M2 verification.
-    func run(username: String, password: SecretBytes, transcript: inout AuthTranscript) async throws -> [UInt8] {
+    struct Outcome: Sendable {
+        /// The initial record-layer wrap key SHA-256(K)[0..<16].
+        let wrapKey: [UInt8]
+        let hostKey: HostKeyCheck
+    }
+
+    /// Runs the version exchange and type-33 authentication; returns after M2
+    /// verification. A key other than the saved one fails before the account
+    /// is sent.
+    func run(username: String, password: SecretBytes, transcript: inout AuthTranscript) async throws -> Outcome {
         let banner = try await channel.read(12, timeout: Self.step, "RFB banner")
-        guard banner == RFB.version else { throw AuthFailure.protocolViolation("banner \(String(decoding: banner, as: UTF8.self))") }
+        guard banner == RFB.version else { throw AuthFailure.unsupportedVersion }
         try await channel.send(RFB.version)
         let n = Int(try await channel.read(1, timeout: Self.step, "security type count")[0])
         guard n > 0 else { throw AuthFailure.protocolViolation("no security types") }
@@ -72,7 +88,8 @@ struct HPSSAuthenticator {
         let identity: HostIdentity
         do { identity = try HostIdentity(spkiDER: try kr.take(derLength)) } catch let e as HostKeyError { throw AuthFailure.hostKey(e) }
         transcript.hostKeyFingerprint = identity.fingerprint
-        transcript.pinStatus = try await checkPin(identity.fingerprint)
+        let hostKey = try checkPin(identity.fingerprint)
+        transcript.pinStatus = hostKey == .matchesPin ? "matches Keychain pin" : "first use; saved only after authentication"
 
         // c2s1: RSA-encrypted identity envelope in the "modulus" slot.
         let user = Array(username.utf8)
@@ -135,21 +152,18 @@ struct HPSSAuthenticator {
         }
         guard Crypto.constantTimeEqual(m2, proof.expectedM2) else { throw AuthFailure.invalidServerProof }
         transcript.m2Verified = true
-        return proof.sessionKey
+        return Outcome(wrapKey: proof.sessionKey, hostKey: hostKey)
     }
 
-    private func checkPin(_ fingerprint: String) async throws -> String {
+    /// Never writes: an unreadable pin store fails closed.
+    private func checkPin(_ fingerprint: String) throws -> HostKeyCheck {
         let pinned: String?
-        do { pinned = try HostKeyPinStore.pinned(host: host) } catch let e as HostKeyError { throw AuthFailure.hostKey(e) }
-        if let pinned {
-            guard Crypto.constantTimeEqual(Array(pinned.utf8), Array(fingerprint.utf8)) else {
-                throw AuthFailure.hostKey(.changed(pinned: pinned, presented: fingerprint))
-            }
-            return "matches Keychain pin"
+        do { pinned = try HostKeyPinStore.pinned(host: trustIdentifier) } catch let e as HostKeyError { throw AuthFailure.hostKey(e) }
+        guard let pinned else { return .firstUse(fingerprint: fingerprint) }
+        guard Crypto.constantTimeEqual(Array(pinned.utf8), Array(fingerprint.utf8)) else {
+            throw AuthFailure.hostKey(.changed(pinned: pinned, presented: fingerprint))
         }
-        guard await trustOnFirstUse(host, fingerprint) else { throw AuthFailure.hostKey(.rejectedByUser) }
-        do { try HostKeyPinStore.pin(host: host, fingerprint: fingerprint) } catch let e as HostKeyError { throw AuthFailure.hostKey(e) }
-        return "pinned on explicit first-use acceptance (TOFU)"
+        return .matchesPin
     }
 
     private func readLengthPrefixed(max: Int, _ what: String) async throws -> [UInt8] {

@@ -17,6 +17,8 @@ struct RTPPacket {
     let sequence: UInt16
     let timestamp: UInt32
     let ssrc: UInt32
+    /// A slice of the packet it was parsed from: it shares those bytes and
+    /// keeps their indices.
     let payload: Data
 
     /// Parses a plaintext RTP packet (RFC 3550): CSRCs, extension and padding.
@@ -43,7 +45,7 @@ struct RTPPacket {
         sequence = UInt16(d[b + 2]) << 8 | UInt16(d[b + 3])
         timestamp = d[b + 4 ..< b + 8].reduce(0) { $0 << 8 | UInt32($1) }
         ssrc = d[b + 8 ..< b + 12].reduce(0) { $0 << 8 | UInt32($1) }
-        payload = d.subdata(in: b + header ..< b + end)
+        payload = d[b + header ..< b + end]
     }
 }
 
@@ -151,6 +153,23 @@ final class HEVCAssembler {
         var bytes = 0
         var firstArrival: UInt64
         var markerArrival: UInt64?
+        /// Every packet so far directly followed its predecessor: `packets` is
+        /// already in sequence order, without a gap.
+        var inOrder = true
+
+        /// False for a sequence number the group already holds. A packet that
+        /// continues an in-order group cannot be one: a group is bounded far
+        /// below the sequence space.
+        mutating func add(_ p: RTPPacket, now: UInt64) -> Bool {
+            if let last = packets.last, !(inOrder && p.sequence == last.seq &+ 1) {
+                guard !packets.contains(where: { $0.seq == p.sequence }) else { return false }
+                inOrder = false
+            }
+            packets.append((p.sequence, p.marker, p.payload))
+            bytes += p.payload.count
+            if p.marker, markerArrival == nil { markerArrival = now }
+            return true
+        }
     }
 
     let limits: Limits
@@ -176,8 +195,17 @@ final class HEVCAssembler {
     }
 
     func ingest(_ packetBytes: Data, arrivalNanos now: UInt64) -> [AssemblerOutput] {
+        guard let p = try? RTPPacket(packetBytes) else {
+            counters.packets += 1
+            counters.malformed += 1
+            return []
+        }
+        return ingest(p, arrivalNanos: now)
+    }
+
+    /// A packet that is already parsed (the live path parses each datagram once).
+    func ingest(_ p: RTPPacket, arrivalNanos now: UInt64) -> [AssemblerOutput] {
         counters.packets += 1
-        guard let p = try? RTPPacket(packetBytes) else { counters.malformed += 1; return [] }
         guard p.payloadType == payloadType else { counters.foreignPayloadType += 1; return [] }
         guard stripeForSSRC(p.ssrc) != nil else { counters.unknownSSRC += 1; return [] }
         let key = Key(ssrc: p.ssrc, timestamp: p.timestamp)
@@ -190,16 +218,10 @@ final class HEVCAssembler {
             groups[key] = Group(firstArrival: now)
             order.append(key)
         }
-        var g = groups[key]!
-        if g.packets.contains(where: { $0.seq == p.sequence }) {
-            counters.duplicates += 1
-        } else {
-            g.packets.append((p.sequence, p.marker, p.payload))
-            g.bytes += p.payload.count
-            if p.marker, g.markerArrival == nil { g.markerArrival = now }
-        }
-        groups[key] = g
-        if g.packets.count > limits.maxPacketsPerAU || g.bytes > limits.maxBytesPerAU {
+        // In place: a group copied out of the dictionary would copy its whole
+        // packet array on the append.
+        if !groups[key]!.add(p, now: now) { counters.duplicates += 1 }
+        if let g = groups[key], g.packets.count > limits.maxPacketsPerAU || g.bytes > limits.maxBytesPerAU {
             out.append(drop(key, reason: "AU exceeds bounds"))
             return out
         }
@@ -212,6 +234,24 @@ final class HEVCAssembler {
 
     /// True while some stripe picture with this RTP timestamp is still being received.
     func isAssembling(timestamp: UInt32) -> Bool { order.contains { $0.timestamp == timestamp } }
+
+    /// The earliest time at which `poll` drops (or completes) a waiting group;
+    /// nil when no group is waiting.
+    var nextDeadline: UInt64? {
+        var earliest: UInt64?
+        for key in order {
+            guard let g = groups[key] else { continue }
+            var deadline: UInt64
+            if let marker = g.markerArrival {
+                deadline = marker &+ limits.gapWaitNanos
+            } else {
+                deadline = g.firstArrival &+ limits.markerTimeoutNanos
+                if newerCompleted(than: key) { deadline = min(deadline, g.firstArrival &+ limits.gapWaitNanos) }
+            }
+            earliest = min(earliest ?? deadline, deadline)
+        }
+        return earliest
+    }
 
     func reset() {
         groups.removeAll(); order.removeAll(); lastMarker.removeAll()
@@ -226,8 +266,13 @@ final class HEVCAssembler {
         while i < order.count {
             let key = order[i]
             guard let g = groups[key] else { order.remove(at: i); continue }
-            let sorted = Self.sortedBySequence(g.packets)
-            let gapFree = zip(sorted, sorted.dropFirst()).allSatisfy { $1.seq &- $0.seq == 1 }
+            let waited = now &- (g.markerArrival ?? g.firstArrival) >= limits.gapWaitNanos
+            let expired = g.markerArrival == nil && now &- g.firstArrival >= limits.markerTimeoutNanos
+            // Without its marker a group cannot complete, and before a wait has
+            // run out it cannot be dropped: its packets need no examination.
+            guard g.markerArrival != nil || waited || expired else { i += 1; continue }
+            let sorted = g.inOrder ? g.packets : Self.sortedBySequence(g.packets)
+            let gapFree = g.inOrder || zip(sorted, sorted.dropFirst()).allSatisfy { $1.seq &- $0.seq == 1 }
             let anchored = lastMarker[key.ssrc].map { sorted.first!.seq == $0 &+ 1 } ?? true
             let markerLast = sorted.last?.marker == true
             // The first packet must begin a NAL (not an FU continuation);
@@ -240,24 +285,31 @@ final class HEVCAssembler {
                 i = 0                       // a completed AU may unblock earlier logic
                 continue
             }
-            let waitingSince = g.markerArrival ?? g.firstArrival
-            let newerCompleted = order.contains { other in
-                other.ssrc == key.ssrc && other != key && groups[other]?.markerArrival != nil
-                    && Self.timestampNewer(other.timestamp, than: key.timestamp)
-            }
-            if now &- waitingSince >= limits.gapWaitNanos && (g.markerArrival != nil || newerCompleted) {
+            // A drop moves the sequence anchor of its source, which may complete
+            // a group listed earlier: like a completion, it restarts the scan.
+            if waited && (g.markerArrival != nil || newerCompleted(than: key)) {
                 if let m = sorted.last(where: { $0.marker }) { lastMarker[key.ssrc] = m.seq }
                 out.append(drop(key, reason: gapFree ? "AU start missing" : "sequence gap"))
+                i = 0
                 continue
             }
-            if g.markerArrival == nil, now &- g.firstArrival >= limits.markerTimeoutNanos {
+            if expired {
                 lastMarker[key.ssrc] = nil          // hole of unknown extent: next AU self-anchors
                 out.append(drop(key, reason: "RTP marker timeout"))
+                i = 0
                 continue
             }
             i += 1
         }
         return out
+    }
+
+    /// A newer picture of the same source already has its marker.
+    private func newerCompleted(than key: Key) -> Bool {
+        order.contains { other in
+            other.ssrc == key.ssrc && other != key && groups[other]?.markerArrival != nil
+                && Self.timestampNewer(other.timestamp, than: key.timestamp)
+        }
     }
 
     private func complete(_ key: Key, _ sorted: [(seq: UInt16, marker: Bool, payload: Data)],
@@ -313,7 +365,7 @@ final class HEVCAssembler {
         var out: [Data] = []
         var donl: UInt16?
         var fu: Data?
-        for pay in payloads {
+        for (index, pay) in payloads.enumerated() {
             let b = pay.startIndex
             guard pay.count >= 2 else { return nil }
             let type = HEVCNAL.type(pay[b])
@@ -337,12 +389,20 @@ final class HEVCAssembler {
                 donl = donl ?? (UInt16(pay[b + 3]) << 8 | UInt16(pay[b + 4]))
                 if start {
                     guard fu == nil else { return nil }
-                    var nal = Data([(pay[b] & 0x81) | ((fuHeader & 0x3F) << 1), pay[b + 1]])
-                    nal.append(pay.subdata(in: b + 5 ..< b + pay.count))
+                    // One allocation for the whole NAL unit: its fragments run to
+                    // the first one that carries the end bit.
+                    var size = 2
+                    for fragment in payloads[index...] {
+                        size += max(fragment.count - 5, 0)
+                        if fragment.count > 2, fragment[fragment.startIndex + 2] & 0x40 != 0 { break }
+                    }
+                    var nal = Data(capacity: size)
+                    nal.append(contentsOf: [(pay[b] & 0x81) | ((fuHeader & 0x3F) << 1), pay[b + 1]])
+                    nal.append(pay[(b + 5)...])
                     fu = nal
                 } else {
                     guard fu != nil else { return nil }
-                    fu!.append(pay.subdata(in: b + 5 ..< b + pay.count))
+                    fu!.append(pay[(b + 5)...])
                 }
                 if end {
                     out.append(fu!)
@@ -351,8 +411,9 @@ final class HEVCAssembler {
             default:                            // single NAL: hdr(2) DONL(2) body
                 guard fu == nil, pay.count > 4 else { return nil }
                 donl = donl ?? (UInt16(pay[b + 2]) << 8 | UInt16(pay[b + 3]))
-                var nal = pay.subdata(in: b ..< b + 2)
-                nal.append(pay.subdata(in: b + 4 ..< b + pay.count))
+                var nal = Data(capacity: pay.count - 2)
+                nal.append(pay[b ..< b + 2])
+                nal.append(pay[(b + 4)...])
                 out.append(nal)
             }
         }
@@ -389,6 +450,8 @@ struct DecodeOrderBuffer {
 
     var heldCount: Int { held.count }
     func holds(timestamp: UInt32) -> Bool { held.values.contains { $0.rtpTimestamp == timestamp } }
+    /// When `poll` gives up the wait for a missing DONL; nil when none is awaited.
+    var nextDeadline: UInt64? { next == nil ? nil : blockedSince.map { $0 &+ gapWaitNanos } }
 
     mutating func reset() {
         next = nil

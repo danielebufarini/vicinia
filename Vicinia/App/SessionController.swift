@@ -10,7 +10,7 @@ import QuartzCore
 import UIKit
 
 struct LiveRequest: Sendable {
-    let host: String
+    let endpoint: ConnectionEndpoint
     let username: String
     let password: SecretBytes
     /// The saved profile this connection belongs to (nil: a transient identity).
@@ -18,6 +18,49 @@ struct LiveRequest: Sendable {
     /// The single-session claim taken where the request was made.
     /// nil: the controller claims at start (tests and local tools).
     var claim: LiveSessionSlot.Claim? = nil
+    /// Told how the session view was left, once it has been dismissed.
+    var onExit: (@MainActor @Sendable (SessionExit) -> Void)? = nil
+    /// The saved password this request carries, if it was read from the Keychain.
+    var savedCredential: SavedCredentialUse? = nil
+    /// The reconnection run this request is an attempt of.
+    var retryRun: RetryRun? = nil
+    /// Starts one reconnection attempt in the window that asked for this
+    /// session (nil: it is never reconnected automatically).
+    var reconnect: (@MainActor @Sendable (RetryRun) -> Void)? = nil
+    /// The password the person asked to save, stored only after this
+    /// session's first desktop (never used to sign in).
+    var pendingSave: PendingCredentialSave? = nil
+}
+
+/// A saved password handed to one session: told once whether the Mac
+/// accepted it, refused it, or never answered (the attempt ended first).
+struct SavedCredentialUse: Sendable {
+    enum Resolution: Equatable, Sendable { case accepted, rejected, unanswered }
+    let resolve: @MainActor @Sendable (Resolution) -> Void
+}
+
+/// Bounded background execution time for a teardown begun in the background.
+struct BackgroundTime {
+    /// Begins it; `expired` runs on the main actor if the system ends it first.
+    var begin: @MainActor (_ expired: @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+    var end: @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    @MainActor static let system = BackgroundTime(
+        begin: { expired in
+            UIApplication.shared.beginBackgroundTask(withName: "Vicinia session teardown") {
+                MainActor.assumeIsolated { expired() }
+            }
+        },
+        end: { UIApplication.shared.endBackgroundTask($0) })
+}
+
+/// How a live session view was left, for the window that asked for it.
+enum SessionExit: Equatable, Sendable {
+    /// Closed or cancelled; `issue`: why the session had failed, if it had.
+    case closed(ConnectionIssue?)
+    /// Review the Mac identity that did not match the one saved for
+    /// `endpoint`; `presented`: the fingerprint the Mac presented, when known.
+    case reviewIdentity(ConnectionEndpoint, presented: String?)
 }
 
 struct SessionSource: Identifiable, Hashable {
@@ -27,12 +70,6 @@ struct SessionSource: Identifiable, Hashable {
 
     static func == (a: SessionSource, b: SessionSource) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
-}
-
-struct TrustPrompt: Identifiable {
-    let id = UUID()
-    let host: String
-    let fingerprint: String
 }
 
 enum DeviceInfo {
@@ -79,7 +116,8 @@ final class SessionController {
     private(set) var phase: SessionPhase = .idle
     /// True once a live session was started (the end-of-session box applies only then).
     private(set) var wasLive = false
-    private var hasPresentedDesktop = false
+    /// The first desktop of this session was presented (Cancel is offered until then).
+    private(set) var hasPresentedDesktop = false
 
     var connectionProgress: String? {
         switch phase {
@@ -100,11 +138,19 @@ final class SessionController {
     var terminalTitle: String? {
         switch phase {
         case .failed: "Session failed"
-        case .disconnecting: "Session ended"
-        case .idle where wasLive: "Session ended"
+        case .disconnecting where wasLive, .idle where wasLive: resumePending ? "Session paused" : "Session ended"
         default: nil
         }
     }
+
+    /// Closed, suspended, or ended by itself: nothing more starts in this controller.
+    var hasEnded: Bool { stopped || terminalTitle != nil }
+
+    /// This session ended in the background and reconnects when its window
+    /// is in use again (the intent it left is still pending).
+    var resumePending: Bool { resumeIntentID != nil && slot.resumeIntent?.id == resumeIntentID }
+    /// The intent to reconnect this session left when it ended in the background.
+    private(set) var resumeIntentID: UUID?
     private(set) var profile: DisplayProfile = .retina
     /// Seconds without any media from the Mac while streaming (nil: flowing).
     private(set) var mediaStalledSeconds: Double?
@@ -146,6 +192,8 @@ final class SessionController {
     @ObservationIgnored private var profileBinding: ProfileBinding?
     /// The session's preference snapshot; saved explicitly for its own profile only.
     @ObservationIgnored private(set) var preferences = ProfilePreferences()
+    /// The global defaults when the session started; `preferences` wins where set.
+    @ObservationIgnored private var defaultPreferences = ProfilePreferences()
     @ObservationIgnored private(set) var sceneState = SceneState()
     /// The owning scene's background or the device lock revoked ordinary
     /// input, until the scene is active again. Distinct from `inputReady`,
@@ -188,6 +236,10 @@ final class SessionController {
     @ObservationIgnored private let evidenceOverride: EvidenceLog?
     @ObservationIgnored private let makeAudio: @MainActor (Bool) -> AudioPipeline
     @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
+    @ObservationIgnored private let previews: MacPreviewStore
+    /// The desktop as a still picture (tests replace the renderer's).
+    @ObservationIgnored private let still: (@MainActor () async -> CGImage?)?
+    @ObservationIgnored private var capturingPreview = false
     @ObservationIgnored private var inputRecovery: (id: UUID, session: HPSSSession, epoch: UInt64)?
     @ObservationIgnored private var cursor = CGPoint.zero
     @ObservationIgnored private var cursorInitialized = false
@@ -209,11 +261,18 @@ final class SessionController {
 
     /// Tests may inject the existing control channel and an audio pipeline
     /// with a test output; production keeps its default endpoint and device output.
+
     init(channel: ControlChannel? = nil, evidence: EvidenceLog? = nil, toolbar: SessionToolbar = SessionToolbar(),
          protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
          makeAudio: @escaping @MainActor (Bool) -> AudioPipeline = { AudioPipeline(enabled: $0) },
-         pasteboard: (any LocalPasteboard)? = nil, slot: LiveSessionSlot? = nil) {
+         pasteboard: (any LocalPasteboard)? = nil, slot: LiveSessionSlot? = nil,
+         backgroundTime: BackgroundTime = .system, retryClock: RetryRun.Clock = .continuous,
+         previews: MacPreviewStore? = nil, still: (@MainActor () async -> CGImage?)? = nil) {
         self.channel = channel
+        self.previews = previews ?? .shared
+        self.still = still
+        self.backgroundTime = backgroundTime
+        self.retryClock = retryClock
         self.evidenceOverride = evidence
         self.toolbar = toolbar
         self.makeAudio = makeAudio
@@ -384,8 +443,10 @@ final class SessionController {
         renderer?.moveCursor(to: cursor)
         #endif
     }
-    var trustPrompt: TrustPrompt?
-    @ObservationIgnored private var trustContinuation: CheckedContinuation<Bool, Never>?
+    /// Why the session could not be made or ended (nil: closed normally or still running).
+    private(set) var issue: ConnectionIssue?
+    /// The identity the Mac presented when it did not match the saved one (for its review only).
+    var mismatchedIdentity: String? { session?.mismatchedIdentity.fingerprint }
     @ObservationIgnored private(set) var session: HPSSSession?
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     @ObservationIgnored private var streamingSince: Date?
@@ -402,8 +463,23 @@ final class SessionController {
 
     @ObservationIgnored private var geometry: ViewportGeometry?
     @ObservationIgnored private var timer: Timer?
-    /// Set once by `stop()` (view closed/disconnected): nothing may start afterwards.
+    /// Set once by `stop()` (view closed/disconnected) or by
+    /// `suspendForBackground()`: nothing may start afterwards.
     @ObservationIgnored private var stopped = false
+    /// The live request this controller started with (its password is wiped
+    /// here if the session never took it).
+    @ObservationIgnored private var liveRequest: LiveRequest?
+    /// The saved password in use, until the Mac's answer (or its absence) is known.
+    @ObservationIgnored private var savedCredentialUse: SavedCredentialUse?
+    /// Wiped the moment anything that admitted it ends, else stored at the first desktop.
+    @ObservationIgnored private var pendingSave: PendingCredentialSave?
+    /// What became of the password the person asked to save.
+    @ObservationIgnored private(set) var passwordSave: PendingCredentialSave.Outcome?
+    @ObservationIgnored private let backgroundTime: BackgroundTime
+    @ObservationIgnored private let retryClock: RetryRun.Clock
+    /// The reconnection run this session is an attempt of, or that its loss
+    /// started; shown while it is under way or gave up.
+    private(set) var retryRun: RetryRun?
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
 
@@ -493,8 +569,24 @@ final class SessionController {
     }
 
     func start(_ source: SessionSource, window: UIWindow?) {
-        guard !stopped, phase != .failed else {         // closed before deferred start, or renderer unavailable
-            if let reserved = source.live?.claim { slot.finish(reserved) } // reserved for a session that never starts
+        // Closed before the deferred start, renderer unavailable, or the
+        // reconnection this is an attempt of ended or gave up meanwhile.
+        let pursued = source.live?.retryRun?.isActive ?? true
+        guard !stopped, phase != .failed, pursued else {
+            if let live = source.live {                 // reserved for a session that never starts
+                live.password.wipe()
+                live.pendingSave?.wipe()
+                live.savedCredential?.resolve(.unanswered)
+                if let reserved = live.claim { slot.finish(reserved) }
+                if !pursued {
+                    // Shown as ended, or as given up with Try Again.
+                    wasLive = true
+                    liveRequest = live
+                    retryRun = live.retryRun
+                } else {
+                    live.retryRun?.end()
+                }
+            }
             return
         }
         if let live = source.live {
@@ -502,16 +594,33 @@ final class SessionController {
             // effect: the request's own claim must still be the live one.
             let claim = if let reserved = live.claim { slot.holds(reserved) ? reserved : nil } else { slot.claim() }
             guard let claim else {
+                // Another session holds it: nothing of this request starts or is kept.
+                live.password.wipe()
+                live.pendingSave?.wipe()
+                live.savedCredential?.resolve(.unanswered)
+                live.retryRun?.end()
                 wasLive = true
-                phaseChanged(.failed, String(localized: "Another Mac session is open in another window. Close it there before connecting here."))
+                phaseChanged(.failed, issue: .sessionBusy(.otherWindow))
                 return
             }
             liveClaim = claim
+            liveRequest = live
+            savedCredentialUse = live.savedCredential
+            retryRun = live.retryRun
+            retryRun?.attach(self)
+            if let save = live.pendingSave {
+                pendingSave = save
+                // An edit or removal of the Mac, or a change of its saved password, wipes it at once.
+                slot.onProfileChange(of: claim, profile: save.binding.profileID) { [weak self] in self?.wipePendingSave() }
+            }
+            // The identity this session may save stays owned by it until its
+            // teardown has completed (usually bound when the claim was taken).
+            slot.bind(trust: HostTrust.identifier(for: live.endpoint), to: claim)
         }
         UIApplication.shared.isIdleTimerDisabled = true
         holdsIdleTimer = true
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
-        let log = evidenceOverride ?? EvidenceLog(name: source.live.map { "live-\($0.host)" }
+        let log = evidenceOverride ?? EvidenceLog(name: source.live.map { "live-\($0.endpoint.host)" }
                               ?? source.clipURL?.deletingPathExtension().lastPathComponent ?? "viewport")
         if let previous = evidence { log.set(previous.snapshotForMerge()) }
         evidence = log
@@ -540,7 +649,7 @@ final class SessionController {
         ]
         for (name, signal) in protected {
             lifecycleObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sceneSignal(signal) }
+                MainActor.assumeIsolated { self?.sceneObserved(signal) }
             })
         }
         if !protectedDataAvailable() { sceneState.apply(.protectedDataWillBecomeUnavailable) }
@@ -559,44 +668,123 @@ final class SessionController {
         let rule = UserDefaults.standard.string(forKey: "stripe-rule").flatMap(StripeLayout.Rule.init(rawValue:))
         let loop = UserDefaults.standard.object(forKey: "loop") == nil || UserDefaults.standard.bool(forKey: "loop")
         let mailbox = self.mailbox
-        Task.detached(priority: .userInitiated) {
+        // Owned like a live start-up: ending the session cancels the load, and
+        // a load that finishes after the end leaves no trace of itself.
+        startTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let clip = try HPSSClip.load(url)
+                guard !Task.isCancelled else { return }
                 let pipeline = MediaPipeline(ssrcToStripe: clip.ssrcToStripe,
                                              canvas: clip.canvas, ruleOverride: rule,
                                              mailbox: mailbox, evidence: log)
-                log.set([
-                    "clip.name": clip.name, "clip.bytes": "\(clip.byteCount)",
-                    "clip.packets": "\(clip.packets.count)",
-                    "clip.durationSeconds": String(format: "%.2f", clip.durationSeconds),
-                    "clip.meta": clip.meta, "clip.ssrcToStripe": "\(clip.ssrcToStripe.sorted { $0.value < $1.value })",
-                    "clip.canvas": clip.canvas.map { "\($0.width)x\($0.height)" } ?? "absent",
-                    "clip.declaredStripes": clip.declaredStripes.map(String.init) ?? "absent",
-                    "clip.events": "\(clip.events.count)",
-                    "clip.stripeRuleOverride": rule?.rawValue ?? "none",
-                ])
                 let replayer = ClipReplayer(clip: clip, pipeline: pipeline, loop: loop)
                 await MainActor.run {
-                    guard !self.stopped else { return }
+                    guard let self, !self.stopped else { return }
+                    log.set([
+                        "clip.name": clip.name, "clip.bytes": "\(clip.byteCount)",
+                        "clip.packets": "\(clip.packets.count)",
+                        "clip.durationSeconds": String(format: "%.2f", clip.durationSeconds),
+                        "clip.meta": clip.meta, "clip.ssrcToStripe": "\(clip.ssrcToStripe.sorted { $0.value < $1.value })",
+                        "clip.canvas": clip.canvas.map { "\($0.width)x\($0.height)" } ?? "absent",
+                        "clip.declaredStripes": clip.declaredStripes.map(String.init) ?? "absent",
+                        "clip.events": "\(clip.events.count)",
+                        "clip.stripeRuleOverride": rule?.rawValue ?? "none",
+                    ])
                     self.pipeline = pipeline
                     self.replayer = replayer
                     self.status = "replaying \(clip.name) (\(String(format: "%.1f", clip.durationSeconds)) s, loop \(loop))"
                     replayer.start()
                 }
             } catch {
-                log.set("clip.loadError", "\(error)")
-                await MainActor.run { self.status = "clip error: \(error)" }
+                await MainActor.run {
+                    guard let self, !self.stopped else { return }
+                    log.set("clip.loadError", "\(error)")
+                    self.status = "clip error: \(error)"
+                }
             }
         }
         #endif
     }
 
+    /// Close or Cancel. An intent to reconnect this session left is revoked
+    /// first, before anything else.
     func stop() {
+        if let resumeIntentID { slot.revokeResume(resumeIntentID) }
+        retryRun?.end()
         guard !stopped else { return }
+        acquirePreview(refreshing: true)                // the desktop as it is left, taken before the teardown
+        end(.voluntaryClose, backgroundTask: nil)
+    }
+
+    /// The owning scene went to the true background, or the device locked.
+    /// After the first desktop the session ends now, in order: bounded
+    /// background time begins, one memory-only intent to reconnect this
+    /// profile in this scene is recorded (for a saved Mac), the attempt and every feature are
+    /// revoked, input admission closes, and the orderly disconnect (with the
+    /// trusted input release) runs. If that time runs out first, the control
+    /// connection is cut at once and the teardown is aborted fail closed; the
+    /// single session stays owned until the teardown has really completed.
+    /// Before the first desktop the attempt is cancelled like Cancel, with no
+    /// intent. Idempotent.
+    func suspendForBackground() {
+        guard !stopped, let live = liveRequest, liveClaim != nil else { return }
+        if let run = retryRun, run.isActive {
+            // A reconnection under way ends now; it starts afresh on return.
+            resumeIntentID = run.interrupt()
+            if ![.idle, .disconnecting, .failed].contains(phase) { end(.background, backgroundTask: nil) }
+            return
+        }
+        guard hasPresentedDesktop, ![.idle, .disconnecting, .failed].contains(phase) else {
+            if resumeIntentID == nil { stop() }
+            return
+        }
+        let task = BackgroundTask(backgroundTime)
+        if live.profile?.isSaved == true, let profileID = live.profile?.profileID {
+            let intent = LiveSessionSlot.ResumeIntent(
+                scene: windowScene?.session.persistentIdentifier, profileID: profileID, endpoint: live.endpoint,
+                account: live.username, identity: .current(for: live.endpoint))
+            slot.recordResume(intent)
+            resumeIntentID = intent.id
+        }
+        end(.background, backgroundTask: task)
+    }
+
+    /// A scene or protected-data notification for this session, as observed
+    /// (`sceneSignal` alone only classifies): the true background or the
+    /// device lock then ends the session through `suspendForBackground()`.
+    func sceneObserved(_ signal: SceneSignal) {
+        if signal == .willDeactivate { acquirePreview(refreshing: true) }   // leaving: while the scene is still in front
+        sceneSignal(signal)
+        if sceneState.activity == .background || sceneState.activity == .locked { suspendForBackground() }
+    }
+
+    /// Background execution time for one teardown, ended exactly once.
+    @MainActor private final class BackgroundTask {
+        private let time: BackgroundTime
+        private var id = UIBackgroundTaskIdentifier.invalid
+        init(_ time: BackgroundTime) { self.time = time }
+        func begin(expired: @escaping @MainActor @Sendable () -> Void) { id = time.begin(expired) }
+        func end() {
+            guard id != .invalid else { return }
+            time.end(id)
+            id = .invalid
+        }
+    }
+
+    private func end(_ reason: RevocationReason, backgroundTask: BackgroundTask?) {
         stopped = true
-        // Feature effects end before anything else; the input release and the
-        // teardown below are unchanged.
-        lifetime?.end(.voluntaryClose)
+        // The connection attempt is revoked first, before anything else ends and
+        // before the session hears of the close: from here on no identity is
+        // saved and no late sign-in result lets the session continue.
+        session?.trustGate.revoke()
+        // A saved password not yet answered for is not a rejection.
+        savedCredentialUse?.resolve(.unanswered)
+        savedCredentialUse = nil
+        wipePendingSave()
+        if !liveSessionCreated { liveRequest?.password.wipe() }  // never handed to a session
+        // Feature effects end next; the input release and the teardown below
+        // are unchanged.
+        lifetime?.end(reason)
         clipboardSendShown = false
         filePickerShown = false
         transfersShown = false
@@ -616,7 +804,6 @@ final class SessionController {
         lifecycleObservers = []
         removeSceneObservers()
         renderer?.stop()
-        resolveTrust(false)
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         let flush = evidenceFlush()
         #endif
@@ -624,9 +811,18 @@ final class SessionController {
         if let claim { slot.beginTeardown(claim) }
         if let session {
             self.session = nil
+            backgroundTask?.begin { [weak backgroundTask] in
+                // Out of time: fail closed now, without a release over a
+                // connection being cut. The single session stays owned: the
+                // teardown's media and audio cleanup has not completed.
+                session.cancelControlImmediately()
+                Task { await session.forceAbortTeardown() }
+                backgroundTask?.end()
+            }
             Task {
                 await session.disconnect()
                 if let claim { slot.finish(claim) }   // teardown complete: a successor may bind media
+                backgroundTask?.end()
                 #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
                 flush()
                 #endif
@@ -699,6 +895,12 @@ final class SessionController {
     }
 
     private func startLive(_ request: LiveRequest) {
+        // The Mac's own pointer and display choices, else the global defaults,
+        // else the features' defaults. Changed during the session, they stay
+        // session-only.
+        let chosen = (request.profile?.preferences ?? ProfilePreferences()).resolved(over: request.profile?.defaults ?? ProfilePreferences())
+        if let pointer = chosen.pointer { trackpad = pointer.mode == .trackpad }
+        if let display = chosen.display { profile = display.profile == .moreSpace ? .moreSpace : .retina }
         wasLive = true
         phase = .connecting
         status = "preparing display"
@@ -717,12 +919,21 @@ final class SessionController {
             guard !Task.isCancelled, !stopped else { return }
             startTask = nil
             guard predecessorsDone else {
-                phaseChanged(.failed, String(localized: "The previous Mac session is still closing. Try again in a moment."))
+                phaseChanged(.failed, issue: .sessionBusy(.previousClosing))
                 return
             }
             guard let g = geometry else {
                 phaseChanged(.failed, "Display setup is unavailable.")
                 return
+            }
+            // A reconnection attempt opens within what remains of its run's budget, and not at all once it is spent.
+            var openTimeout: Duration?
+            if let run = request.retryRun {
+                guard run.isActive, let remaining = run.openTimeout else {
+                    abandonRetryAttempt()
+                    return
+                }
+                openTimeout = remaining
             }
             let display = DisplayRequest(viewportPixels: g.usefulPixels.size, profile: profile)
             let audio = startAudio(request.profile)
@@ -732,20 +943,18 @@ final class SessionController {
             self.pipeline = pipeline
             #endif
             var config = SessionConfiguration(
-                host: request.host, username: request.username,
+                host: request.endpoint.host, port: request.endpoint.port, username: request.username,
                 logicalWidth: display.logicalWidth, logicalHeight: display.logicalHeight, hidpiScale: Double(profile.scale),
                 hardwareModel: DeviceInfo.machine, osBuild: DeviceInfo.osBuild, osVersion: DeviceInfo.osVersion)
             // Requested whenever this device can play it: switching audio on or off
             // in the session then needs no new offer, which would interrupt video and input.
             config.audio = audio.canPlay ? .requested : .suppressed
-            log.set("session.request", "\(request.host) \(display.summary)")
+            if let openTimeout { config.openTimeout = openTimeout }
+            log.set("session.request", "\(request.endpoint.host) \(display.summary)")
             let session = HPSSSession(
                 config: config, password: request.password, pipeline: pipeline, evidence: log, channel: channel, audio: audio,
-                trust: { [weak self] host, fingerprint in
-                    await self?.askTrust(host: host, fingerprint: fingerprint) ?? false
-                },
-                onPhase: { [weak self] phase, detail in
-                    Task { @MainActor in self?.phaseChanged(phase, detail) }
+                onPhase: { [weak self] phase, detail, issue in
+                    Task { @MainActor in self?.phaseChanged(phase, detail, issue: issue) }
                 })
             self.session = session
             liveSessionCreated = true
@@ -787,9 +996,16 @@ final class SessionController {
         }
     }
 
-    private func phaseChanged(_ p: SessionPhase, _ detail: String) {
+    private func phaseChanged(_ p: SessionPhase, _ detail: String = "", issue: ConnectionIssue? = nil) {
         phase = p
+        resolveSavedCredential(after: p, issue: issue)
+        if p == .streaming, let run = retryRun {
+            run.connected()
+            retryRun = nil
+        }
+        if p == .failed, let issue, !stopped { retryAfter(issue) }
         if [.idle, .disconnecting, .failed].contains(p) {
+            wipePendingSave()                           // ended before its first desktop, or after it was saved
             lifetime?.end(.sessionEnded)
             clipboardSendShown = false
             filePickerShown = false
@@ -808,15 +1024,133 @@ final class SessionController {
             // Successful establishment = the first presented desktop of this session.
             if !hasPresentedDesktop, !stopped {
                 toolbar.sessionEstablished(offeringHint: wasLive)
-                profileBinding?.recordSuccessfulConnection()
+                let saving = pendingSave
+                pendingSave = nil
+                // A new Mac whose password is saved is saved with it, in one change.
+                if saving == nil || profileBinding?.isNew != true { profileBinding?.recordSuccessfulConnection() }
                 lifetime?.sessionEstablished()
+                if let saving { savePassword(saving) }
             }
             hasPresentedDesktop = true
             scheduleDisplayChange()
+            acquirePreview()
         }
         if p == .idle, status.hasPrefix("disconnected") { return }       // keep the reason
+        if let issue {
+            self.issue = issue
+            status = issue.message
+            print("[vicinia] session \(p.rawValue): \(issue.code)")       // classification only
+            return
+        }
         status = detail.isEmpty ? p.rawValue : "\(p.rawValue): \(detail)"
         print("[vicinia] session \(status)")
+    }
+
+    private func wipePendingSave() {
+        pendingSave?.wipe()
+        pendingSave = nil
+    }
+
+    /// Stores the password the person asked to save, now that the Mac
+    /// accepted it and the first desktop appeared, while this session still
+    /// holds. A new Mac is saved with it, or without it when it is not saved.
+    private func savePassword(_ pending: PendingCredentialSave) {
+        let claim = liveClaim, slot = self.slot, available = protectedDataAvailable
+        Task { [weak self] in
+            let outcome = await pending.save { [weak self] in
+                guard let self, let claim else { return false }
+                return !stopped && slot.holds(claim) && available()
+            }
+            let saved = if case .saved = outcome { true } else { false }
+            if !saved, pending.binding.isNew { pending.binding.recordSuccessfulConnection() }
+            self?.passwordSave = outcome
+            self?.acquirePreview()                      // a new Mac is saved only now
+        }
+    }
+
+    /// The catalog preview of this session's saved Mac: taken from the first
+    /// desktop this session presents when the Mac has none, and again
+    /// (`refreshing`) when the person closes the session or its scene is
+    /// about to stop being active. Never on a timer. The picture is taken
+    /// only while this session holds a presented desktop in an active scene;
+    /// its off-screen pass is committed in this turn, before any teardown,
+    /// which does not wait for it. It is kept only if, when it is ready, no
+    /// later capture of this Mac has begun and its preview was not given up
+    /// meanwhile (the profile edited or removed, its identity repaired). A
+    /// failure changes nothing: the session goes on or ends as it would, and
+    /// the earlier preview stays.
+    private func acquirePreview(refreshing: Bool = false) {
+        guard !capturingPreview, !stopped, phase == .streaming, sceneState.activity == .active,
+              let binding = profileBinding, binding.isSaved, binding.isCurrent(),
+              let claim = liveClaim, slot.holds(claim) else { return }
+        let id = binding.profileID, previews = self.previews, still = self.still
+        guard refreshing || previews.revisions[id] == nil else { return }
+        let capture = previews.beginCapture(of: id)
+        capturingPreview = true                         // set before the task: it may finish in this very turn
+        Task.immediate { [weak self] in
+            defer { self?.capturingPreview = false }
+            let image: CGImage?
+            if let still { image = await still() } else { image = await self?.renderer?.still() }
+            if let image { await previews.save(image, for: id, capture: capture) }
+        }
+    }
+
+    /// A loss of this session: the run it is an attempt of goes on; otherwise
+    /// an established session of a saved Mac lost while its window is in use
+    /// starts one. A first connection is never retried.
+    private func retryAfter(_ issue: ConnectionIssue) {
+        if let run = retryRun {
+            run.failed(issue)
+            return
+        }
+        guard let live = liveRequest, let reconnect = live.reconnect, live.profile?.isSaved == true,
+              let profileID = live.profile?.profileID,
+              Self.startsRetryRun(established: hasPresentedDesktop, issue: issue,
+                                  sceneActive: sceneState.activity == .active) else { return }
+        let intent = LiveSessionSlot.ResumeIntent(
+            scene: windowScene?.session.persistentIdentifier, profileID: profileID, endpoint: live.endpoint,
+            account: live.username, identity: .current(for: live.endpoint))
+        let run = RetryRun(intent: intent, slot: slot, clock: retryClock, reconnect: reconnect)
+        retryRun = run
+        run.failed(issue)
+    }
+
+    nonisolated static func startsRetryRun(established: Bool, issue: ConnectionIssue, sceneActive: Bool) -> Bool {
+        established && sceneActive && issue.isRecoverable(inRetryRun: false)
+    }
+
+    /// The reconnection budget ran out before this attempt presented a
+    /// desktop: it is revoked now and torn down; its view shows the outcome.
+    func abandonRetryAttempt() {
+        guard !stopped else { return }
+        end(.sessionEnded, backgroundTask: nil)
+    }
+
+    /// Try Again, once the reconnection gave up: a new run, with its own
+    /// budget, makes its first attempt now.
+    func tryAgain() {
+        guard let run = retryRun, run.state == .exhausted, let reconnect = liveRequest?.reconnect else { return }
+        let again = RetryRun(intent: run.intent, slot: slot, clock: retryClock, reconnect: reconnect)
+        retryRun = again
+        again.start()
+    }
+
+    /// A successor replaced this ended session's view: closing this one no
+    /// longer ends the reconnection the successor continues.
+    func handOver() { retryRun = nil }
+
+    /// A saved password is answered for by the first phase after
+    /// authentication (accepted) or by the session's end: refused only when
+    /// the Mac rejected it, otherwise unanswered.
+    private func resolveSavedCredential(after p: SessionPhase, issue: ConnectionIssue?) {
+        guard let use = savedCredentialUse else { return }
+        switch p {
+        case .connecting, .rfbHandshake, .authenticating: return
+        case .failed where issue == .authenticationFailed: use.resolve(.rejected)
+        case .idle, .disconnecting, .failed: use.resolve(.unanswered)
+        default: use.resolve(.accepted)
+        }
+        savedCredentialUse = nil
     }
 
     // MARK: Mac audio and session lifetime
@@ -826,7 +1160,8 @@ final class SessionController {
     private func startAudio(_ binding: ProfileBinding?) -> AudioPipeline {
         profileBinding = binding
         preferences = binding?.preferences ?? ProfilePreferences()
-        audioEnabled = preferences.audio?.enabled ?? AudioPipeline.defaultEnabled
+        defaultPreferences = binding?.defaults ?? ProfilePreferences()
+        audioEnabled = preferences.resolved(over: defaultPreferences).audio?.enabled ?? AudioPipeline.defaultEnabled
         let lifetime = SessionLifetime(profileID: binding?.profileID ?? UUID(), scene: sceneState)
         let audio = makeAudio(audioEnabled)
         let clock = audio.avClock
@@ -850,7 +1185,7 @@ final class SessionController {
         audioEnabled = on
         audio?.setEnabled(on)
         preferences.audio = AudioPreference(enabled: on)
-        profileBinding?.save(preferences)
+        profileBinding?.save(ProfilePreferences(audio: preferences.audio))
     }
 
     // MARK: shared clipboard
@@ -863,7 +1198,7 @@ final class SessionController {
         let gate = session.accessoryGate
         let local = pasteboard
         let bridge = ClipboardBridge(
-            automaticSync: preferences.clipboard?.automaticSync ?? ClipboardBridge.defaultAutomaticSync,
+            automaticSync: preferences.resolved(over: defaultPreferences).clipboard?.automaticSync ?? ClipboardBridge.defaultAutomaticSync,
             pasteboard: local,
             send: { [weak session] message, authorization in
                 await session?.sendAccessory(message, token: authorization.accessoryToken, producer: .clipboard) ?? .unavailable
@@ -942,7 +1277,7 @@ final class SessionController {
 
     private func saveClipboardPreference(_ on: Bool) {
         preferences.clipboard = ClipboardPreference(automaticSync: on)
-        profileBinding?.save(preferences)
+        profileBinding?.save(ProfilePreferences(clipboard: preferences.clipboard))
     }
 
     /// Another app can advance the pasteboard change count without notifying
@@ -1028,7 +1363,7 @@ final class SessionController {
             sceneObservers.append(NotificationCenter.default.addObserver(forName: name, object: scene, queue: .main) { [weak self, weak scene] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.windowScene === scene, scene != nil || !self.hasAttachedScene else { return }
-                    self.sceneSignal(signal)
+                    self.sceneObserved(signal)
                 }
             })
         }
@@ -1096,21 +1431,6 @@ final class SessionController {
         evidence?.set("lifecycle.events", lifecycleEvents.joined(separator: " "))
     }
     #endif
-
-    func askTrust(host: String, fingerprint: String) async -> Bool {
-        guard !stopped else { return false }            // the view is gone: never prompt, never trust
-        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            trustContinuation = c
-            trustPrompt = TrustPrompt(host: host, fingerprint: fingerprint)
-            print("[vicinia] host key verification shown")
-        }
-    }
-
-    func resolveTrust(_ accepted: Bool) {
-        trustPrompt = nil
-        trustContinuation?.resume(returning: accepted)
-        trustContinuation = nil
-    }
 
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     /// Captures the main-actor counters by value and returns the work that

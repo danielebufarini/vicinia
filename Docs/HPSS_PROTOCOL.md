@@ -123,8 +123,13 @@ The initial key request is:
 The response begins with `u32 body_length`, followed by a body containing a
 two-byte prefix, `u32 der_length` and the DER-encoded SubjectPublicKeyInfo.
 The RSA key used by this profile is 2048 bits. Vicinia fingerprints the DER
-bytes with SHA-256 and requires explicit trust on first use or a match against
-the previously saved fingerprint. A changed key is rejected.
+bytes with SHA-256 and uses trust on first use (TOFU): the fingerprint of an
+unknown host is accepted and saved automatically during the connection process,
+without a separate user confirmation. On subsequent connections, the host key
+must match the saved fingerprint. A changed key is rejected and requires explicit
+trust repair; it is never replaced automatically. First-use trust does not
+independently verify the host identity and retains the risk of a man-in-the-middle
+attack on the initial connection.
 
 The first client authentication envelope (`c2s1`) is 654 bytes including its
 length prefix:
@@ -591,6 +596,27 @@ support. The LTRP flag must be read from the first video answer blob, not from t
 audio or second-video blob. The video answer can contain a binary property list
 or a bare zlib-compressed negotiator blob.
 
+### Stripe count
+
+Field 6 of the offered video description asks for a number of pictures per
+desktop update. Vicinia offers 4. In the observed sessions:
+
+| Offered | Answer field 6 | Stream received |
+| ---: | --- | --- |
+| 4 | 4, in every recorded session | Four stripes, one SSRC each |
+| 1 | Absent | One full-canvas picture per update on one SSRC (see [One picture per update](#one-picture-per-update)) |
+
+The answer to the offer of 1 left the count out while still carrying the LTRP
+flag, so a reader of the answer must not treat one missing field as a
+missing description.
+
+Vicinia accepts an answer that confirms four stripes or names no count. Any
+other answered count, including an explicit zero, ends media negotiation
+before video is processed, because the receiver would otherwise treat a stream
+of another structure as the one it offered. This is a client rule. Counts
+other than 1 and 4 have not been offered, and no host answer with a count
+different from the offered one has been observed.
+
 ## Media transport
 
 Each media direction uses its own 46-byte master key and salt: 32 bytes of key
@@ -617,7 +643,9 @@ Video uses RTP payload type 100. The working Adaptive profile divides the canvas
 into four horizontal stripes, each with its own SSRC. The stripe SSRCs form a
 consecutive group; Vicinia identifies the group from received packets, using the
 lowest SSRC in the selected run as stripe zero. The group can change across
-offers. The viewer's own video SSRC is separate from these host SSRCs.
+offers. The viewer's own video SSRC is separate from these host SSRCs. In the
+observed sessions the group did not change within an offer, including when the
+Mac's screen was locked and unlocked.
 
 Stripes belonging to one desktop update have the same RTP timestamp. Partial
 updates are valid: a timestamp does not necessarily carry all four stripes.
@@ -834,6 +862,58 @@ display does not imply a matching host video rate. Cursor and viewport redraws
 can occur without new video pictures. Differences in the host's stripe update
 cadence, including on the lock screen, remain incompletely understood.
 
+One cadence was observed with four stripes on one Mac running macOS 27.2.1
+and one canvas size (2752 × 2024). After a change on the virtual display,
+however small, the host kept sending updates that carried all four stripes,
+about 40 per second, for roughly 10 to 15 seconds, and only then went quiet.
+On an otherwise static page this recurred about once a minute. A desktop that
+looks still is therefore quiet only part of the time, and a client that idles
+its display loop between updates saves work only in those intervals. The
+purpose of these follow-up updates and the cause of the recurrence are not
+established.
+
+#### One picture per update
+
+The host can also send the desktop as one picture per update. This was observed
+with an experimental receiver that is not part of the Vicinia source; Vicinia
+itself receives four stripes only. The observations come from one Mac running
+macOS 27.2.1, one iPad Pro and one canvas size (2752 × 2024).
+
+What the stream looked like when the offer asked for one picture (field 6
+set to 1):
+
+- All video arrived on a single SSRC, as full-canvas HEVC 4:4:4 pictures that
+  the iPad's hardware decoder accepted without failures.
+- The payloads were plain RFC 7798. The single NAL, aggregation and
+  fragmentation layouts carry no DONL: the two DONL bytes of the stripe
+  layouts are absent. The receiver decoded access units in RTP sequence order.
+- The LTRP acknowledgment carried the picture's 32-bit RTP timestamp in the
+  slot that holds the DONL in a stripe stream, one acknowledgment per picture.
+  Static text was sharp in these sessions. No session ran without
+  acknowledgments in this mode, so their effect was not isolated.
+- After two seconds of injected loss, one recovery request brought the
+  picture back in 34 ms.
+- The SSRC did not change when the Mac's screen was locked and unlocked.
+
+Differences from four stripes in the same sessions:
+
+- On a static desktop the host sent about one isolated picture per second.
+- On a 60 Hz workload it delivered 57.6 updates per second, against 60.0 with
+  four stripes, in one controlled pair of sessions.
+- Arrival-to-presentation latency, decode time and memory use showed no
+  measurable difference.
+- Lock-screen bands were visible with four stripes. They were not noticed in
+  one exposure of a few seconds with one picture per update, which is too
+  short to conclude anything.
+
+Not established: whether the answer names the video SSRC in this mode,
+whether the end-of-update tail is present, the behavior at other canvas
+sizes, after a rotation or a resize, and why the two modes differ in cadence.
+The experimental receiver was also not dependable on a static desktop: the
+isolated pictures were drawn, but the system reported no presentation time
+for them and the receiver's stall detection ended the session. That is a
+limitation of that receiver, not a protocol finding.
+
 ### Audio
 
 Audio uses RTP payload type 101. Each packet contains one raw MPEG-4 AAC-ELD
@@ -868,7 +948,7 @@ established protocol timing requirements.
 | Message | Leg | Interval or trigger |
 | --- | --- | --- |
 | RTP keepalive, PT 101 | Audio | Every 500 ms |
-| RTCP RR, PT 201 | Video | Every 500 ms, one report block per stripe |
+| RTCP RR, PT 201 | Video | Every 500 ms, one report block per stripe once the stripe group is known |
 | Empty RTCP SR, PT 200 | Video | Every 5 seconds, with RR |
 | RTCP RR, PT 201 | Audio | About once per second |
 | RTCP APP `RCTL`, PT 204 | Video | Every 50 ms once video timestamps are available |
@@ -877,10 +957,54 @@ established protocol timing requirements.
 
 The outgoing audio keepalive has RTP payload `00 68 34 00`, its own viewer
 SSRC, a sequence number incremented by one and a timestamp incremented by 480
-for each keepalive. It is sent even when incoming audio is suppressed.
+for each keepalive. It is sent even when incoming audio is suppressed. The
+host's media service logged an unknown-payload-type error for each keepalive
+it received; no effect on the session was observed, and whether the host
+needs the keepalive is not established.
 
-Receiver reports include the extended sequence number, the middle 32 bits of the
-last sender-report NTP timestamp (LSR) and the delay since that report (DLSR).
+#### Receiver reports
+
+Vicinia fills each report block from its own reception statistics for that
+source, as RFC 3550 describes them: the fraction lost since the previous
+report, the cumulative number of packets lost (24 bits), the extended highest
+sequence number, the interarrival jitter, the middle 32 bits of the last
+sender-report NTP timestamp (LSR) and the delay since that report (DLSR).
+
+- Every authenticated RTP packet of a source counts once. Statistics are
+  taken after SRTP authentication and the replay window, so a repeated
+  datagram neither inflates the count nor hides a later loss. A late packet
+  fills the gap it left.
+- Jitter uses the 24 kHz clock for video and 48 kHz for audio. It is sampled
+  once per RTP timestamp, at the first packet in sequence order: the packets
+  of one picture share a timestamp and arrive as a burst, so the spacing
+  inside a picture is not path jitter.
+- Statistics start afresh with every offer.
+- The video report has one block per stripe SSRC, in SSRC order. The audio
+  report has one block for the host's audio source.
+- The receiver report that leads a recovery request carries the same blocks
+  as a periodic report, and consumes the same loss interval.
+
+The first video report of each offer is an exception. Vicinia starts its
+feedback before the stripe group is known, so that report has no blocks:
+`80 C9 00 01` followed by the viewer's SSRC. This is a valid RFC 3550 packet.
+The audio report has the same form until the host's audio source is heard.
+
+Observed on the host (macOS 27.2.1, media service log):
+
+- The log shows one reading per video receiver report, and it matches the
+  first block, which is stripe zero. A loss confined to another stripe did
+  not appear there. Whether the host uses the other blocks is unknown.
+- The first reading of every session examined was implausible, for example
+  a fraction of 118 with millions of packets lost, and the next one, half a
+  second later, was sane. This coincides with the blockless first report.
+  The cause is not established, and no effect on the session was seen.
+- The loss figure in the host's own rate-control lines did not follow the
+  first report block: it reached 30 % while that block reported zero.
+
+Loss in these sessions was injected at the client by discarding received
+datagrams before authentication. The reports therefore show injected loss,
+not network loss.
+
 RTCP sender reports correlate the audio and video RTP clocks to NTP time. This
 allows the receiver to align playback without assuming that the two RTP clocks
 share the same origin. Host video sender reports are observed on stripe zero.
@@ -904,18 +1028,89 @@ protection. The following is the format emitted by Vicinia:
 | 12 | `u8` | `0x85` |
 | 13 | `u8` | 0 |
 | 14 | `u16` | 4 |
-| 16 | `u16` | `(last_rtp_timestamp >> 8) & 0xFFFF` |
+| 16 | `u16` | Echo: `(rtp_timestamp >> 8) & 0xFFFF` of the newest update |
 | 18 | `u32` | 0 |
-| 22 | `u16` | Hold time in milliseconds |
+| 22 | `u16` | Hold time: milliseconds since the echoed update's first packet arrived |
 | 24 | `u16` | Local clock in 1/1024-second units, modulo 65536 |
 | 26 | `u16` | Estimated relative delay in 1/8192-second units |
-| 28 | `u16` | Received packet count modulo 4096 |
+| 28 | `u16` | High four bits: loss burst, at most 15. Low twelve bits: received packet count modulo 4096 |
 | 30 | `u16` | Bandwidth in kbit/s (60,000 in Vicinia) |
 
-The relative delay estimator compares elapsed arrival time with elapsed RTP
-clock time, using stripe-zero pictures and a 24 kHz clock. It compares short
-and long moving averages to estimate queueing delay, rather than absolute
-one-way network latency. The host's internal rate-control algorithm is unknown.
+The stripes of one update share an RTP timestamp, so Vicinia keeps one
+feedback state for the whole stripe group. The rules below are client
+behavior. How the host interprets each field is not established, except
+where [Observed host rate control](#observed-host-rate-control) says so.
+
+- **Echo, hold and count** describe one instant: the arrival of the first
+  packet of the newest update, on whichever stripe it comes. "Newer" is a
+  signed 32-bit comparison of timestamps, so the order holds across the
+  timestamp wrap. The rest of that update, and a late packet of an older one,
+  are counted but move none of the three. The count is the number of video
+  packets of the stripe group received before that first packet, starting
+  when the group is identified.
+- **Relative delay** is sampled once per update, at that same packet. The
+  estimator compares elapsed arrival time with elapsed RTP time on the 24 kHz
+  clock, and reports the difference between a short and a long moving average
+  of that lag. It estimates queueing delay, not absolute one-way latency.
+  Because partial updates are valid, sampling on stripe zero alone would skip
+  every update that has no stripe-zero picture; in one observed session 43 %
+  of the updates had none.
+- **Loss burst** is the longest run of consecutive sequence numbers that
+  went missing in any one stripe SSRC since the previous report, saturated
+  at 15. Each SSRC has its own sequence space, so the report takes the
+  maximum across the group, not a sum. A run counts once it has stayed
+  missing for the 20 ms Vicinia allows a sequence gap to fill, and is
+  reported once. A late packet shrinks or splits its run.
+- **Bandwidth** is the constant 60,000. Vicinia runs no bandwidth estimator
+  and does not vary this field.
+- The state is reset with every offer.
+
+#### Observed host rate control
+
+These observations come from the log of the Mac's media service
+(`avconferenced`) during four-stripe sessions between one Mac running
+macOS 27.2.1 and one iPad Pro on a local network. They describe that
+configuration only.
+
+- The host configured the video stream with a bitrate range of 20 to
+  60 Mbit/s and rate adaptation enabled.
+- The host logged the bandwidth field as its remote bandwidth estimate:
+  60,000 kbit/s in every sample.
+- At the start of each stream the encoder target rose in steps from 20,771
+  to 58,448 kbit/s within two seconds (through 24,080, 27,915, 32,362,
+  37,517, 43,493 and 50,421, not always all of them). It then stayed at
+  58,448 for the rest of every observed stream. A resize of the desktop
+  starts a new stream and a new ramp.
+- The target is not the bitrate sent. On a static desktop the encoder
+  produced nothing for seconds at a time. The client received between 0.75
+  and 57 Mbit/s on average, depending on content.
+- The target did not move when two seconds of loss were injected, although
+  the host's own uplink loss figure for that interval read between 24 % and
+  52 %.
+- The target did not move after loss bursts were reported. Sixteen reports
+  with values from 3 to 15 were sent over four sessions. The only bitrate
+  changes that followed were the start-up ramps of new streams after two
+  resizes. The log has no line showing the burst value the host read, so
+  its reception is not confirmed.
+- The host's delay figure tracked the delay field (6 ms against 6.57 ms at
+  the end of one session).
+- The host logged that it discards a keyframe request made too soon. The
+  interval it applies is not established. Recovery after the injected loss
+  took between 30 ms and 1.3 s, depending on the content on screen.
+
+Before Vicinia latched echo, hold and count at the first packet of an update,
+the host's loss figure read above zero in 5 and 7 of 29 clean five-second
+samples (at most 1.15 %) in two sessions in which the client itself lost
+practically nothing outside the injected loss. With the latching it read zero
+in all 29 clean samples of one session, and the host's round-trip figure had
+a median of 7 ms against 12 to 13 ms. That is one session per configuration,
+and the network path of the earlier sessions was not recorded. The cause is
+not established.
+
+No bitrate adaptation by the host was observed. This does not show that the
+host never adapts: all loss was injected at the client, no session used a
+congested or capacity-limited path, and delay stayed low throughout. The
+host's internal rate-control algorithm is unknown.
 
 #### Long-term reference picture acknowledgments
 
@@ -1450,6 +1645,10 @@ In particular, it does not establish:
   the pointer and precision-scroll fields whose semantics remain unknown.
 - The complete HEVC trailer syntax, end-of-update support in other profiles,
   host stripe scheduling and the causes of remaining lock-screen artifacts.
+- Stripe counts other than four and one, and one picture per update beyond
+  the single configuration observed.
+- How the host uses receiver-report blocks and the rate-report fields, and
+  how its rate control behaves on a congested or capacity-limited path.
 - Host encoder internals, all reference-picture modes or later control-channel
   key rotation behavior on a real host.
 - Compatibility with every macOS release or the security properties of all
@@ -1461,7 +1660,9 @@ The description is based on the protocol and media implementation in Vicinia,
 its regression tests and the underlying host observations. The Vicinia 2.0
 source includes HEVC LTRP and desktop update finalization, AAC-ELD audio,
 clipboard exchange and file copy in both directions. Vicinia 2.1 adds the
-keyboard modifier behavior described above. The source and
+keyboard modifier behavior described above. Later source adds the
+receiver-report statistics, the stripe-count check and the rate-report
+feedback rules. The source and
 test coverage establish what the client implements. Physical interoperability
 and observed wire behavior retain the scope stated in each section.
 
@@ -1478,9 +1679,9 @@ exchanges. Useful starting points are:
 | Click counts | `InputState.swift`, `DesktopView.swift`, `SessionController.swift` | `InputTests.swift`, `SessionControlTests.swift` |
 | Keyboard modifiers | `KeyboardAccessory.swift`, `DesktopView.swift`, `InputState.swift` | `KeyboardAccessoryTests.swift`, `SessionControlTests.swift`, `GestureOwnershipTests.swift` |
 | Precision scrolling | `HPSSSession.swift`, `PrecisionScroll.swift`, `InputState.swift`, `DisplayGeometry.swift` | `PrecisionScrollTests.swift`, `ScrollMomentumTests.swift`, `SessionControlTests.swift` |
-| Media negotiation and HEVC | `MediaOffer.swift`, `HEVCAssembler.swift`, `MediaTransport.swift`, `MediaPipeline.swift` | `MediaPathTests.swift`, `RecoveryTests.swift`, `HEVC444Fixture.swift` |
+| Media negotiation and HEVC | `MediaOffer.swift`, `HEVCAssembler.swift`, `MediaTransport.swift`, `MediaPipeline.swift` | `MediaPathTests.swift`, `RecoveryTests.swift`, `StripeCountNegotiationTests.swift`, `HEVC444Fixture.swift` |
 | HEVC update finality | `HEVCAssembler.swift`, `MediaPipeline.swift`, `DesktopUpdates.swift` | `UpdateFinalityTests.swift` |
-| LTRP and rate control | `ReferenceAcknowledgment.swift`, `MediaFeedback.swift` | `ReferenceAcknowledgmentTests.swift`, `TransportSecurityTests.swift` |
+| LTRP, receiver reports and rate control | `ReferenceAcknowledgment.swift`, `MediaFeedback.swift`, `MediaTransport.swift` | `ReferenceAcknowledgmentTests.swift`, `ReceiverReportTests.swift`, `TransportSecurityTests.swift` |
 | Audio | `AudioStream.swift`, `AudioPipeline.swift`, `AVClockCorrelator.swift` | `AudioTests.swift`, `AVClockCorrelatorTests.swift` |
 | Clipboard | `ClipboardWire.swift`, `ClipboardFormats.swift`, `ClipboardBridge.swift` | `ClipboardWireTests.swift`, `ClipboardFormatsTests.swift`, `ClipboardSessionTests.swift` |
 | File copy and drag | `FileCopyWire.swift`, `FileTransfers.swift`, `FileTransferStorage.swift` | `FileTransferTests.swift`, `ClipboardSessionTests.swift` |
@@ -1516,6 +1717,13 @@ interoperability testing and publicly available reverse-engineering research.
   · [AAC-ELD source](https://github.com/renegadelink/iShareScreen/blob/9ab40d3a3151524f954cff9d6239d891197c1705/src/isharescreen/proxy/media/aac_eld.py)
   · [Oracle revision](https://github.com/madmalkav/iShareScreen/tree/143e755329c62ee81c9ddcf2d01394bc0a113d77)
 - The remotex rate-control notes informed the RCTL layout.
+- [Marionette](https://github.com/TuringSoftware/Marionette),
+  [OpenScreens](https://github.com/burakgon/OpenScreens) and Open Screen
+  Sharing informed the choice of the rate-report feedback rules (the
+  loss-burst bits and the first-packet latching of echo, hold and count) and
+  the one-picture-per-update experiment. The implementation is Vicinia's own,
+  and the host observations reported for these areas are from Vicinia's own
+  sessions.
 
 Third-party source code remains subject to its respective license.
 [Third-party notices](../THIRD_PARTY_NOTICES.md)

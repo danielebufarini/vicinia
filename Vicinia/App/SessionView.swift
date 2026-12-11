@@ -7,9 +7,13 @@ import UIKit
 struct SessionView: View {
     let source: SessionSource
     let onClose: () -> Void
+    /// How the person left the session, told just before `onClose`.
+    let onExit: (SessionExit) -> Void
     /// Receives `SessionToolbar.prefersPointerLock` (initially and on change).
     let onPointerLockPreference: (Bool) -> Void
-    @State private var controller: SessionController
+    /// Not view state: a replaced root view (a successor session in the same
+    /// window) brings its own controller, and the content is keyed by it.
+    private let controller: SessionController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     @State private var showHUD = true
@@ -17,6 +21,13 @@ struct SessionView: View {
 
     private static let hintTitle: LocalizedStringResource = "Double-tap with two fingers"
     private static let hintMessage: LocalizedStringResource = "Show or hide the session controls at any time."
+
+    /// What a reconnection under way shows: which of its retries this is (a
+    /// resume's first attempt, made at once, is none of them).
+    static func reconnecting(_ run: RetryRun) -> String {
+        run.retries == 0 ? String(localized: "Reconnecting…")
+            : String(localized: "Reconnecting… \(run.retries) of \(RetryRun.backoff.count)")
+    }
 
     /// Overlay-only transition: the desktop surface never moves or resizes.
     private func transition(from edge: Edge) -> AnyTransition {
@@ -26,11 +37,57 @@ struct SessionView: View {
 
     /// `controller` is injectable for tests; production uses a new one per session.
     init(source: SessionSource, controller: SessionController = SessionController(), onClose: @escaping () -> Void,
+         onExit: @escaping (SessionExit) -> Void = { _ in },
          onPointerLockPreference: @escaping (Bool) -> Void = { _ in }) {
         self.source = source
         self.onClose = onClose
+        self.onExit = onExit
         self.onPointerLockPreference = onPointerLockPreference
-        _controller = State(initialValue: controller)
+        self.controller = controller
+    }
+
+    /// The session was closed or ended (nothing more starts in it).
+    var hasEnded: Bool { controller.hasEnded }
+
+    /// A successor replaces this view (see `SessionController.handOver`).
+    func handOver() { controller.handOver() }
+
+    /// The reconnection under way or given up, while it is shown.
+    private var shownRetry: RetryRun? {
+        guard source.live != nil, let run = controller.retryRun else { return nil }
+        return run.state == .connected || run.state == .ended ? nil : run
+    }
+
+    /// Close, from the session controls or from the ended-session panel. The
+    /// session stops first, synchronously on the main actor (a sign-in still
+    /// completing can then neither save the Mac's identity nor continue), and
+    /// only then is the dismissal requested. Disappearance stops it too, as a
+    /// fallback; stopping again changes nothing.
+    func close() {
+        controller.stop()
+        onExit(.closed(controller.issue))
+        onClose()
+    }
+
+    /// Review, from a Mac identity mismatch: the session is closed the same
+    /// way, then the window that asked for it shows the review, with the
+    /// identity this session's Mac presented for this endpoint. That identity
+    /// is read before the stop, which releases the session that holds it.
+    /// Nothing reconnects.
+    func reviewIdentity() {
+        let presented = controller.mismatchedIdentity
+        controller.stop()
+        if let live = source.live { onExit(.reviewIdentity(live.endpoint, presented: presented)) }
+        onClose()
+    }
+
+    /// Cancel is offered until the first desktop of a live session is presented.
+    private var offersCancel: Bool {
+        source.live != nil && !controller.hasPresentedDesktop && controller.terminalTitle == nil && shownRetry == nil
+    }
+
+    private var offersIdentityReview: Bool {
+        if case .identityMismatch? = controller.issue { true } else { false }
     }
 
     var body: some View {
@@ -108,7 +165,7 @@ struct SessionView: View {
             }
         }
         .overlay {
-            SessionRadialControlsOverlay(controller: controller, showsAudio: source.live != nil, onClose: onClose)
+            SessionRadialControlsOverlay(controller: controller, showsAudio: source.live != nil, onClose: close)
         }
         #if DEBUG && VICINIA_DEVELOPER_TOOLS
         .overlay(alignment: .topLeading) {
@@ -128,12 +185,49 @@ struct SessionView: View {
             .animation(overlayAnimation, value: controller.toolbar.isVisible)
         }
         #endif
+        .overlay(alignment: .bottom) {
+            if offersCancel {
+                // Above the progress line; closes exactly like Close (the attempt is revoked first).
+                Button("Cancel", action: close)
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                    .padding(.bottom, 72)
+                    .accessibilityHint(Text("Stops connecting and returns to your Macs."))
+            }
+        }
         .overlay {
-            if source.live != nil, let title = controller.terminalTitle {
+            if let run = shownRetry {
+                VStack(spacing: 10) {
+                    if run.state == .exhausted {
+                        Text("Could not reconnect").font(.headline)
+                        Text(run.lastIssue?.message ?? "").font(.footnote).multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            Button("Close", action: close).buttonStyle(.bordered)
+                            Button("Try Again") { controller.tryAgain() }.buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        ProgressView()
+                        Text(Self.reconnecting(run)).font(.headline)
+                        Text("Vicinia tries again for up to a minute.").font(.footnote).multilineTextAlignment(.center)
+                        Button("Cancel", action: close).buttonStyle(.bordered)
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 420)
+                .background(.regularMaterial, in: .rect(cornerRadius: 14))
+            } else if source.live != nil, let title = controller.terminalTitle {
                 VStack(spacing: 10) {
                     Text(title).font(.headline)
                     Text(controller.status).font(.footnote).multilineTextAlignment(.center)
-                    Button("Close", action: onClose).buttonStyle(.borderedProminent)
+                    HStack(spacing: 12) {
+                        if offersIdentityReview {
+                            Button("Review…", action: reviewIdentity).buttonStyle(.bordered)
+                        }
+                        if controller.issue == .localNetworkDenied, let settings = URL(string: UIApplication.openSettingsURLString) {
+                            Link("Open Settings", destination: settings).buttonStyle(.bordered)
+                        }
+                        Button("Close", action: close).buttonStyle(.borderedProminent)
+                    }
                 }
                 .padding(20)
                 .frame(maxWidth: 420)
@@ -166,10 +260,6 @@ struct SessionView: View {
         } message: { _ in
             Text("Keep both files, replace the existing file, or don't save the received one.")
         }
-        .sheet(item: Bindable(controller).trustPrompt) { prompt in
-            HostKeyVerificationView(prompt: prompt) { controller.resolveTrust($0) }
-                .interactiveDismissDisabled()
-        }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
@@ -188,6 +278,10 @@ struct SessionView: View {
         }
         .onChange(of: controller.toolbar.prefersPointerLock, initial: true) { _, locked in onPointerLockPreference(locked) }
         .onDisappear { controller.stop() }
+        // A successor replacing this view starts over: its own desktop view,
+        // overlays and sheets; the old content's disappearance stops only
+        // the old controller.
+        .id(ObjectIdentifier(controller))
     }
 }
 
@@ -445,50 +539,4 @@ private struct ClipboardSendPanel: View {
         .padding(24)
         .presentationDetents([.medium])
     }
-}
-
-/// First-use host-key verification: the fingerprint comes first and is never truncated.
-private struct HostKeyVerificationView: View {
-    let prompt: TrustPrompt
-    let decide: (Bool) -> Void
-
-    private var groups: [String] {
-        stride(from: 0, to: prompt.fingerprint.count, by: 8).map { i in
-            let s = prompt.fingerprint.index(prompt.fingerprint.startIndex, offsetBy: i)
-            return String(prompt.fingerprint[s ..< prompt.fingerprint.index(s, offsetBy: min(8, prompt.fingerprint.count - i))])
-        }
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Verify this Mac").font(.title2.bold())
-                Text("SHA-256 fingerprint of \(prompt.host)'s RSA identity key:").font(.subheadline)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    ForEach(0..<2, id: \.self) { row in
-                        GridRow {
-                            ForEach(0..<4, id: \.self) { col in
-                                Text(groups[safe: row * 4 + col] ?? "").font(.system(.title3, design: .monospaced).weight(.semibold))
-                            }
-                        }
-                    }
-                }
-                .padding(12)
-                .background(.quaternary, in: .rect(cornerRadius: 8))
-                .accessibilityLabel(groups.joined(separator: " "))
-                Text("Compare it with the fingerprint obtained from the Mac over a trusted channel. Without that comparison this is trust on first use (TOFU). The key is then pinned for this host and any change is refused.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                HStack {
-                    Button("Cancel", role: .cancel) { decide(false) }.buttonStyle(.bordered)
-                    Spacer()
-                    Button("Trust and Pin") { decide(true) }.buttonStyle(.borderedProminent)
-                }
-            }
-            .padding(24)
-        }
-    }
-}
-
-private extension Array {
-    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }

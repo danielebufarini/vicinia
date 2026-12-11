@@ -14,7 +14,7 @@ struct InstrumentationTests {
     @Test(.appLifecycleExclusive) func displayActivityContinuesAfterLifecycleRecordingLimit() {
         let controller = SessionController(slot: LiveSessionSlot()) // parallel suites: not the app's single-session owner
         controller.start(SessionSource(id: "lifecycle", clipURL: nil,
-                                       live: LiveRequest(host: "lifecycle-test.invalid", username: "test",
+                                       live: LiveRequest(endpoint: ConnectionEndpoint(host: "lifecycle-test.invalid", port: ConnectionEndpoint.defaultPort), username: "test",
                                                          password: SecretBytes("unused"))), window: nil)
         defer { controller.stop() }
         let notifications = NotificationCenter.default
@@ -42,7 +42,7 @@ struct InstrumentationTests {
         #expect(controller.connectionProgress == "Preparing the session…")
         #expect(try evidenceFiles().isEmpty)
         controller.start(SessionSource(id: host, clipURL: nil,
-                                       live: LiveRequest(host: host, username: "test",
+                                       live: LiveRequest(endpoint: ConnectionEndpoint(host: host, port: ConnectionEndpoint.defaultPort), username: "test",
                                                          password: SecretBytes("unused"))), window: nil)
         defer {
             controller.stop()
@@ -98,6 +98,30 @@ struct InstrumentationTests {
         #expect(controller.evidence?.value("memory.footprintMB") == nil)
         #endif
     }
+
+    #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+    /// A clip that cannot be loaded is reported by the session that asked for
+    /// it; when that session was closed meanwhile, the load ends without a trace.
+    @Test func aClipLoadEndingAfterTheSessionClosedLeavesNoTrace() async throws {
+        func clip() -> SessionSource {
+            SessionSource(id: "clip", clipURL: URL.temporaryDirectory.appending(path: "\(UUID().uuidString).vclp"))
+        }
+        let reported = EvidenceLog()
+        let open = SessionController(evidence: reported, slot: LiveSessionSlot())
+        open.start(clip(), window: nil)
+        for _ in 0..<400 where !open.status.hasPrefix("clip error") { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(open.status.hasPrefix("clip error") && reported.value("clip.loadError") != nil)
+        open.stop()
+
+        let silent = EvidenceLog()
+        let closed = SessionController(evidence: silent, slot: LiveSessionSlot())
+        closed.start(clip(), window: nil)
+        closed.stop()
+        let status = closed.status
+        try await Task.sleep(for: .milliseconds(300))                   // far longer than the failed load took above
+        #expect(silent.value("clip.loadError") == nil && closed.status == status)
+    }
+    #endif
 
     @Test func persistedMediaFaultOnlyDropsDatagramsInInstrumentedBuilds() throws {
         let domain = "Vicinia.Instrumentation.\(UUID())"

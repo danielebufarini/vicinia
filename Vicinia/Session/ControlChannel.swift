@@ -16,13 +16,34 @@ enum ChannelError: Error, Equatable, CustomStringConvertible {
     case closed(String)
     case timeout(String)
     case overflow
+    /// The connection could not be established.
+    case connectFailed(ConnectFailure)
 
     var description: String {
         switch self {
         case .closed(let w): "connection closed (\(w))"
         case .timeout(let w): "timed out waiting for \(w)"
         case .overflow: "control receive buffer limit exceeded"
+        case .connectFailed(let f): "connection not established (\(f))"
         }
+    }
+}
+
+/// Why the control connection was not established, as Network.framework
+/// reported it; kept typed for classification, never shown as text.
+struct ConnectFailure: Equatable, Sendable, CustomStringConvertible {
+    /// The error the connection failed with.
+    var error: NWError?
+    /// The last reason it was waiting, e.g. a name that was not found or a refused connection.
+    var waiting: NWError?
+    /// The path reported that local network access is not allowed.
+    var localNetworkDenied = false
+    /// The deadline passed first.
+    var timedOut = false
+
+    var description: String {
+        [error.map { "failed: \($0)" }, waiting.map { "waiting: \($0)" },
+         localNetworkDenied ? "local network denied" : nil, timedOut ? "deadline" : nil].compactMap(\.self).joined(separator: ", ")
     }
 }
 
@@ -36,6 +57,11 @@ actor ControlChannel {
     private var nextWaiterID = 0
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private(set) var lastStateDescription = "setup"
+    private let invalidPort: Bool
+    private var waitingError: NWError?
+    private var localNetworkDenied = false
+    /// The address the connection reached (family and IPv6 zone included); nil until ready.
+    private(set) var remoteHost: NWEndpoint.Host?
     static let maxBuffered = 16 << 20
     static let highWater = 4 << 20
     static let lowWater = 1 << 20
@@ -46,26 +72,32 @@ actor ControlChannel {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 10
-        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 5900,
+        // Port 0 is never connected: `open` fails, nothing substitutes another port.
+        invalidPort = port == 0
+        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? .any,
                                   using: NWParameters(tls: nil, tcp: tcp))
     }
 
     /// Wraps an already-created connection (e.g. one accepted by a listener).
     init(connection: NWConnection) {
         self.connection = connection
+        invalidPort = false
     }
 
     var available: Int { buffer.count - head }
 
     /// Connects; `.waiting` (e.g. pending Local Network permission) keeps waiting until `timeout`.
     func open(timeout: Duration) async throws {
+        guard !invalidPort else {
+            throw ChannelError.connectFailed(ConnectFailure(error: .posix(.EINVAL)))
+        }
         connection.stateUpdateHandler = { [weak self] state in
             Task { await self?.stateChanged(state) }
         }
         connection.start(queue: queue)
         let timer = Task { [weak self] in
             try? await Task.sleep(for: timeout)
-            await self?.failReady(ChannelError.timeout("TCP connection"))
+            await self?.failReadyAtDeadline()
         }
         defer { timer.cancel() }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
@@ -78,8 +110,17 @@ actor ControlChannel {
         lastStateDescription = "\(state)"
         switch state {
         case .ready:
+            if case .hostPort(let host, _)? = connection.currentPath?.remoteEndpoint { remoteHost = host }
             readyContinuation?.resume(); readyContinuation = nil
+        case .waiting(let e):
+            waitingError = e
+            if connection.currentPath?.unsatisfiedReason == .localNetworkDenied { localNetworkDenied = true }
         case .failed(let e):
+            if let c = readyContinuation {
+                readyContinuation = nil
+                c.resume(throwing: ChannelError.connectFailed(
+                    ConnectFailure(error: e, waiting: waitingError, localNetworkDenied: localNetworkDenied)))
+            }
             markClosed("failed: \(e)")
         case .cancelled:
             markClosed("cancelled")
@@ -88,10 +129,11 @@ actor ControlChannel {
         }
     }
 
-    private func failReady(_ error: Error) {
+    private func failReadyAtDeadline() {
         guard let c = readyContinuation else { return }
         readyContinuation = nil
-        c.resume(throwing: error)
+        c.resume(throwing: ChannelError.connectFailed(
+            ConnectFailure(waiting: waitingError, localNetworkDenied: localNetworkDenied, timedOut: true)))
         connection.cancel()
     }
 
@@ -225,6 +267,13 @@ actor ControlChannel {
 
     func close() {
         markClosed("closed locally")
+        connection.cancel()
+    }
+
+    /// Cancels the connection at once, from any context, without waiting for
+    /// this actor: a teardown out of time fails closed. `close()` still runs
+    /// afterwards to fail whatever is waiting.
+    nonisolated func cancelImmediately() {
         connection.cancel()
     }
 }
