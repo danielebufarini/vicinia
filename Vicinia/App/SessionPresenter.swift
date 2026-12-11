@@ -35,16 +35,27 @@ enum SessionPresenter {
         return top
     }
 
-    /// Presents the session over the requesting window. false: nothing was
-    /// presented (the caller still owns whatever it reserved for the session).
+    /// Presents the session over the requesting window. A session view
+    /// already shown there whose session has ended (in the background, to
+    /// reconnect on return) is replaced in place: a new view with a new
+    /// controller, nothing of the old one kept but, for a reconnection of the
+    /// same Mac, the person's view of its desktop. false: nothing was presented
+    /// (the caller still owns whatever it reserved for the session).
     @discardableResult
     static func present(_ source: SessionSource, in window: UIWindow?) -> Bool {
         guard let top = presenter(in: window) else { return false }
-        weak var hostRef: SessionHostingController?
-        let host = SessionHostingController(rootView: SessionView(source: source, onClose: {
-            hostRef?.dismiss(animated: true)
-        }, onPointerLockPreference: { hostRef?.pointerLockRequested = $0 }))
-        hostRef = host
+        let ref = HostRef()
+        if let shown = top as? SessionHostingController {
+            guard shown.rootView.hasEnded else { return false }
+            let viewport = shown.rootView.handOver(to: source)
+            ref.host = shown
+            let successor = view(for: source, in: ref)
+            if let viewport { successor.restore(viewport) }
+            shown.rootView = successor
+            return true
+        }
+        let host = SessionHostingController(rootView: view(for: source, in: ref))
+        ref.host = host
         host.modalPresentationStyle = .fullScreen
         top.present(host, animated: true) {
             // Start in landscape; geometry follows rotation afterwards.
@@ -54,5 +65,28 @@ enum SessionPresenter {
             )
         }
         return top.presentedViewController === host    // UIKit refused it otherwise
+    }
+
+    @MainActor private final class HostRef { weak var host: SessionHostingController? }
+
+    /// The view of `source` in the host `ref` names, dismissing it when closed.
+    private static func view(for source: SessionSource, in ref: HostRef) -> SessionView {
+        /// How the session was left; reported once the session is no longer on screen.
+        @MainActor final class Exit { var value = SessionExit.closed(nil) }
+        let exit = Exit()
+        return SessionView(source: source, onClose: {
+            ref.host?.dismiss(animated: true) { source.live?.onExit?(exit.value) }
+        }, onExit: { exit.value = $0 }, onPointerLockPreference: { ref.host?.pointerLockRequested = $0 })
+    }
+
+    /// Dismisses the ended session view shown in `window` (the password is
+    /// asked for instead of reconnecting); `then` runs once nothing covers
+    /// the window's own content.
+    static func dismissEndedSession(in window: UIWindow?, then done: @escaping @MainActor () -> Void) {
+        guard let shown = presenter(in: window) as? SessionHostingController, shown.rootView.hasEnded else {
+            done()
+            return
+        }
+        shown.dismiss(animated: true) { MainActor.assumeIsolated { done() } }
     }
 }

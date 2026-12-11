@@ -87,7 +87,7 @@ struct ClipboardSessionTests {
         let fault: SendFault
     }
 
-    private func controller(port: UInt16, pasteboard: FakePasteboard, slot: LiveSessionSlot,
+    private func controller(port: UInt16, pasteboard: any LocalPasteboard, slot: LiveSessionSlot,
                             defaults: TestDefaults) async -> (SessionController, Wiring) {
         let gate = SendGate(), bulkGate = SendGate(), recordGate = SendGate(), fault = SendFault()
         let channel = ControlChannel(host: Self.pinHost, port: port)
@@ -110,14 +110,14 @@ struct ClipboardSessionTests {
         let binding = ProfileBinding(profileID: UUID(), preferences: ProfilePreferences(clipboard: ClipboardPreference(automaticSync: automatic)),
                                      save: { _ in }, recordSuccessfulConnection: {})
         return SessionSource(id: "clipboard-\(UUID())", clipURL: nil,
-                             live: LiveRequest(host: Self.pinHost, username: "tester", password: SecretBytes("correct horse"),
+                             live: LiveRequest(endpoint: ConnectionEndpoint(host: Self.pinHost, port: ConnectionEndpoint.defaultPort), username: "tester", password: SecretBytes("correct horse"),
                                                profile: binding, claim: claim))
     }
 
     /// Starts a live session up to the first presented desktop (feature grant).
     /// `beforeFirstDesktop` runs once the session exists, before that grant.
-    private func live(port: UInt16, peers: FakePeerPool, peerIndex: Int, pasteboard: FakePasteboard,
-                      slot: LiveSessionSlot, automatic: Bool = false, trust: Bool = true,
+    private func live(port: UInt16, peers: FakePeerPool, peerIndex: Int, pasteboard: any LocalPasteboard,
+                      slot: LiveSessionSlot, automatic: Bool = false,
                       beforeFirstDesktop: (SessionController) -> Void = { _ in }) async throws -> Rig {
         let defaults = TestDefaults()
         let (controller, wiring) = await controller(port: port, pasteboard: pasteboard, slot: slot, defaults: defaults)
@@ -125,10 +125,6 @@ struct ClipboardSessionTests {
         controller.attach(view)
         Self.landscape(view)
         controller.start(source(automatic: automatic), window: nil)
-        if trust {
-            try #require(await eventually { controller.trustPrompt != nil })
-            controller.resolveTrust(true)
-        }
         try #require(await eventually { controller.phase == .awaitingRandomAccess })
         let session = try #require(controller.session)
         beforeFirstDesktop(controller)
@@ -192,7 +188,7 @@ struct ClipboardSessionTests {
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
 
         pasteboard.copy([[ClipboardFormats.text: Data("Da iPhone: àèì 👍".utf8)]])
-        rig.controller.clipboard?.localPasteboardChanged()
+        paste(rig)
         #expect(await eventually { await clipboardTexts(rig.peer, from: rig.base) == ["Da iPhone: àèì 👍"] })
 
         // A Mac copy larger than one record (sync-flushed, as the Mac frames it).
@@ -568,11 +564,8 @@ struct ClipboardSessionTests {
         first.gate.open()
         #expect(await eventually { second.session != nil })
         #expect(first.controller.evidence?.value("session.teardown") != nil) // completed before the successor existed
-        // Same host and pin; a prompt is answered if one appears. The successor binds media and negotiates.
-        #expect(await eventually {
-            if second.trustPrompt != nil { second.resolveTrust(true) }
-            return second.phase == .awaitingRandomAccess
-        })
+        // Same host and saved identity: the successor binds media and negotiates.
+        #expect(await eventually { second.phase == .awaitingRandomAccess })
         #expect(await first.peer.keyEvents(from: first.base).last == .init(key: 0x63, down: false))
         let successor = try #require(second.session)
         await successor.disconnect()
@@ -584,49 +577,22 @@ struct ClipboardSessionTests {
         #expect(await eventually { !slot.isLive && !slot.isTearingDown })
     }
 
-    // MARK: Device lock after a background revocation
-
-    @Test func aCopyMadeBeforeOrDuringALockIsNeverUploadedOnReturn() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.willDeactivate)
-        controller.sceneSignal(.didEnterBackground)                          // revoked: background
-        pasteboard.copy([[ClipboardFormats.text: Data("copied in the background".utf8)]])
-        controller.clipboard?.localPasteboardChanged()
-        controller.sceneSignal(.protectedDataWillBecomeUnavailable)          // then locked, while already revoked
-        pasteboard.copy([[ClipboardFormats.text: Data("copied while locked".utf8)]])
-        controller.sceneSignal(.protectedDataDidBecomeAvailable)
-        controller.sceneSignal(.willEnterForeground)
-        controller.sceneSignal(.didActivate)
-        #expect(controller.lifetime?.authorization != nil && controller.clipboard?.isAuthorized == true)
-        try await Task.sleep(for: .milliseconds(600))
-        #expect(await clipboardTexts(rig.peer, from: rig.base).isEmpty && pasteboard.reads == 0)
-        // Automatic sending works again for a copy made after the return.
-        pasteboard.copy([[ClipboardFormats.text: Data("after the return".utf8)]])
-        controller.clipboard?.localPasteboardChanged()
-        #expect(await eventually { await clipboardTexts(rig.peer, from: rig.base) == ["after the return"] })
-        #expect(controller.phase == .streaming)
-        await finish(rig)
-    }
-
-    // MARK: Rate-limited change-count checks
+    // MARK: Paste on the desktop
     // Each test stays well under 10 s of streaming: the fake host sends no
     // media, and the session's media watchdog ends a session after 10 s without.
 
-    /// Longer than the longest gap between two checks on the 0.5 s timer (1.5 s).
-    private static let quiet: Duration = .milliseconds(1_600)
+    /// Longer than two periods of the session's 0.5 s timer.
+    private static let quiet: Duration = .milliseconds(1_200)
 
     private func copy(_ text: String, to pasteboard: FakePasteboard) {
-        pasteboard.copy([[ClipboardFormats.text: Data(text.utf8)]])          // another app: no notification
+        pasteboard.copy([[ClipboardFormats.text: Data(text.utf8)]])          // another app
     }
 
-    /// Waits until the session timer has handed `count` more checks to the bridge.
-    private func checks(_ count: Int, after rig: Rig, timeout: Duration = .seconds(4)) async -> Bool {
-        let target = rig.controller.clipboardChecks + count
-        return await eventually(timeout) { rig.controller.clipboardChecks >= target }
+    /// The Paste command, as UIKit sends it for ⌘V on a hardware keyboard.
+    /// The view follows the controller, as the session view keeps it.
+    private func paste(_ rig: Rig) {
+        rig.view.pasteBringsClipboard = rig.controller.pasteBringsClipboard
+        rig.view.paste(nil)
     }
 
     /// Texts of the clipboard messages the Mac received, each reassembled from
@@ -645,410 +611,581 @@ struct ClipboardSessionTests {
         return texts
     }
 
-    /// Another app copies while the session stays active and nothing
-    /// is posted; the check alone reads it once and sends it, and later checks
-    /// of the unchanged clipboard read nothing.
-    @Test func anotherAppsCopyIsSentWithoutANotificationOrAnActivation() async throws {
+    /// What the Mac received since the first grant, in order: a clipboard
+    /// message as its text, and every key transition. A message larger than
+    /// one record is reassembled first, as in `texts`, so the bytes of its
+    /// later records are never read as input.
+    enum Arrival: Equatable, Sendable { case clipboard(String), key(UInt32, down: Bool) }
+    private func arrivals(_ rig: Rig) async -> [Arrival] {
+        var bodies = Array(await rig.peer.received.dropFirst(rig.base))[...]
+        var arrivals: [Arrival] = []
+        while let body = bodies.popFirst() {
+            if body.first == 0x1F, let header = try? ClipboardWire.Header(body) {
+                var message = body
+                while message.count < ClipboardWire.headerLength + header.compressed, let next = bodies.popFirst() { message += next }
+                if let items = try? ClipboardWire.decode(message),
+                   let text = items.first?.flavors.first(where: { $0.type == ClipboardFormats.text }) {
+                    arrivals.append(.clipboard(String(decoding: text.data, as: UTF8.self)))
+                }
+                continue
+            }
+            var offset = 0
+            while offset < body.count {
+                if body[offset] == 4, offset + 8 <= body.count {
+                    let key = body[offset + 4 ..< offset + 8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+                    arrivals.append(.key(key, down: body[offset + 1] != 0))
+                    offset += 8
+                } else if body[offset] == 0x10, offset + 18 <= body.count {
+                    offset += 18
+                } else { break }
+            }
+        }
+        return arrivals
+    }
+    /// The key transitions among them.
+    private func keys(_ rig: Rig) async -> [Arrival] { await arrivals(rig).filter { if case .key = $0 { true } else { false } } }
+    /// The Mac's paste keystroke when no Command key is held: Command around V.
+    private static let chord: [Arrival] = [.key(VirtualModifier.command.keysym, down: true), .key(0x76, down: true),
+                                           .key(0x76, down: false), .key(VirtualModifier.command.keysym, down: false)]
+    private static func typed(_ key: UInt32) -> [Arrival] { [.key(key, down: true), .key(key, down: false)] }
+
+    /// Runs the main-actor jobs already enqueued (they run in order), without a delay.
+    private func drain() async { for _ in 0..<3 { await Task { @MainActor in }.value } }
+
+    /// A paste brings the new copy to the Mac ahead of its own keystroke, and
+    /// what is typed after the paste stays behind both. A paste of the
+    /// unchanged clipboard is then only the keystroke.
+    @Test func aPasteBringsTheNewCopyToTheMacAheadOfItsKeystrokeAndOfLaterInput() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        rig.controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
+        defer { pasteboard.probe.release() }
 
-        copy("from a shortcut", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["from a shortcut"] })
-        #expect(pasteboard.reads == 1)
-        #expect(await checks(2, after: rig))
-        #expect(await texts(rig) == ["from a shortcut"] && pasteboard.reads == 1)
-        #expect(rig.controller.phase == .streaming)
+        copy("from this device", to: pasteboard)
+        pasteboard.probe.hold()                                              // the clipboard is still being read
+        paste(rig)
+        try #require(await clipboardReached { pasteboard.probe.parkedLoads == 1 })
+        rig.view.insertText("x")                                             // typed after the paste
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await arrivals(rig).isEmpty)                                 // nothing overtakes the paste
+        pasteboard.probe.release()
+        let first = [.clipboard("from this device")] + Self.chord + Self.typed(0x78)
+        #expect(await eventually { await arrivals(rig) == first })
+        #expect(rig.controller.clipboard?.notice == nil)                     // a paste that went through says nothing
+
+        paste(rig)                                                           // unchanged: only the keystroke
+        #expect(await eventually { await arrivals(rig) == first + Self.chord })
+        #expect(pasteboard.reads == 1 && rig.controller.phase == .streaming)
         await finish(rig)
     }
 
-    /// The clipboard at the first grant is the baseline: never read or sent,
-    /// however many checks follow, and the checks are at most one a second.
-    @Test func anUnchangedClipboardIsNeverReadAndIsCheckedAtMostOnceASecond() async throws {
+    /// The Paste key with nothing here to bring over (an empty clipboard, or
+    /// content that cannot be shared) is the Mac's own paste: its keystroke
+    /// alone, nothing read and nothing sent. A copy made here is then brought
+    /// over by the same key.
+    @Test func thePasteKeyWithNothingToBringOverIsTheMacsOwnPaste() async throws {
+        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
+        let view = rig.view
+        view.pasteBringsClipboard = rig.controller.pasteBringsClipboard
+
+        view.paste(with: pasteboard.pasteControlProviders)                   // an empty clipboard
+        #expect(await eventually { await arrivals(rig) == Self.chord })
+        pasteboard.copy([["com.adobe.pdf": Data("%PDF-1.7".utf8)]])          // nothing that can be shared
+        view.paste(with: pasteboard.pasteControlProviders)
+        #expect(await eventually { await arrivals(rig) == Self.chord + Self.chord })
+        #expect(rig.controller.clipboard?.notice == nil)
+        copy("from this device", to: pasteboard)
+        view.paste(with: pasteboard.pasteControlProviders)
+        #expect(await eventually { await arrivals(rig) == Self.chord + Self.chord + [.clipboard("from this device")] + Self.chord })
+        #expect(pasteboard.reads == 0 && rig.controller.phase == .streaming)  // the control hands the items over: no read
+        await finish(rig)
+    }
+
+    /// A paste whose clipboard was not brought over sends the Mac no
+    /// keystroke: it would paste something else. What is typed next goes
+    /// through, and the system paste control still sends.
+    @Test func aPasteWhoseTransferFailsSendsNoKeystrokeAndLaterInputStillFlows() async throws {
+        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
+        let controller = rig.controller
+        defer { pasteboard.probe.release() }
+
+        copy("unreadable", to: pasteboard)
+        pasteboard.probe.fail([ClipboardFormats.text])
+        pasteboard.probe.hold()
+        paste(rig)                                                           // its keystroke waits for the clipboard
+        try #require(await clipboardReached { pasteboard.probe.parkedLoads == 1 })
+        rig.view.insertText("x")
+        pasteboard.probe.release()
+        #expect(await eventually { await arrivals(rig) == Self.typed(0x78) })
+        #expect(controller.clipboard?.notice == .unreadableLocal)
+
+        pasteboard.probe.fail([])
+        pasteboard.allowsRead = false                                        // the user did not allow the paste
+        copy("refused", to: pasteboard)
+        paste(rig)
+        #expect(controller.clipboard?.notice == .unreadableLocal && pasteboard.reads == 2)
+        rig.view.insertText("y")
+        #expect(await eventually { await arrivals(rig) == Self.typed(0x78) + Self.typed(0x79) })
+        controller.sendClipboard(pasteboard.pasteControlProviders)
+        #expect(await eventually { await texts(rig) == ["refused"] })
+        #expect(pasteboard.reads == 2 && controller.phase == .streaming)
+        await finish(rig)
+    }
+
+    /// Nothing but a paste or Send reads the clipboard: not turning automatic
+    /// sync on, a copy in another app, a clipboard notification, the session
+    /// timer, an activation, or a return from the background or from a lock.
+    /// After the end a paste reads nothing either.
+    @Test func nothingButAPasteReadsOrSendsTheClipboard() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         copy("before the session", to: pasteboard)
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        rig.controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
-        let start = ContinuousClock.now, first = rig.controller.clipboardChecks
-        try await Task.sleep(for: .milliseconds(3_200))
-        let made = rig.controller.clipboardChecks - first
-        let elapsed = Int((ContinuousClock.now - start).components.seconds)
-        #expect(made >= 1 && made <= elapsed + 1, "\(made) checks in \(elapsed) s")
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
-        await finish(rig)
-    }
-
-    /// Control Center or the paste prompt: transient inactivity keeps the grant,
-    /// so the check itself stops; the return to active reads the copy once.
-    @Test func noCheckRunsWhileTheSceneIsInactive() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(),
+                                 automatic: false) { controller in
+            controller.setClipboardAutomaticSync(true)                       // before the first grant
+        }
         let controller = rig.controller
         controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
-        controller.sceneSignal(.willDeactivate)
-        let made = controller.clipboardChecks
-        copy("while inactive", to: pasteboard)
-        try await Task.sleep(for: Self.quiet)
-        #expect(await texts(rig).isEmpty && controller.clipboardChecks == made && pasteboard.reads == 0)
-        #expect(controller.clipboard?.isAuthorized == true)                  // still granted: only the scene held it back
+        copy("in another app", to: pasteboard)
+        NotificationCenter.default.post(name: UIPasteboard.changedNotification, object: nil)
+        controller.sceneSignal(.willDeactivate)                              // Control Center, a system prompt
         controller.sceneSignal(.didActivate)
-        #expect(await eventually { await texts(rig) == ["while inactive"] })
-        #expect(await checks(1, after: rig))
-        #expect(await texts(rig) == ["while inactive"] && pasteboard.reads == 1)   // once, not again by a check
-        await finish(rig)
-    }
-
-    /// True background revokes: no check runs. A background copy is sent once
-    /// on return. Later checks do not read the same copy again.
-    @Test func noCheckRunsInTheBackgroundAndABackgroundCopyIsSentOnceOnReturn() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
         controller.sceneSignal(.willDeactivate)
         controller.sceneSignal(.didEnterBackground)
-        let made = controller.clipboardChecks
         copy("in the background", to: pasteboard)
-        try await Task.sleep(for: Self.quiet)
-        #expect(controller.clipboardChecks == made && pasteboard.reads == 0 && controller.clipboard?.isAuthorized == false)
         controller.sceneSignal(.willEnterForeground)
         controller.sceneSignal(.didActivate)
-        #expect(await eventually { await texts(rig) == ["in the background"] })
-        #expect(await checks(1, after: rig))
-        #expect(await texts(rig) == ["in the background"] && pasteboard.reads == 1)
-        await finish(rig)
-    }
-
-    /// A device lock revokes and resets: no check runs while locked, and after
-    /// the unlock nothing copied before it is uploaded by a check; a later copy is.
-    @Test func noCheckRunsWhileLockedAndNothingEarlierIsUploadedAfterTheUnlock() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
         controller.sceneSignal(.willDeactivate)
         controller.sceneSignal(.protectedDataWillBecomeUnavailable)          // locked from the session
         controller.sceneSignal(.didEnterBackground)
-        let made = controller.clipboardChecks
         copy("while locked", to: pasteboard)
-        try await Task.sleep(for: Self.quiet)
-        #expect(controller.clipboardChecks == made && pasteboard.reads == 0 && controller.clipboard?.isAuthorized == false)
         controller.sceneSignal(.protectedDataDidBecomeAvailable)
         controller.sceneSignal(.willEnterForeground)
         controller.sceneSignal(.didActivate)
-        #expect(controller.clipboard?.isAuthorized == true)
-        #expect(await checks(1, after: rig))
+        #expect(controller.clipboard?.isAuthorized == true && controller.pasteBringsClipboard)
+        try await Task.sleep(for: Self.quiet)
         #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
-        copy("after the unlock", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["after the unlock"] })
+        paste(rig)
+        #expect(await eventually { await texts(rig) == ["while locked"] })
         #expect(pasteboard.reads == 1 && controller.phase == .streaming)
         await finish(rig)
+
+        copy("after the end", to: pasteboard)
+        NotificationCenter.default.post(name: UIPasteboard.changedNotification, object: nil)
+        controller.sceneSignal(.didActivate)
+        #expect(!controller.pasteBringsClipboard)
+        paste(rig)
+        await drain()
+        #expect(await texts(rig) == ["while locked"] && pasteboard.reads == 1)
     }
 
-    /// Sync Automatically off: no check at all, the paste control still sends.
-    /// Turned on, only later copies are sent; turned off, the checks stop.
-    @Test func withSyncAutomaticallyOffNothingIsCheckedAndManualSendStillWorks() async throws {
+    /// Share Clipboard off: a paste brings nothing over and ⌘V is two keys
+    /// like any other shortcut; the paste control still sends. Turned on, a
+    /// paste of what was already sent is only its keystroke and a later copy
+    /// is brought over.
+    @Test func withSyncAutomaticallyOffAPasteBringsNothingAndSendStillWorks() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: false)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
+        let controller = rig.controller, view = rig.view
 
         copy("not automatic", to: pasteboard)
-        try await Task.sleep(for: Self.quiet)
-        #expect(await texts(rig).isEmpty && controller.clipboardChecks == 0 && pasteboard.reads == 0)
+        #expect(!controller.pasteBringsClipboard)
+        paste(rig)                                                           // not the Paste command here: nothing
+        #expect(view.keyCommands == nil && !view.pastes(characters: "v", modifiers: .command))
+        await drain()
+        #expect(await arrivals(rig).isEmpty && pasteboard.reads == 0)
         controller.sendClipboard(pasteboard.pasteControlProviders)          // the system paste control
         #expect(await eventually { await texts(rig) == ["not automatic"] })
         #expect(pasteboard.reads == 0)
 
         controller.setClipboardAutomaticSync(true)
-        #expect(await checks(1, after: rig))
-        #expect(await texts(rig) == ["not automatic"] && pasteboard.reads == 0)
+        #expect(controller.pasteBringsClipboard)
+        paste(rig)                                                           // already sent: only the keystroke
+        #expect(await eventually { await arrivals(rig) == [.clipboard("not automatic")] + Self.chord })
+        #expect(pasteboard.reads == 0 && view.pastes(characters: "v", modifiers: .command))
         copy("after turning it on", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["not automatic", "after turning it on"] })
+        paste(rig)
+        #expect(await eventually { await texts(rig) == ["not automatic", "after turning it on"] })
+        #expect(pasteboard.reads == 1)
 
         controller.setClipboardAutomaticSync(false)
-        let made = controller.clipboardChecks
-        copy("after turning it off", to: pasteboard)
-        try await Task.sleep(for: Self.quiet)
-        #expect(await texts(rig).count == 2 && controller.clipboardChecks == made && pasteboard.reads == 1)
+        #expect(!controller.pasteBringsClipboard)
         await finish(rig)
     }
 
-    /// Every new session starts from the clipboard as it is: a copy made
-    /// before or between sessions is never uploaded by the next one.
-    @Test func aReconnectedSessionStartsFromABaselineAndSendsOnlyLaterCopies() async throws {
+    /// Every session starts from nothing: what an earlier session sent is
+    /// read and sent again by the first paste of the next one.
+    @Test func aNewSessionRemembersNothingOfWhatTheLastOneSent() async throws {
         let peers = FakePeerPool(2), pasteboard = FakePasteboard()
-        copy("before the first session", to: pasteboard)
+        copy("copied once", to: pasteboard)
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let first = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        first.controller.sceneSignal(.didActivate)
-        try #require(await checks(2, after: first))
-        #expect(await texts(first).isEmpty && pasteboard.reads == 0)
-        copy("during the first session", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(first) == ["during the first session"] })
+        paste(first)
+        #expect(await eventually { await texts(first) == ["copied once"] })
+        paste(first)
+        #expect(await eventually { await arrivals(first) == [.clipboard("copied once")] + Self.chord + Self.chord })
+        #expect(pasteboard.reads == 1)
         await finish(first)
 
-        copy("between the sessions", to: pasteboard)
-        try? HostKeyPinStore.forget(host: Self.pinHost)                      // the same trust prompt as the first time
+        try? HostKeyPinStore.forget(host: Self.pinHost)                      // first use again, as the first time
         let second = try await live(port: port, peers: peers, peerIndex: 1, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        second.controller.sceneSignal(.didActivate)
-        try #require(await checks(2, after: second))
-        #expect(await texts(second).isEmpty && pasteboard.reads == 1)
-        copy("during the second session", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(second) == ["during the second session"] })
+        paste(second)
+        #expect(await eventually { await arrivals(second) == [.clipboard("copied once")] + Self.chord })
         #expect(pasteboard.reads == 2)
         await finish(second)
     }
 
-    /// Anti-echo: a Mac copy written here is never sent back by a check.
-    @Test func aMacCopyAppliedHereIsNeverSentBackByTheCheck() async throws {
+    /// A Mac copy written here is pasted without being read or sent back,
+    /// whatever the change count does; a later copy made here is brought over.
+    @Test func aMacCopyAppliedHereIsPastedWithoutBeingSentBack() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        rig.controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
 
         try await rig.peer.send(Self.pasteboardChanged)                    // the Mac copied
         #expect(await eventually { await rig.peer.received.dropFirst(rig.base).contains(ClipboardWire.request) })
         try await rig.peer.send(ClipboardFixture.message(archive: ClipboardFixture.archive([ClipboardFixture.macText("from the Mac")])))
         #expect(await eventually { pasteboard.items == [[ClipboardFormats.text: Data("from the Mac".utf8)]] })
         #expect(pasteboard.writes == 1)
-        #expect(await checks(2, after: rig))
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
-        copy("later, on this iPhone", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["later, on this iPhone"] })
-        await finish(rig)
-    }
-
-    /// A refused paste pauses automatic sending: one prompt, never repeated by
-    /// the checks; the paste control still sends.
-    @Test func aRefusedReadPausesAutomaticSendingWithoutAnotherPromptFromTheChecks() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
-        pasteboard.allowsRead = false                                        // the user did not allow paste
-        copy("refused", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { controller.clipboard?.automaticReadPaused == true })
-        #expect(pasteboard.reads == 1 && controller.clipboard?.notice == .automaticSendPaused)
-        copy("refused again", to: pasteboard)
-        #expect(await checks(2, after: rig))
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 1)
-        controller.sendClipboard(pasteboard.pasteControlProviders)
-        #expect(await eventually { await texts(rig) == ["refused again"] })
+        pasteboard.advanceChangeCount(by: 2)                                 // the count moves on without a copy
+        paste(rig)
+        #expect(await eventually { await arrivals(rig) == Self.chord })
+        #expect(pasteboard.reads == 0)
+        copy("later, on this device", to: pasteboard)
+        paste(rig)
+        #expect(await eventually { await arrivals(rig) == Self.chord + [.clipboard("later, on this device")] + Self.chord })
         #expect(pasteboard.reads == 1)
         await finish(rig)
     }
 
-    /// A copy made while a send is still in flight is not read meanwhile; the
-    /// newest is read and sent once after it.
-    @Test func aCopyArrivingDuringAnotherSendIsSentOnceAfterIt() async throws {
+    /// A pasteboard that counts every time it is looked at or written.
+    @MainActor private final class WatchedPasteboard: LocalPasteboard {
+        let board = FakePasteboard()
+        private(set) var looks = 0
+        var changeCount: Int { looks += 1; return board.changeCount }
+        var mayHaveShareableContent: Bool { looks += 1; return board.mayHaveShareableContent }
+        var holdsMacContent: Bool { looks += 1; return board.holdsMacContent }
+        func itemProviders() -> [NSItemProvider] { looks += 1; return board.itemProviders() }
+        func write(_ items: [ClipboardItem]) { looks += 1; board.write(items) }
+    }
+
+    /// The Mac copies while the session's scene is in the background and the
+    /// session goes on. Nothing is granted there: this device's clipboard is
+    /// not looked at and the Mac is asked for nothing. This device still
+    /// holds the Mac's earlier copy, so nothing was copied here meanwhile,
+    /// whatever the change count did: once the scene is active again the new
+    /// copy is fetched, and a paste pastes it without a read.
+    @Test func aMacCopyAnnouncedInTheBackgroundIsFetchedOnceTheSceneIsActive() async throws {
+        let peers = FakePeerPool(1), watched = WatchedPasteboard(), pasteboard = watched.board
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: watched, slot: LiveSessionSlot(), automatic: true)
+        let controller = rig.controller
+        func requests() async -> Int { await rig.peer.received.dropFirst(rig.base).filter { $0 == ClipboardWire.request }.count }
+
+        try await rig.peer.send(Self.pasteboardChanged)                    // the Mac copied
+        #expect(await eventually { await requests() == 1 })
+        try await rig.peer.send(ClipboardFixture.message(archive: ClipboardFixture.archive([ClipboardFixture.macText("first")])))
+        #expect(await eventually { pasteboard.items == [[ClipboardFormats.text: Data("first".utf8)]] })
+
+        controller.sceneSignal(.willDeactivate)
+        controller.sceneSignal(.didEnterBackground)
+        try #require(controller.clipboard?.isAuthorized == false && controller.phase == .streaming)
+        let looks = watched.looks
+        try await rig.peer.send(Self.pasteboardChanged)                    // the Mac copied again
+        try await Task.sleep(for: Self.quiet)
+        #expect(watched.looks == looks)
+        #expect(await requests() == 1)
+        pasteboard.advanceChangeCount(by: 2)                                 // the count moves on without a copy
+        controller.sceneSignal(.willEnterForeground)
+        #expect(watched.looks == looks)                                      // not yet active: nothing is granted
+        controller.sceneSignal(.didActivate)
+        #expect(await eventually { await requests() == 2 })
+        try await rig.peer.send(ClipboardFixture.message(archive: ClipboardFixture.archive([ClipboardFixture.macText("second")])))
+        #expect(await eventually { pasteboard.items == [[ClipboardFormats.text: Data("second".utf8)]] })
+        #expect(pasteboard.writes == 2)
+        paste(rig)
+        #expect(await eventually { await arrivals(rig) == Self.chord })
+        #expect(pasteboard.reads == 0)
+        await finish(rig)
+    }
+
+    /// The Mac copies while the session's scene is in the background, and
+    /// something is copied on this device, in another app, before the scene
+    /// is active again. Which copy is the later one cannot be known: the
+    /// Mac's is not fetched over this device's, which is neither sent nor
+    /// pasted over the Mac's unasked. The paste says that the Mac's
+    /// clipboard may be newer, and pasted again it pastes the Mac's.
+    @Test func aMacCopyAnnouncedInTheBackgroundIsNotFetchedOverACopyMadeHereMeanwhile() async throws {
+        let peers = FakePeerPool(1), watched = WatchedPasteboard(), pasteboard = watched.board
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: watched, slot: LiveSessionSlot(), automatic: true)
+        let controller = rig.controller
+
+        controller.sceneSignal(.willDeactivate)
+        controller.sceneSignal(.didEnterBackground)
+        try #require(controller.clipboard?.isAuthorized == false && controller.phase == .streaming)
+        let looks = watched.looks
+        try await rig.peer.send(Self.pasteboardChanged)                    // the Mac copied
+        try await Task.sleep(for: Self.quiet)
+        #expect(watched.looks == looks)
+        copy("copied in another app", to: pasteboard)
+        controller.sceneSignal(.willEnterForeground)
+        controller.sceneSignal(.didActivate)
+        try #require(controller.clipboard?.isAuthorized == true)
+        try await Task.sleep(for: Self.quiet)
+        #expect(!(await rig.peer.received.dropFirst(rig.base).contains(ClipboardWire.request)))
+        #expect(pasteboard.writes == 0 && pasteboard.reads == 0)
+        #expect(pasteboard.items == [[ClipboardFormats.text: Data("copied in another app".utf8)]])
+
+        paste(rig)
+        #expect(await eventually { controller.clipboard?.notice == .macMayBeNewer })
+        #expect(pasteboard.reads == 1)
+        #expect(await arrivals(rig).isEmpty)                                 // nothing sent, nothing pasted
+        paste(rig)
+        #expect(await eventually { await arrivals(rig) == Self.chord })      // the Mac's own clipboard
+        #expect(pasteboard.reads == 1 && pasteboard.writes == 0)
+        await finish(rig)
+    }
+
+    /// One transfer at a time: a paste made while another copy is still in
+    /// flight is refused without a read or a keystroke; the first one pastes
+    /// once its copy is handed to the network.
+    @Test func aPasteDuringAnotherTransferIsRefusedAndTheFirstStillPastes() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        rig.controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
 
         rig.bulkGate.close()                                                 // parks network sends of 64 KiB or more
-        let large = String((0..<120_000).map { _ in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/".randomElement()! })
+        let large = Self.bulkText()
         copy(large, to: pasteboard)
+        paste(rig)
         #expect(await eventually(.seconds(3)) { rig.bulkGate.waiting == 1 })   // handed to the network, still in flight
         #expect(pasteboard.reads == 1)
         copy("newer", to: pasteboard)
-        #expect(await checks(1, after: rig))
-        copy("newest", to: pasteboard)
-        #expect(pasteboard.reads == 1)                                       // nothing read while sending
+        paste(rig)
+        #expect(rig.controller.clipboard?.notice == .busy && pasteboard.reads == 1)
+        #expect(await keys(rig).isEmpty)                                     // nothing pasted yet
         rig.bulkGate.open()
-        #expect(await eventually(.seconds(3)) { await texts(rig).count == 2 })
-        #expect(await texts(rig) == [large, "newest"] && pasteboard.reads == 2)
-        #expect(await checks(1, after: rig))
-        #expect(await texts(rig).count == 2 && pasteboard.reads == 2)
+        #expect(await eventually(.seconds(3)) { await texts(rig) == [large] })
+        #expect(await eventually { await keys(rig) == Self.chord })
+        paste(rig)
+        #expect(await eventually(.seconds(3)) { await texts(rig) == [large, "newer"] })
+        #expect(await eventually { await keys(rig) == Self.chord + Self.chord })
+        #expect(pasteboard.reads == 2)
         await finish(rig)
     }
 
-    // MARK: Live-session baseline and active-scene eligibility
-    // A posted changedNotification reaches the controller on the main queue at
-    // once (each test checks this first); deferred work is drained in order.
-
-    private func notifyClipboardChanged() {
-        NotificationCenter.default.post(name: UIPasteboard.changedNotification, object: nil)
+    /// A synthetic text that stays above one bulk network send when compressed.
+    private static func bulkText() -> String {
+        String((0..<120_000).map { _ in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/".randomElement()! })
     }
 
-    /// Runs the main-actor jobs already enqueued (they run in order), without a delay.
-    private func drain() async { for _ in 0..<3 { await Task { @MainActor in }.value } }
+    enum InFlight: String, CaseIterable, Sendable { case background, deviceLock, close, syncOff }
 
-    /// Sync Automatically turned on while the session connects, before
-    /// the first grant. Nothing copied before the first desktop is read or
-    /// uploaded, by the grant or by the checks; a later copy is.
-    @Test func syncTurnedOnBeforeTheFirstDesktopNeverUploadsWhatWasCopiedBefore() async throws {
+    /// A clipboard already handed to the network when the session is revoked
+    /// or closed still arrives, but its paste does not follow it: no key of
+    /// the paste reaches the Mac, at the boundary or once input is open
+    /// again. Turning Share Clipboard off revokes nothing: the paste
+    /// follows its clipboard.
+    @Test(arguments: InFlight.allCases)
+    func aPasteFollowsAClipboardInFlightOnlyWhileItsSessionIsNotRevoked(_ crossing: InFlight) async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        var unauthorizedBefore = false
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(),
-                                 automatic: false) { controller in
-            unauthorizedBefore = controller.clipboard?.isAuthorized == false
-            controller.setClipboardAutomaticSync(true)                       // before the first grant
-            pasteboard.copy([[ClipboardFormats.text: Data("before the first desktop".utf8)]])
-            NotificationCenter.default.post(name: UIPasteboard.changedNotification, object: nil)
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
+        let controller = rig.controller
+
+        rig.bulkGate.close()                                                 // parks network sends of 64 KiB or more
+        let large = Self.bulkText()
+        copy(large, to: pasteboard)
+        paste(rig)
+        try #require(await eventually(.seconds(3)) { rig.bulkGate.waiting == 1 })   // handed to the network, still in flight
+        switch crossing {
+        case .background:
+            controller.sceneSignal(.didEnterBackground)
+            controller.sceneSignal(.willEnterForeground)
+            controller.sceneSignal(.didActivate)                             // back at once, under a new grant
+        case .deviceLock:
+            controller.sceneSignal(.protectedDataWillBecomeUnavailable)
+            controller.sceneSignal(.protectedDataDidBecomeAvailable)
+            controller.sceneSignal(.didActivate)
+        case .close: controller.stop()
+        case .syncOff: controller.setClipboardAutomaticSync(false)
         }
-        let controller = rig.controller
-        #expect(unauthorizedBefore && controller.clipboard?.isAuthorized == true)
-        controller.sceneSignal(.didActivate)
-        #expect(await checks(2, after: rig))
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
-        copy("after the first desktop", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["after the first desktop"] })
-        #expect(pasteboard.reads == 1)
+        rig.bulkGate.open()
+        switch crossing {
+        case .syncOff:
+            #expect(await eventually(.seconds(3)) { await texts(rig) == [large] })
+            #expect(await eventually { await keys(rig) == Self.chord })
+            #expect(controller.clipboard?.notice == nil && !controller.pasteBringsClipboard)
+        case .background, .deviceLock:
+            #expect(await eventually(.seconds(3)) { await texts(rig) == [large] })   // possibly delivered, never recalled
+            #expect(await eventually { controller.clipboard?.isAuthorized == true && controller.clipboard?.isSending == false })
+            await drain()
+            rig.view.insertText("x")                                         // input is open again: nothing of the paste precedes this
+            #expect(await eventually { await keys(rig).last == .key(0x78, down: false) })
+            #expect(await keys(rig) == Self.typed(0x78))
+        case .close:
+            _ = await eventually(.seconds(3)) { controller.evidence?.value("session.teardown") != nil }
+            #expect(await keys(rig).isEmpty)
+        }
         await finish(rig)
     }
 
-    /// Toggled after an unlock but before the return re-authorizes:
-    /// nothing copied before the return is uploaded; a later copy is.
-    @Test func aToggleAfterAnUnlockBeforeTheReturnNeverUploadsWhatWasCopiedBefore() async throws {
+    /// ⌘ of ⌘V, held on the hardware keyboard and so on the Mac, and a paste
+    /// whose clipboard is still being read: its keystroke waits in the queue.
+    private func pasteWithCommandHeldAndTheReadParked(_ rig: Rig, _ pasteboard: FakePasteboard) async throws {
+        rig.view.keyDown(.keyboardLeftGUI, symbol: Self.command)
+        copy("from this device", to: pasteboard)
+        pasteboard.probe.hold()
+        paste(rig)
+        try #require(await clipboardReached { pasteboard.probe.parkedLoads == 1 })
+    }
+    private static let command: UInt32 = 0xffeb
+    private static let commandReleased: [Arrival] = [.key(command, down: true), .key(command, down: false)]
+
+    /// A reset of input while a paste waits for its clipboard is not held up
+    /// behind it: what the Mac holds is released at once and later input
+    /// flows. The paste's keystroke never follows, though its clipboard
+    /// still arrives.
+    @Test func aResetOfInputDuringAPasteIsNotHeldUpAndDropsItsKeystroke() async throws {
+        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
+        let (host, port) = try await host(peers: peers)
+        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
+        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
+        defer { pasteboard.probe.release() }
+
+        try await pasteWithCommandHeldAndTheReadParked(rig, pasteboard)
+        rig.view.cancelInput()                                               // focus lost
+        rig.view.insertText("x")
+        #expect(await eventually(.seconds(2)) { await arrivals(rig) == Self.commandReleased + Self.typed(0x78) })
+        #expect(pasteboard.probe.parkedLoads == 1 && rig.controller.clipboard?.isSending == true)   // the read is still held
+        pasteboard.probe.release()
+        let sent = Self.commandReleased + Self.typed(0x78) + [.clipboard("from this device")]      // not taken back
+        #expect(await eventually { await arrivals(rig) == sent })
+        await drain()
+        rig.view.insertText("y")                                             // behind anything the paste could still send
+        #expect(await eventually { await arrivals(rig) == sent + Self.typed(0x79) })
+        #expect(rig.controller.phase == .streaming)
+        await finish(rig)
+    }
+
+    /// Input that overflows its queue while a paste waits for its clipboard
+    /// recovers at once, with its trusted release: neither waits for the
+    /// transfer. The paste's keystroke is gone with the rest of the queue.
+    @Test func anOverflowOfInputDuringAPasteRecoversAtOnceAndDropsItsKeystroke() async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
         let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
+        defer { pasteboard.probe.release() }
 
-        controller.sceneSignal(.willDeactivate)
-        controller.sceneSignal(.protectedDataWillBecomeUnavailable)          // locked: memory reset
-        controller.sceneSignal(.didEnterBackground)
-        copy("while locked", to: pasteboard)
-        controller.sceneSignal(.protectedDataDidBecomeAvailable)             // unlocked, not yet re-granted
-        controller.setClipboardAutomaticSync(false)
-        controller.setClipboardAutomaticSync(true)
-        copy("after the unlock, before the return", to: pasteboard)
-        #expect(controller.clipboard?.isAuthorized == false)
-        controller.sceneSignal(.willEnterForeground)
-        controller.sceneSignal(.didActivate)                                  // the new grant: a fresh baseline
-        #expect(controller.clipboard?.isAuthorized == true)
-        #expect(await checks(2, after: rig))
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
-        copy("after the return", to: pasteboard)
-        #expect(await eventually(.seconds(3)) { await texts(rig) == ["after the return"] })
-        #expect(pasteboard.reads == 1)
+        try await pasteWithCommandHeldAndTheReadParked(rig, pasteboard)
+        for _ in 0..<300 { controller.escape() }                             // one main-actor turn: more than the queue takes
+        #expect(controller.inputOverflowNotice == .recovering && !controller.inputReady)
+        #expect(await eventually(.seconds(2)) { controller.inputOverflowNotice == .recovered && controller.inputReady })
+        #expect(pasteboard.probe.parkedLoads == 1 && controller.clipboard?.isSending == true)      // the read is still held
+        #expect(await eventually { await arrivals(rig) == Self.commandReleased })                  // released by the recovery
+        pasteboard.probe.release()
+        let sent = Self.commandReleased + [.clipboard("from this device")]
+        #expect(await eventually { await arrivals(rig) == sent })
+        await drain()
+        rig.view.insertText("x")
+        #expect(await eventually { await arrivals(rig) == sent + Self.typed(0x78) })
+        #expect(controller.phase == .streaming)
         await finish(rig)
     }
 
-    /// A changedNotification while the scene is inactive (Control
-    /// Center, the paste prompt) reads nothing; while active it reads at once.
-    /// The return to active reads the change exactly once.
-    @Test func aClipboardNotificationWhileTheSceneIsInactiveReadsNothing() async throws {
+    /// A paste's keys still queued behind a slow connection are not sent once
+    /// input is reset or the scene revoked, though the paste was allowed; a
+    /// key typed before them goes as before. `reset` false: the scene is
+    /// revoked and the view's release does not reach the queue, so nothing
+    /// removes the keys before their turn comes.
+    @Test(arguments: [true, false])
+    func aPastesKeysStillQueuedAtAResetOrARevocationAreNotSent(_ reset: Bool) async throws {
         let peers = FakePeerPool(1), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
         let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
 
-        copy("while active", to: pasteboard)
-        notifyClipboardChanged()
-        #expect(pasteboard.reads == 1)                                       // delivered and read at once
-        #expect(await eventually { await texts(rig) == ["while active"] })
-        controller.sceneSignal(.willDeactivate)
-        copy("while inactive", to: pasteboard)
-        notifyClipboardChanged()
-        #expect(pasteboard.reads == 1)                                       // not while inactive
-        await drain()
-        #expect(pasteboard.reads == 1 && controller.clipboard?.isAuthorized == true)
-        controller.sceneSignal(.didActivate)
-        #expect(await eventually { await texts(rig) == ["while active", "while inactive"] })
-        #expect(await checks(1, after: rig))
-        #expect(pasteboard.reads == 2)                                       // once
+        copy("already sent", to: pasteboard)
+        paste(rig)
+        let first = [.clipboard("already sent")] + Self.chord
+        try #require(await eventually { await arrivals(rig) == first })
+        pasteboard.advanceChangeCount(by: 1)                                 // the count moves without a copy: the next paste reads
+        rig.gate.close()                                                     // the connection stalls
+        rig.view.insertText("a")
+        try #require(await eventually { rig.gate.waiting == 1 })             // its key-down is in flight, its key-up queued
+        paste(rig)                                                           // read, found already sent: allowed without a transfer
+        try #require(await eventually { pasteboard.reads == 2 && controller.clipboard?.isSending == false })
+        await drain()                                                        // the paste's keys are allowed, and still queued
+        if reset {
+            rig.view.cancelInput()                                           // focus lost
+        } else {
+            rig.view.onInput = nil
+            controller.sceneSignal(.didEnterBackground)
+        }
+        rig.gate.open()
+        await controller.inputTask?.value
+        #expect(await eventually { await arrivals(rig) == first + Self.typed(0x61) })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await arrivals(rig) == first + Self.typed(0x61))
         await finish(rig)
     }
 
-    /// An activation followed at once by a deactivation, before the
-    /// deferred read runs (from inactive, or from the background with its
-    /// re-grant's own deferred read): nothing is read. The next activation
-    /// reads the change exactly once.
-    @Test(arguments: ["inactive", "background"])
-    func anActivationEndedAtOnceByADeactivationReadsNothing(_ from: String) async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
+    /// Scroll momentum that a paste's first key stops is ended on the Mac
+    /// whatever becomes of the paste: its end does not wait for the
+    /// clipboard, and is sent when the transfer fails and the keys are dropped.
+    @Test func momentumStoppedByAPasteIsEndedOnTheMacWhenThePasteFails() async throws {
+        let peers = FakePeerPool(1, serverName: ServerNameFixtures.precision), pasteboard = FakePasteboard()
         let (host, port) = try await host(peers: peers)
         defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
         let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
+        let view = rig.view
+        /// Momentum phases of the scroll-wheel events the Mac received: 1 began, 2 changed, 3 ended.
+        func momentum() async -> [UInt32] {
+            await rig.peer.precisionEvents(from: rig.base).filter { ScrollWireReader.subtype($0) == 11 }
+                .map { ScrollWireReader.u32($0, 42) }.filter { $0 != 0 }
+        }
 
-        controller.sceneSignal(.willDeactivate)
-        if from == "background" { controller.sceneSignal(.didEnterBackground) }
-        copy("meanwhile", to: pasteboard)
-        if from == "background" { controller.sceneSignal(.willEnterForeground) }
-        controller.sceneSignal(.didActivate)                                  // deferred reads are scheduled
-        controller.sceneSignal(.willDeactivate)                               // before they run
-        await drain()
-        #expect(pasteboard.reads == 0 && controller.clipboard?.isAuthorized == true)
-        controller.sceneSignal(.didActivate)
-        #expect(await eventually { await texts(rig) == ["meanwhile"] })
-        #expect(await checks(1, after: rig))
-        #expect(await texts(rig) == ["meanwhile"] && pasteboard.reads == 1)  // exactly one eligible read
+        // Two fingers flick and lift: the scroll carries on as momentum, on the Mac too.
+        let uptime = TestUptime()
+        view.uptime = { uptime.now }
+        let pan = FingerPanSample()
+        pan.fingers = FingerSet([CGPoint(x: 300, y: 300), CGPoint(x: 420, y: 300)])
+        let touches = [land(view, pan.fingers, 0), land(view, pan.fingers, 1)]
+        pan.send(to: view, .began, CGPoint(x: 0, y: -5))
+        for _ in 0..<6 { uptime.now += 1.0 / 120; pan.send(to: view, .changed, CGPoint(x: 0, y: -10)) }
+        pan.send(to: view, .ended, touches: 0)
+        touches.forEach { $0.touchPhase = .ended }
+        uptime.now += 1.0 / 60
+        view.advanceMomentum()
+        try #require(await eventually { await momentum() == [1] })
+
+        copy("unreadable", to: pasteboard)
+        pasteboard.probe.fail([ClipboardFormats.text])
+        paste(rig)                                                           // its first key stops the momentum
+        #expect(await eventually { rig.controller.clipboard?.notice == .unreadableLocal })
+        #expect(await eventually { await momentum() == [1, 3] })
+        #expect(await rig.peer.keyEvents(from: rig.base).isEmpty)            // nothing was pasted
         await finish(rig)
-    }
-
-    /// In the background, while locked and after the end, neither a
-    /// notification nor an activation reads.
-    @Test func noAutomaticReadStartsInTheBackgroundWhileLockedOrAfterTheEnd() async throws {
-        let peers = FakePeerPool(1), pasteboard = FakePasteboard()
-        let (host, port) = try await host(peers: peers)
-        defer { host.stop(); try? HostKeyPinStore.forget(host: Self.pinHost) }
-        let rig = try await live(port: port, peers: peers, peerIndex: 0, pasteboard: pasteboard, slot: LiveSessionSlot(), automatic: true)
-        let controller = rig.controller
-        controller.sceneSignal(.didActivate)
-        try #require(await checks(1, after: rig))
-
-        controller.sceneSignal(.willDeactivate)
-        controller.sceneSignal(.didEnterBackground)
-        copy("in the background", to: pasteboard)
-        notifyClipboardChanged()
-        await drain()
-        #expect(pasteboard.reads == 0)
-        controller.sceneSignal(.protectedDataWillBecomeUnavailable)
-        copy("while locked", to: pasteboard)
-        notifyClipboardChanged()
-        await drain()
-        #expect(pasteboard.reads == 0)
-        await finish(rig)
-        copy("after the end", to: pasteboard)
-        notifyClipboardChanged()
-        controller.sceneSignal(.protectedDataDidBecomeAvailable)
-        controller.sceneSignal(.didActivate)
-        await drain()
-        #expect(await texts(rig).isEmpty && pasteboard.reads == 0)
     }
 
     enum ClipboardBoundary: Sendable { case inactive, background, lock, disconnect, failure, close }
@@ -1066,14 +1203,14 @@ struct ClipboardSessionTests {
         controller.sceneSignal(.didActivate)
         pasteboard.probe.hold()
         copy("old provider", to: pasteboard)
-        notifyClipboardChanged()
+        paste(rig)
         try #require(await clipboardReached { pasteboard.probe.parkedLoads == 1 })
         controller.sceneSignal(.willDeactivate)
         switch boundary {
         case .inactive:
             #expect(bridge.isAuthorized && bridge.isSending)
             pasteboard.probe.release()
-            #expect(await eventually { await texts(rig) == ["old provider"] })
+            #expect(await eventually { await arrivals(rig) == [.clipboard("old provider")] + Self.chord })
         case .background, .lock:
             if boundary == .background {
                 controller.sceneSignal(.didEnterBackground)
@@ -1093,6 +1230,8 @@ struct ClipboardSessionTests {
             #expect(bridge.isSending && pasteboard.reads == 1)
             pasteboard.probe.release()
             #expect(await eventually { await texts(rig) == ["old provider"] && bridge.notice == .sentToMac })
+            // The paste abandoned at the boundary never reaches the Mac as a keystroke.
+            #expect(await rig.peer.keyEvents(from: rig.base).allSatisfy { $0.key != 0x76 })
         case .disconnect, .failure, .close:
             if boundary == .disconnect {
                 await rig.session.disconnect()
@@ -1156,6 +1295,7 @@ struct ClipboardSessionTests {
         #expect(outcome == .failed)
         #expect(await eventually { rig.controller.phase == .failed })
         #expect(rig.controller.evidence?.value("session.failure")?.contains("injected write fault") == true)
+        #expect(!rig.controller.holdsIdleTimer)                               // the lost session lets the screen sleep before Close
         await finish(rig)
     }
 
@@ -1175,6 +1315,75 @@ struct ClipboardSessionTests {
         slot.finish(next)
         controller.stop()
         await wiring.channel.close()
+    }
+
+    /// An ended session shows only its end. Progress that reaches the
+    /// controller late, from a step still in flight when the session failed or
+    /// was closed, changes nothing of what is shown and offered.
+    @Test(arguments: [false, true])
+    func progressReportedAfterTheEndChangesNothing(_ closed: Bool) async throws {
+        let slot = LiveSessionSlot(), pasteboard = FakePasteboard(), defaults = TestDefaults()
+        defer { defaults.remove() }
+        let (controller, wiring) = await controller(port: 9, pasteboard: pasteboard, slot: slot, defaults: defaults)
+        controller.start(source(automatic: false), window: nil)       // no view: display setup fails
+        if closed { controller.stop() } else { #expect(await eventually { controller.phase == .failed }) }
+        let phase = controller.phase, title = controller.terminalTitle, progress = controller.connectionProgress
+        let status = controller.status
+        #expect(controller.hasEnded && (closed || title == "Session failed"))
+        let progressing: [SessionPhase] = [.connecting, .rfbHandshake, .authenticating, .encryptedControl, .virtualDisplayReady,
+                                           .awaitingMediaInit, .mediaNegotiating, .awaitingRandomAccess, .streaming,
+                                           .resizing, .hostReconfiguring]
+        for late in progressing {
+            controller.phaseChanged(late)
+            #expect(controller.phase == phase && controller.terminalTitle == title && controller.connectionProgress == progress
+                    && controller.status == status && controller.hasEnded && !controller.hasPresentedDesktop,
+                    "after a late \(late.rawValue)")
+        }
+        controller.stop()
+        await wiring.channel.close()
+    }
+
+    /// A session keeps the screen awake only until it ends, by itself or by
+    /// Close, whichever comes first. One that failed lets the screen sleep
+    /// while its failure is still shown, and closing it later, more than
+    /// once, never undoes the setting of the session that came after it.
+    @Test func aFailedSessionLetsTheScreenSleepAndNeverUndoesItsSuccessorsSetting() async throws {
+        let slot = LiveSessionSlot(), pasteboard = FakePasteboard(), defaults = TestDefaults()
+        defer { defaults.remove() }
+        let (failed, wiringA) = await controller(port: 9, pasteboard: pasteboard, slot: slot, defaults: defaults)
+        let (successor, wiringB) = await controller(port: 9, pasteboard: pasteboard, slot: slot, defaults: defaults)
+        failed.start(source(automatic: false), window: nil)                   // no view, so no geometry: display setup fails
+        #expect(failed.holdsIdleTimer)
+        #expect(await eventually { failed.phase == .failed })
+        // The setting is the app's, shared with parallel suites: nothing is awaited from here to the last check of it.
+        #expect(!failed.holdsIdleTimer)                                       // its failure is still shown
+        successor.start(source(automatic: false), window: nil)
+        #expect(successor.phase == .connecting && successor.holdsIdleTimer && UIApplication.shared.isIdleTimerDisabled)
+        failed.stop()
+        failed.stop()
+        #expect(successor.holdsIdleTimer && UIApplication.shared.isIdleTimerDisabled)
+        successor.stop()
+        #expect(!successor.holdsIdleTimer && !UIApplication.shared.isIdleTimerDisabled)
+        for wiring in [wiringA, wiringB] { await wiring.channel.close() }
+    }
+
+    /// Two sessions that both keep the screen awake, as when one's end freed
+    /// the single session before its own controller heard of it: only the
+    /// one that took the setting last gives it back.
+    @Test func onlyTheSessionThatLastKeptTheScreenAwakeLetsItSleep() async throws {
+        let pasteboard = FakePasteboard(), defaults = TestDefaults()
+        defer { defaults.remove() }
+        let (earlier, wiringA) = await controller(port: 9, pasteboard: pasteboard, slot: LiveSessionSlot(), defaults: defaults)
+        let (later, wiringB) = await controller(port: 9, pasteboard: pasteboard, slot: LiveSessionSlot(), defaults: defaults)
+        // Nothing is awaited from here to the last check of the app's setting.
+        earlier.start(source(automatic: false), window: nil)
+        later.start(source(automatic: false), window: nil)
+        #expect(earlier.holdsIdleTimer && later.holdsIdleTimer)
+        earlier.stop()
+        #expect(!earlier.holdsIdleTimer && later.holdsIdleTimer && UIApplication.shared.isIdleTimerDisabled)
+        later.stop()
+        #expect(!later.holdsIdleTimer && !UIApplication.shared.isIdleTimerDisabled)
+        for wiring in [wiringA, wiringB] { await wiring.channel.close() }
     }
 
     @Test func aSuccessorGivesUpExplicitlyWhenThePredecessorsTeardownDoesNotComplete() async throws {

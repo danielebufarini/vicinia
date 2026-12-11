@@ -41,10 +41,16 @@ final class ManualClipboardDeadline: Sendable {
 }
 
 /// Poll only for acknowledgements. Test interleavings are driven by explicit gates.
+/// The limit counts polls (three seconds of them on a free main actor), not
+/// time: while other tests keep the main actor, neither this poll nor what it
+/// waits for can run, and that time is not held against the acknowledgement.
 @MainActor
 func clipboardReached(_ predicate: () -> Bool) async -> Bool {
-    let limit = ContinuousClock.now + .seconds(3)
-    while !predicate(), ContinuousClock.now < limit { try? await Task.sleep(for: .milliseconds(2)) }
+    var polls = 0
+    while !predicate(), polls < 1500 {
+        polls += 1
+        try? await Task.sleep(for: .milliseconds(2))
+    }
     return predicate()
 }
 
@@ -88,20 +94,19 @@ struct ClipboardProviderReadTests {
         #expect(outcome == .failure(stop))
     }
 
-    @Test func continuousClockExpiresAStalledReadBeforeItsCallbackArrives() async throws {
-        let deadline = ClipboardReadDeadline(instant: .now + .seconds(1))
-        let read = ClipboardProviderRead<Int>(deadline: deadline)
+    /// The read is awaited where its one second begins, in one turn of the
+    /// main actor: a main actor kept busy by other tests cannot spend that
+    /// second before the read starts, and the outcome is not polled for.
+    @Test(.timeLimit(.minutes(1))) func continuousClockExpiresAStalledReadBeforeItsCallbackArrives() async throws {
         let progress = Progress(totalUnitCount: 1)
         var started = false
         var outcome: Result<Int, ClipboardReadStop>?
-        let task = Task {
-            do throws(ClipboardReadStop) {
-                outcome = .success(try await read.value { _ in started = true; return progress })
-            } catch { outcome = .failure(error) }
-        }
-        defer { task.cancel(); read.complete { 0 } }
-        try #require(await clipboardReached { started })
-        try #require(await clipboardReached { outcome != nil })
+        let deadline = ClipboardReadDeadline(instant: .now + .seconds(1))
+        let read = ClipboardProviderRead<Int>(deadline: deadline)
+        do throws(ClipboardReadStop) {
+            outcome = .success(try await read.value { _ in started = true; return progress })
+        } catch { outcome = .failure(error) }
+        #expect(started)
         #expect(ContinuousClock.now >= deadline.instant)
         #expect(outcome == .failure(.timedOut))
         #expect(await clipboardReached { progress.isCancelled })
@@ -109,14 +114,18 @@ struct ClipboardProviderReadTests {
         #expect(outcome == .failure(.timedOut))
     }
 
+    /// The one second begins in the task's own turn of the main actor, with
+    /// the read: time the task waits for a busy main actor is not taken from it.
     @Test func aCallbackThatStartsInTimeCannotReturnContentAfterTheDeadline() async throws {
         let timer = ManualClipboardDeadline()
-        let deadline = ClipboardReadDeadline(instant: .now + .seconds(1), sleep: timer.deadline().sleep)
-        let read = ClipboardProviderRead<Int>(deadline: deadline)
         let release = DispatchSemaphore(value: 0)
         let reading = Mutex(false)
+        var deadline: ClipboardReadDeadline?
         var outcome: Result<Int, ClipboardReadStop>?
         let task = Task {
+            let limit = ClipboardReadDeadline(instant: .now + .seconds(1), sleep: timer.deadline().sleep)
+            deadline = limit
+            let read = ClipboardProviderRead<Int>(deadline: limit)
             do throws(ClipboardReadStop) {
                 outcome = .success(try await read.value { read in
                     DispatchQueue.global().async {
@@ -132,7 +141,7 @@ struct ClipboardProviderReadTests {
         }
         defer { release.signal(); task.cancel(); timer.expire() }
         try #require(await clipboardReached { reading.withLock { $0 } })
-        try await ContinuousClock().sleep(until: deadline.instant)
+        try await ContinuousClock().sleep(until: #require(deadline).instant)
         #expect(outcome == nil)
         release.signal()
         try #require(await clipboardReached { outcome != nil })

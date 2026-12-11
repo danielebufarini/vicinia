@@ -51,6 +51,9 @@ enum ClipboardFormats {
     static let localText: [String] = [text, UTType.plainText.identifier, UTType.text.identifier]
     /// What the system paste control may offer for an explicit send.
     static let pasteTypes: [UTType] = [.utf8PlainText, .plainText, .url, .rtf, .html, .png, .jpeg, .tiff, .heic, .gif]
+    /// Marks content the app wrote to this device's pasteboard from a Mac. It
+    /// names nothing: no Mac, session or content. Never sent to a Mac.
+    static let fromMac = "it.danielebufarini.vicinia.clipboard.from-mac"
 
     // MARK: directions
 

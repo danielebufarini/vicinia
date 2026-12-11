@@ -12,6 +12,8 @@ final class FakeHost: @unchecked Sendable {
     // Invariant: configured before `start()`, then only read on the listener queue.
     enum Behavior: Sendable, Equatable {
         case valid, corruptM2, wrongGroup, iterations(UInt64), badEnvelope, wrongPassword, noType33
+        /// A valid server proof (M2), then a failed SecurityResult.
+        case securityResultFailure
     }
 
     let behavior: Behavior
@@ -19,18 +21,25 @@ final class FakeHost: @unchecked Sendable {
     let salt = Array((0..<32).map { UInt8($0 &* 7 &+ 3) })
     let privateKey: SecKey
     let spki: [UInt8]
+    /// The loopback address listened on (IPv4 or IPv6).
+    let listenHost: NWEndpoint.Host
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "vicinia.tests.fakehost")
     private(set) var serverSessionKey: [UInt8]?
     /// One entry per SRP proof (c2s2) received: whether it verified.
     let proofs = Recorder<Bool>()
+    /// One entry per identity envelope (c2s1, which carries the account name) received.
+    let identityEnvelopes = Recorder<Bool>()
+    /// One entry per control connection accepted.
+    let connections = Recorder<Bool>()
     /// Continues the connection after a valid login (control channel, session key);
     /// set before `start()`. Used by the session-level tests (SessionControlTests).
     var afterAuthentication: (@Sendable (ControlChannel, [UInt8]) async throws -> Void)?
 
-    init(behavior: Behavior, password: String = "correct horse") throws {
+    init(behavior: Behavior, password: String = "correct horse", listenHost: NWEndpoint.Host = "127.0.0.1") throws {
         self.behavior = behavior
         self.password = password
+        self.listenHost = listenHost
         let attrs: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048]
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
@@ -47,7 +56,7 @@ final class FakeHost: @unchecked Sendable {
 
     func start() async throws -> UInt16 {
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        params.requiredLocalEndpoint = .hostPort(host: listenHost, port: .any)
         let l = try NWListener(using: params)
         listener = l
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<UInt16, Error>) in
@@ -58,6 +67,7 @@ final class FakeHost: @unchecked Sendable {
                 if case .failed(let e) = state { resumed = true; c.resume(throwing: e) }
             }
             l.newConnectionHandler = { [self] conn in
+                connections.add(true)
                 let ch = ControlChannel(connection: conn)
                 Task { try? await self.serve(ch) }
             }
@@ -81,6 +91,7 @@ final class FakeHost: @unchecked Sendable {
 
         _ = try await ch.read(4, timeout: .seconds(5), "c2s1 length")
         let c2s1 = try await ch.read(650, timeout: .seconds(5), "c2s1")
+        identityEnvelopes.add(true)
         var error: Unmanaged<CFError>?
         guard SecKeyCreateDecryptedData(privateKey, .rsaEncryptionPKCS1, Data(c2s1[10 ..< 266]) as CFData, &error) != nil else {
             return
@@ -131,8 +142,9 @@ final class FakeHost: @unchecked Sendable {
         if behavior == .corruptM2 { m2[0] ^= 1 }
         var fin = ByteWriter(); fin.u8(64); fin.append(m2); fin.u8(16); fin.append(try Crypto.randomBytes(16)); fin.u16(0); fin.u32(0)
         var out = Self.envelope(step: 3, fin.bytes, badX: false)
-        out += [0, 0, 0, 0]                                  // SecurityResult OK
+        out += behavior == .securityResultFailure ? [0, 0, 0, 1] : [0, 0, 0, 0]   // SecurityResult
         try await ch.send(out)
+        if behavior == .securityResultFailure { return }
         if let afterAuthentication, let key = serverSessionKey { try await afterAuthentication(ch, key) }
     }
 

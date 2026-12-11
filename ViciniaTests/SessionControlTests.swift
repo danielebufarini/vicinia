@@ -25,6 +25,7 @@ actor FakeControlPeer {
 
     private let stall: Stall
     private let serverName: [UInt8]
+    private let answer: [UInt8]
     private var channel: ControlChannel?
     private var records: RecordLayer?
     /// Decrypted client writes in wire order (one sealed record per write here).
@@ -32,8 +33,15 @@ actor FakeControlPeer {
     private(set) var closed = false
     private(set) var failure: String?
 
+    /// The Mac drops the connection.
+    func hangUp() async { await channel?.close() }
+
     /// `serverName`: the ServerInit name, which may carry the host's declared client messages.
-    init(stall: Stall = .none, serverName: [UInt8] = Array("fake".utf8)) { self.stall = stall; self.serverName = serverName }
+    /// `answer`: the media answer (message 2) to an offer; by default one without a canvas.
+    init(stall: Stall = .none, serverName: [UInt8] = Array("fake".utf8), answer: [UInt8]? = nil) {
+        self.stall = stall; self.serverName = serverName
+        self.answer = answer ?? { var message = [UInt8](repeating: 0, count: 16); message[1] = 2; return message }()
+    }
 
     func serve(_ ch: ControlChannel, wrapKey: [UInt8]) async {
         channel = ch
@@ -75,7 +83,6 @@ actor FakeControlPeer {
             }
             if body.first == 0x1C {                                               // the offer: layout, then the answer
                 try await send(Self.update([(1105, Self.sized(Self.layout()))]))
-                var answer = [UInt8](repeating: 0, count: 16); answer[1] = 2      // message 2 without a canvas
                 try await send(Self.update([(1010, Self.sized(answer))]))
             }
         }
@@ -101,10 +108,11 @@ actor FakeControlPeer {
         try await send(Self.update([(1105, Self.sized(Self.layout()))]))
     }
 
-    /// Media-init message 1 (same ports): the host starts a media negotiation.
-    func sendMediaInit() async throws {
+    /// Media-init message 1: the host starts a media negotiation (by default
+    /// on the same ports).
+    func sendMediaInit(audio: UInt16 = 59_000, video: UInt16 = 59_001) async throws {
         var m1 = [UInt8](repeating: 0, count: 24)
-        m1[1] = 1; m1.putU16(59_000, at: 8); m1.putU16(59_001, at: 14)
+        m1[1] = 1; m1.putU16(audio, at: 8); m1.putU16(video, at: 14)
         try await send(Self.update([(1010, Self.sized(m1))]))
     }
 
@@ -288,6 +296,7 @@ struct SessionControlTests {
         let host: FakeHost, peer: FakeControlPeer, session: HPSSSession, gate: SendGate
         let phases: Recorder<SessionPhase>, epochs: Recorder<UInt64>, mailbox: DesktopUpdateMailbox
         let evidence: EvidenceLog
+        let pipeline: MediaPipeline
         let run: Task<Void, Never>
         /// Client writes the host had received when the session reached `streaming`.
         var base = 0
@@ -325,6 +334,11 @@ struct SessionControlTests {
                                    profile: ProfileBinding? = nil, peer: FakeControlPeer = FakeControlPeer(),
                                    protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
                                    decodeAccessUnit: (@Sendable (AACELDDecoder, Data) throws -> AVAudioPCMBuffer)? = nil,
+                                   backgroundTime: BackgroundTime = .system, retryClock: RetryRun.Clock = .continuous,
+                                   reconnect: (@MainActor @Sendable (RetryRun) -> Void)? = nil,
+                                   pendingSave: PendingCredentialSave? = nil,
+                                   previews: MacPreviewStore? = nil, still: (@MainActor () async -> CGImage?)? = nil,
+                                   restoring: SessionController.Viewport? = nil,
                                    _ body: @MainActor (ControllerRig) async throws -> Void) async throws {
         try? HostKeyPinStore.forget(host: pinHost)
         let host = try FakeHost(behavior: .valid)
@@ -340,7 +354,8 @@ struct SessionControlTests {
             defaults: toolbarDefaults.defaults, assistiveTechnologyRunning: { false }, schedule: ManualSchedule().schedule),
             protectedDataAvailable: protectedDataAvailable,
             makeAudio: { AudioPipeline(enabled: $0, session: audioSession, output: .offline, decodeAccessUnit: decode) },
-            slot: LiveSessionSlot())  // parallel suites: not the app's single-session owner
+            slot: LiveSessionSlot(),  // parallel suites: not the app's single-session owner
+            backgroundTime: backgroundTime, retryClock: retryClock, previews: previews, still: still)
         let view = DesktopView(frame: .zero)
         var connected: HPSSSession?
 
@@ -370,13 +385,17 @@ struct SessionControlTests {
                                               displayScale: 2, safeArea: .zero,
                                               drawablePixels: CGSize(width: 2328, height: 1200),
                                               interfaceOrientation: "landscapeRight", maximumFramesPerSecond: 60))
+            gate.close()                                // the first authentication send parks: progress is observable there
+            if let restoring { controller.restore(restoring) }
             controller.start(SessionSource(id: "controller-test", clipURL: nil,
-                                           live: LiveRequest(host: pinHost, username: "tester",
-                                                             password: SecretBytes("correct horse"), profile: profile)), window: nil)
-            try #require(await eventually(.seconds(2)) { await controller.trustPrompt != nil })
+                                           live: LiveRequest(endpoint: ConnectionEndpoint(host: pinHost, port: ConnectionEndpoint.defaultPort),
+                                                             username: "tester",
+                                                             password: SecretBytes("correct horse"), profile: profile,
+                                                             reconnect: reconnect, pendingSave: pendingSave)), window: nil)
+            try #require(await eventually(.seconds(2)) { gate.waiting > 0 })
             #expect(controller.connectionProgress == "Authenticating with the Mac…")
             #expect(controller.terminalTitle == nil)
-            controller.resolveTrust(true)
+            gate.open()
             try #require(await eventually(.seconds(2)) { await controller.phase == .awaitingRandomAccess })
             #expect(controller.connectionProgress == "Waiting for the first desktop picture…")
             #expect(controller.terminalTitle == nil)
@@ -2038,19 +2057,20 @@ struct SessionControlTests {
         let phases = Recorder<SessionPhase>(), epochs = Recorder<UInt64>()
         let mailbox = DesktopUpdateMailbox()
         let evidence = EvidenceLog()
-        let config = SessionConfiguration(host: Self.pinHost, port: port, username: "tester",
+        // The channel is injected; the configured endpoint names the saved identity (its pin entry).
+        let config = SessionConfiguration(host: Self.pinHost, port: ConnectionEndpoint.defaultPort, username: "tester",
                                           logicalWidth: FakeControlPeer.logical.width,
                                           logicalHeight: FakeControlPeer.logical.height,
                                           hardwareModel: "test", osBuild: "test", osVersion: (27, 2, 1))
+        let pipeline = MediaPipeline(ssrcToStripe: [:], canvas: nil, ruleOverride: nil, mailbox: mailbox, evidence: evidence)
         let session = HPSSSession(
-            config: config, password: SecretBytes("correct horse"),
-            pipeline: MediaPipeline(ssrcToStripe: [:], canvas: nil, ruleOverride: nil, mailbox: mailbox, evidence: evidence),
+            config: config, password: SecretBytes("correct horse"), pipeline: pipeline,
             evidence: evidence, channel: channel,
-            trust: { _, _ in true }, onPhase: { phase, _ in phases.add(phase) })
+            onPhase: { phase, _, _ in phases.add(phase) })
         await session.bindInput(epoch: { epoch, ready in if ready { epochs.add(epoch) } }, cursor: { _, _ in })
         let run = Task { await session.run() }
         var rig = Rig(host: host, peer: peer, session: session, gate: gate, phases: phases, epochs: epochs,
-                      mailbox: mailbox, evidence: evidence, run: run)
+                      mailbox: mailbox, evidence: evidence, pipeline: pipeline, run: run)
         guard streaming else { return rig }
         #expect(await eventually { phases.all.contains(.awaitingRandomAccess) || phases.all.contains(.failed) })
         try #require(!phases.all.contains(.failed), "negotiation failed: \(phases.all)")
@@ -2372,6 +2392,39 @@ struct SessionControlTests {
         #expect(failure == nil)
     }
 
+    enum Ending: Sendable { case closed, mediaLost }
+
+    /// A resize waits for its input release to be sent when the session ends,
+    /// closed or because its media was lost; the release then completes. A
+    /// session that is ending only ends: it reports no resize.
+    @Test(arguments: [Ending.closed, .mediaLost])
+    func aResizeResumingAfterTheSessionEndedReportsNoProgress(_ ending: Ending) async throws {
+        let rig = try await connect()
+        let session = rig.session, peer = rig.peer, gate = rig.gate, base = rig.base, pipeline = rig.pipeline
+        await session.dispatchInput(.buttons(point, 1), epoch: rig.epoch)       // a press the resize has to release
+        #expect(await eventually { await peer.pointerMasks(from: base) == [1] })
+        gate.close()
+        let resize = Task { [moreSpace] in await session.requestResize(moreSpace) }
+        #expect(await eventually { gate.waiting == 1 })                         // the release is in flight
+        let close: Task<Void, Never>?
+        switch ending {
+        case .closed:
+            close = Task { await session.disconnect() }
+        case .mediaLost:
+            close = nil
+            pipeline.queue.async { pipeline.onFailure?("no media (test)") }
+        }
+        let ended: SessionPhase = ending == .closed ? .disconnecting : .failed
+        #expect(await eventually { rig.phases.all.contains(ended) })
+        #expect(!rig.phases.all.contains(.resizing))
+        gate.open()
+        await resize.value; await close?.value; await rig.run.value
+        #expect(await eventually { await peer.closed })
+        #expect(!rig.phases.all.contains(.resizing))
+        #expect(rig.phases.all.last == (ending == .closed ? .idle : .failed))
+        await rig.finish()
+    }
+
     /// The control channel fails while normal teardown is waiting for its
     /// release barrier: no release record may follow the failure.
     @Test func failureDuringTeardownSendsNoRelease() async throws {
@@ -2410,6 +2463,40 @@ struct SessionControlTests {
         #expect(rig.phases.all.last == .idle && !rig.phases.all.contains(.failed))
         #expect(!rig.phases.all.contains(.mediaNegotiating))
         #expect(await eventually { await rig.peer.closed })
+        rig.host.stop()
+        try? HostKeyPinStore.forget(host: Self.pinHost)
+    }
+
+    /// The host moves media to other ports while the session closes. The
+    /// negotiation waits for the old transport's stop on the media queue;
+    /// teardown begins meanwhile and stops what it owns. When the negotiation
+    /// resumes it publishes, binds and installs nothing: the stale transport
+    /// never takes the fixed ports or the pipeline's callbacks.
+    @Test func aMediaRenegotiationOverlappingTeardownStartsNothing() async throws {
+        let rig = try await connect()
+        let cleared = Recorder<Int>()
+        await rig.session.bindInput(epoch: { _, _ in }, cursor: { image, visible in if image == nil && !visible { cleared.add(1) } })
+        let release = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            rig.pipeline.queue.async { c.resume(); release.wait() }             // the media queue is held
+        }
+        try await rig.peer.sendMediaInit(audio: 59_010, video: 59_011)
+        // Entering this phase and queuing the old transport's stop happen in one actor turn.
+        #expect(await eventually { rig.phases.all.contains(.hostReconfiguring) })
+        let disconnect = Task { await rig.session.disconnect() }
+        // Teardown clears the cursor, then captures and queues its own stop, in one actor turn.
+        #expect(await eventually { !cleared.all.isEmpty })
+        release.signal()
+        await disconnect.value
+        await rig.run.value
+        let callbacksLeft = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            rig.pipeline.queue.async { c.resume(returning: rig.pipeline.onFailure != nil || rig.pipeline.onRecoveryNeeded != nil) }
+        }
+        #expect(!callbacksLeft)
+        let phases = rig.phases.all
+        let reconfiguring = try #require(phases.lastIndex(of: .hostReconfiguring))
+        #expect(!phases[reconfiguring...].contains(.mediaNegotiating) && phases.last == .idle && !phases.contains(.failed))
+        #expect(rig.evidence.value("media.message.1")?.contains("59010") == true)
         rig.host.stop()
         try? HostKeyPinStore.forget(host: Self.pinHost)
     }
@@ -2546,7 +2633,9 @@ struct SessionControlTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: "vicinia-profiles-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ProfileStore(directory: directory, legacyDefaults: nil)
-        let other = store.binding(host: "other.invalid", username: "tester")
+        let otherID = try store.create(endpoint: ConnectionEndpoint(host: "other.invalid", port: ConnectionEndpoint.defaultPort),
+                                       username: "tester").get()
+        let other = try #require(store.binding(for: otherID))
         other.save(ProfilePreferences(audio: AudioPreference(enabled: true)))
         let binding = store.binding(host: Self.pinHost, username: "tester")
         try await withController(profile: binding) { rig in

@@ -452,7 +452,7 @@ final class SessionMenuControl: SessionToolbarControl {
             children = [
                 menuAction(String(localized: "Send Clipboard to Mac…"), enabled: ready) { $0.presentClipboardSend() },
                 menuAction(String(localized: "Get Mac Clipboard"), enabled: ready) { $0.receiveClipboard() },
-                menuAction(String(localized: "Sync Automatically"), state: automatic ? .on : .off) {
+                menuAction(String(localized: "Share Clipboard"), state: automatic ? .on : .off) {
                     $0.setClipboardAutomaticSync(!automatic)
                 },
             ]

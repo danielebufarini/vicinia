@@ -769,9 +769,14 @@ final class FileTransfers {
             }
             run = { await engine.download(id, path: path, into: file, token: token, progress: progress) }
         }
+        let storage = self.storage
         Task { [weak self] in
             let result = await run()
-            self?.complete(job, result)
+            // The session view, and this owner with it, can be gone before the
+            // engine returns: nothing is published then, and only this
+            // operation's staging is removed.
+            guard let self else { return storage.discard(job.folder) }
+            complete(job, result)
         }
     }
 

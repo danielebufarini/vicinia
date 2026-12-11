@@ -4,7 +4,9 @@
 // Parameter-set harvesting (VPS/SPS/PPS keyed by pps id, accumulated across
 // groups) and IRAP gating use one decoder generation per parameter-set
 // change, random access before decode, global DONL decode order across
-// stripes and update membership in decode order. Update finality follows the
+// stripes (arrival order for a stream of single pictures, which carries no
+// DONL) and update membership in decode order. A stream that begins without a
+// random-access picture is asked for one. Update finality follows the
 // HPSS end declarations once a generation has proved them (`UpdateFinality`);
 // otherwise the 5 ms settle rule applies.
 
@@ -40,6 +42,11 @@ struct RecoveryRetry {
         guard now &- lastRequest >= Self.intervalNanos else { return .none }
         lastRequest = now
         return .request
+    }
+    /// When `poll` next repeats the request or gives up; nil while it has nothing to do.
+    var nextDeadline: UInt64? {
+        guard let since, !gaveUp else { return nil }
+        return min(since &+ Self.limitNanos, lastRequest &+ Self.intervalNanos)
     }
 }
 
@@ -170,6 +177,18 @@ struct UpdateFinality {
         return o.timestamp
     }
 
+    /// The open update under the settle rule and when `settleCandidate` names it.
+    var settleDeadline: (timestamp: UInt32, due: UInt64)? {
+        guard let o = open, !o.protected else { return nil }
+        return (o.timestamp, o.lastSubmit &+ MediaPipeline.updateSettleNanos)
+    }
+
+    /// When the open update, if protected, reaches its horizon.
+    var horizonDeadline: UInt64? {
+        guard let o = open, o.protected else { return nil }
+        return o.firstSubmit &+ Self.horizonNanos
+    }
+
     /// The settle rule closed the open update (S).
     mutating func settle() {
         unfinished = open?.timestamp
@@ -257,15 +276,46 @@ final class MediaPipeline: @unchecked Sendable {
     private let ruleOverride: StripeLayout.Rule?
     /// Live source (MediaTransport) asks the host for a new random-access point.
     var onRecoveryNeeded: ((Int) -> Void)?
+    /// One notification if the first picture of this offer needs recovery.
+    var onInitialRecovery: (() -> Void)?
     /// Recovery was given up (bounded): the session must end with this readable reason.
     var onFailure: ((String) -> Void)?
     /// Live transport callback: sends the LTRP acknowledgment for this stripe-0 DONL.
     var onReferenceAcknowledgment: ((UInt16) -> Void)?
     private var referenceAcknowledgment = ReferenceAcknowledgment()
     private var recovery = RecoveryRetry()
+    /// Session-wide. Loss, a new offer and a decoder rebuild must not
+    /// reintroduce the longer initial reorder wait after video has started.
+    private var hasAcquiredPicture = false
+    /// From a stream reset until the stream's first random-access picture
+    /// arrives or one is requested: the stream may have begun without one,
+    /// because the host sent it before this side could receive it.
+    private var startPending = true
+    /// When the first dependent picture of a stream that is still
+    /// `startPending` arrived. Once `startWaitNanos` have passed without a
+    /// random-access picture, one is requested like after a loss (`poll`).
+    /// The wait lets a random-access picture that is still arriving, or was
+    /// overtaken by a smaller picture, come first: a stream that starts in
+    /// order asks for nothing.
+    private var dependentSince: UInt64?
+    static let startWaitNanos: UInt64 = 250_000_000
     private var rebuildPolicy = DecoderRebuildPolicy()
     private var lastRandomAccessTimestamp: UInt32?
+    /// The session is kept while nothing of it can be shown (its scene is in
+    /// the background): packets are dropped on arrival, nothing is decoded and
+    /// nothing is asked of the Mac (`setHeld`).
+    private(set) var isHeld = false
+    /// The stream was taken up again and its decoder could not be made (the
+    /// hardware decoder can be unavailable for a moment as the app comes
+    /// back). No picture can end the recovery begun then, so each repeat of
+    /// its request first makes the decoder again, and the recovery's own
+    /// bound ends the attempts, saying what failed.
+    private var decoderOwed = false
+    /// What the last making of a decoder tried, for a failure that says why.
+    private var creationAttempts = "nothing tried"
     private var assembler: HEVCAssembler
+    /// Whether the stream's payloads carry a DONL (`ConnectionMode.decodingOrderNumbers`).
+    private var decodingOrderNumbers = true
     private var order = DecodeOrderBuffer()
     private var decoder: HEVCDecoder?
     private var vps: Data?, sps: Data?
@@ -298,9 +348,11 @@ final class MediaPipeline: @unchecked Sendable {
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     private var lastSubmitted: (timestamp: UInt32, lastSubmit: UInt64)?
     #endif
-    private var pollTimer: DispatchSourceTimer?
-    /// One-shot, re-armed at every submission of a still-open update (live path).
-    private var settleTimer: DispatchSourceTimer?
+    /// Live path: one timer drives `poll`. It is armed for the earliest pending
+    /// deadline and idle when nothing is pending.
+    private var deadlineTimer: DispatchSourceTimer?
+    /// The time the timer is armed for; nil when it is idle.
+    private var armedDeadline: UInt64?
     /// Settle wait (5 ms) before finalizing an open desktop update when no further stripes arrive.
     static let updateSettleNanos: UInt64 = 5_000_000
 
@@ -321,13 +373,17 @@ final class MediaPipeline: @unchecked Sendable {
     /// Live session: geometry from the media answer/layout, stripes from the
     /// observed SSRC group. Resets the stream for the new configuration.
     func configureStream(canvas: (Int, Int), stripeCount: Int, ssrcToStripe: [UInt32: Int],
-                         geometry: DesktopGeometry? = nil, offerID: UInt64 = 0) {
+                         decodingOrderNumbers: Bool = true, geometry: DesktopGeometry? = nil, offerID: UInt64 = 0) {
         dispatchPrecondition(condition: .onQueue(queue))
         self.offerID = offerID
         resetStream()
         self.canvas = (canvas.0, canvas.1)
         self.geometry = geometry
         self.stripeCount = stripeCount
+        if decodingOrderNumbers != self.decodingOrderNumbers {
+            self.decodingOrderNumbers = decodingOrderNumbers
+            assembler = makeAssembler()
+        }
         updateStripeMap(ssrcToStripe)
         evidence.set("media.canvas", "\(canvas.0)x\(canvas.1) stripes \(stripeCount)")
     }
@@ -337,7 +393,14 @@ final class MediaPipeline: @unchecked Sendable {
         guard map != ssrcToStripe else { return }
         resetStream()                           // another SSRC group is another stream
         ssrcToStripe = map
-        assembler = HEVCAssembler(stripeForSSRC: { map[$0] })
+        assembler = makeAssembler()
+    }
+
+    private func makeAssembler() -> HEVCAssembler {
+        let map = ssrcToStripe
+        let assembler = HEVCAssembler(decodingOrderNumbers: decodingOrderNumbers, stripeForSSRC: { map[$0] })
+        assembler.acquiringFirstPicture = !decodingOrderNumbers && !hasAcquiredPicture
+        return assembler
     }
 
     // MARK: queue-confined API
@@ -348,8 +411,68 @@ final class MediaPipeline: @unchecked Sendable {
 
     func ingest(_ packet: Data, arrival: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
-        for output in assembler.ingest(packet, arrivalNanos: arrival) { handle(output, now: arrival) }
+        guard !isHeld else { return }
+        finishBatch(assembler.ingest(packet, arrivalNanos: arrival), now: arrival)
+    }
+
+    /// A packet that is already parsed (the live path parses each datagram once).
+    func ingest(_ packet: RTPPacket, arrival: UInt64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isHeld else { return }
+        finishBatch(assembler.ingest(packet, arrivalNanos: arrival), now: arrival)
+    }
+
+    /// Holds the stream while nothing of it can be shown, and takes it up
+    /// again. Held, the stream is treated as lost from here on: what was being
+    /// assembled or awaited is dropped, the hardware decoder is released, and
+    /// no recovery is requested or pursued, so nothing is decoded and no
+    /// bounded wait ends the session meanwhile. Taken up again, the decoder is
+    /// rebuilt from the parameter sets the stream gave (the system may have
+    /// invalidated the earlier one) and one random-access picture is asked
+    /// for, exactly as after a loss: the desktop shown stays until it arrives,
+    /// and the usual bounds apply if it does not. A decoder that cannot be
+    /// made then is made again at each repeat of that request (`decoderOwed`).
+    /// The stream itself (its parameter sets, its stripe group, its keys) is
+    /// kept: the same session goes on.
+    func setHeld(_ held: Bool, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard held != isHeld else { return }
+        isHeld = held
+        if held {
+            awaitingRandomAccess = true
+            startPending = false
+            dependentSince = nil
+            referenceAcknowledgment.drop()
+            abandonOpenUpdate()
+            assembler.reset()
+            order.reset()
+            recovery = RecoveryRetry()
+            decoder?.invalidate()
+            decoder = nil
+            decoderOwed = false
+        } else {
+            if let vps, let sps, !pps.isEmpty {
+                rebuildDecoder(vps: vps, sps: sps)
+                decoderOwed = decoder == nil
+            }
+            beginRecovery(stripe: 0, now: now)
+            armDeadline()
+        }
+    }
+
+    /// Makes again the decoder a stream taken up again still owes, before
+    /// the random-access picture that is about to be asked for.
+    private func makeOwedDecoder() {
+        guard decoderOwed, let vps, let sps else { return }
+        counters.update { $0.decoderRebuilds += 1 }
+        rebuildDecoder(vps: vps, sps: sps)
+        decoderOwed = decoder == nil
+    }
+
+    private func finishBatch(_ outputs: [AssemblerOutput], now: UInt64) {
+        for output in outputs { handle(output, now: now) }
         flushReferenceAcknowledgment()
+        armDeadline()
     }
 
     /// LTRP acknowledgments for the current offer, as negotiated by the transport.
@@ -387,9 +510,10 @@ final class MediaPipeline: @unchecked Sendable {
 
     /// Expires assembler gaps/markers and decode-order gaps, closes settled
     /// updates and abandons a protected update at its horizon when no packet
-    /// arrives (replay pump, live `startPolling`).
+    /// arrives (replay pump, live deadline timer).
     func poll(now: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
+        guard !isHeld else { return }                   // nothing is pending while the stream is held
         for output in assembler.poll(now: now) { handle(output, now: now) }
         for event in order.poll(now: now) { handle(event, now: now) }
         if let ts = finality.settleCandidate(now: now),
@@ -406,53 +530,83 @@ final class MediaPipeline: @unchecked Sendable {
             beginRecovery(stripe: 0, now: now)
             for event in order.realign(now: now) { handle(event, now: now) }
         }
+        if let since = dependentSince, now &- since >= Self.startWaitNanos {
+            // The stream began without a random-access picture and none came
+            // by itself. Whatever decode order still holds precedes the one
+            // that is asked for now.
+            beginRecovery(stripe: 0, now: now)
+        }
         switch recovery.poll(now: now) {
         case .none: break
         case .request:                                  // the earlier request or its answer was lost
             counters.update { $0.recoveryRetries += 1 }
+            makeOwedDecoder()
             onRecoveryNeeded?(0)                        // the random-access picture comes on the first stripe
         case .giveUp:
             counters.update { $0.recoveryGiveUps += 1 }
-            onFailure?("no random-access picture from the Mac for \(RecoveryRetry.limitNanos / 1_000_000_000) s after a media loss")
+            let seconds = RecoveryRetry.limitNanos / 1_000_000_000
+            onFailure?(decoderOwed
+                ? "the hardware decoder could not be made again for \(seconds) s after the stream was held (\(creationAttempts))"
+                : "no random-access picture from the Mac for \(seconds) s after a media loss")
         }
         flushReferenceAcknowledgment()
+        armDeadline()
     }
 
-    /// Live path: drives `poll` on this serial queue even when no packet arrives.
-    func startPolling(every interval: DispatchTimeInterval = .milliseconds(5)) {
+    /// The earliest time at which `poll` has something to do; nil when nothing
+    /// is pending. Every deadline at or before `now` is one that `poll(now:)`
+    /// resolves, so a timer armed for it always makes progress.
+    var nextDeadline: UInt64? {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard pollTimer == nil else { return }
-        let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
-        t.setEventHandler { [weak self] in self?.poll(now: DispatchTime.now().uptimeNanoseconds) }
+        var earliest = min(min(assembler.nextDeadline ?? .max, order.nextDeadline ?? .max),
+                           min(finality.horizonDeadline ?? .max, recovery.nextDeadline ?? .max))
+        if let dependentSince { earliest = min(earliest, dependentSince &+ Self.startWaitNanos) }
+        // An update settles only once nothing of it is still arriving. Until
+        // then its stripe waits on a deadline of the assembler or of the decode
+        // order, or on a packet: each of them is followed by this evaluation.
+        if let settle = finality.settleDeadline,
+           !assembler.isAssembling(timestamp: settle.timestamp), !order.holds(timestamp: settle.timestamp) {
+            earliest = min(earliest, settle.due)
+        }
+        return earliest == .max ? nil : earliest
+    }
+
+    /// Live path: drives `poll` on this serial queue when no packet arrives, at
+    /// the pending deadlines only (gap, marker and decode-order waits, the
+    /// settle rule, the horizon of a protected update, the wait for a stream's
+    /// first random-access picture, recovery retries).
+    func startPolling() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard deadlineTimer == nil else { return }
+        // Strict: the settle rule gates presentation and is checked when it falls due.
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            armedDeadline = nil
+            poll(now: DispatchTime.now().uptimeNanoseconds)
+        }
+        t.schedule(deadline: .distantFuture)
         t.resume()
-        pollTimer = t
+        deadlineTimer = t
+        armDeadline()
     }
 
     func stopPolling() {
         dispatchPrecondition(condition: .onQueue(queue))
-        pollTimer?.cancel()
-        pollTimer = nil
-        settleTimer?.cancel()
-        settleTimer = nil
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        armedDeadline = nil
     }
 
-    /// Measured: an update without the last stripe became final
-    /// only at the next 5 ms poll after its settle time, i.e. 5–10 ms after its
-    /// last submission. The rule is unchanged; this checks it exactly when the
-    /// settle time has passed. If a stripe is still arriving then, the periodic
-    /// poll closes the update later, as before.
-    private func armSettleCheck(lastSubmit: UInt64) {
-        guard pollTimer != nil else { return }              // live path only; replay is pumped
-        if settleTimer == nil {
-            let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-            t.setEventHandler { [weak self] in self?.poll(now: DispatchTime.now().uptimeNanoseconds) }
-            t.schedule(deadline: .distantFuture)
-            t.resume()
-            settleTimer = t
-        }
-        settleTimer?.schedule(deadline: DispatchTime(uptimeNanoseconds: lastSubmit &+ Self.updateSettleNanos),
-                              leeway: .microseconds(100))
+    /// Runs after every batch of media work. The timer is re-armed only for a
+    /// deadline earlier than the one it already waits for: packets push
+    /// deadlines back far more often than a deadline falls due, and a timer
+    /// that fires with nothing due just arms itself for the next deadline.
+    private func armDeadline() {
+        guard let deadlineTimer else { return }             // live path only; replay is pumped
+        guard let next = nextDeadline, next < armedDeadline ?? .max else { return }
+        armedDeadline = next
+        deadlineTimer.schedule(deadline: DispatchTime(uptimeNanoseconds: next), leeway: .microseconds(100))
     }
 
     /// Ends the current stream: decoder drained and invalidated off MainActor;
@@ -462,6 +616,7 @@ final class MediaPipeline: @unchecked Sendable {
         retireGeneration()
         decoder?.invalidate()
         decoder = nil
+        decoderOwed = false
         vps = nil; sps = nil; pps = [:]
         assembler.reset()
         order.reset()
@@ -475,6 +630,8 @@ final class MediaPipeline: @unchecked Sendable {
         lastSourceTimestamp = nil
         lastPictureNanos = 0; pictureRunNanos = 0
         recovery = RecoveryRetry()
+        startPending = true
+        dependentSince = nil
         rebuildPolicy = DecoderRebuildPolicy()
         lastRandomAccessTimestamp = nil
     }
@@ -532,6 +689,14 @@ final class MediaPipeline: @unchecked Sendable {
             for event in order.realign(now: now) { handle(event, now: now) }
         case .accessUnit(let au):
             counters.update { $0.accessUnits += 1 }
+            if startPending {
+                if au.containsIRAP {
+                    startPending = false
+                    dependentSince = nil
+                } else if dependentSince == nil, au.isDependentPicture {
+                    dependentSince = now                // the wait for the first random-access picture starts
+                }
+            }
             let events = order.push(au, now: now)
             let held = order.heldCount
             counters.update { $0.decodeOrderHeldMax = max($0.decodeOrderHeldMax, held) }
@@ -561,10 +726,16 @@ final class MediaPipeline: @unchecked Sendable {
     /// access point; the update being submitted can no longer be coherent.
     private func beginRecovery(stripe: Int, now: UInt64) {
         awaitingRandomAccess = true
+        startPending = false
+        dependentSince = nil
         referenceAcknowledgment.drop()          // the host must not keep a reference the client lost
         abandonOpenUpdate()
         counters.update { $0.recoveryRequests += 1 }
         recovery.begin(now: now)
+        if let onInitialRecovery {
+            self.onInitialRecovery = nil
+            onInitialRecovery()
+        }
         onRecoveryNeeded?(stripe)
     }
 
@@ -597,6 +768,8 @@ final class MediaPipeline: @unchecked Sendable {
             return
         }
         for event in order.realign(now: now) { handle(event, now: now) }
+        flushReferenceAcknowledgment()
+        armDeadline()
     }
 
     private func submit(_ au: AccessUnit, now: UInt64) {
@@ -614,7 +787,10 @@ final class MediaPipeline: @unchecked Sendable {
                 if HEVCNAL.isVCL(type) { vcl.append(nal) } else { counters.update { $0.nonVCLSkipped += 1 } }
             }
         }
-        if changed, let vps, let sps, !pps.isEmpty { rebuildDecoder(vps: vps, sps: sps) }
+        if changed, let vps, let sps, !pps.isEmpty {
+            rebuildDecoder(vps: vps, sps: sps)
+            if decoderOwed { decoderOwed = decoder == nil }
+        }
         if !vcl.isEmpty { notePicture(now: now) }
         guard let decoder, !vcl.isEmpty else {
             if !vcl.isEmpty { counters.update { $0.waitingForParameterSets += 1 } }
@@ -629,6 +805,9 @@ final class MediaPipeline: @unchecked Sendable {
                 return
             }
             awaitingRandomAccess = false
+            onInitialRecovery = nil
+            hasAcquiredPicture = true
+            assembler.acquiringFirstPicture = false
             let recoveryTime = recovery.end(now: now)
             if recoveryTime != nil {
                 counters.update {
@@ -690,8 +869,7 @@ final class MediaPipeline: @unchecked Sendable {
                                       lastStripe: au.stripe == stripeCount - 1, now: now)
         switch step {
         case .ended: mailbox.noteFinal(rtpTimestamp: au.rtpTimestamp, generation: generation, how: .endOfUpdate)
-        case .open(settles: true): armSettleCheck(lastSubmit: now)
-        case .open(settles: false), .closed: break
+        case .open, .closed: break                      // an open update closes at a deadline (`poll`)
         }
     }
 
@@ -707,6 +885,7 @@ final class MediaPipeline: @unchecked Sendable {
         retireGeneration()
         decoder?.invalidate()
         decoder = nil
+        creationAttempts = "nothing tried"
         awaitingRandomAccess = true
         referenceAcknowledgment.drop()          // a unit handed to the retired decoder generation is not confirmed
         finality = UpdateFinality()
@@ -725,9 +904,15 @@ final class MediaPipeline: @unchecked Sendable {
             canvasHeight: canvas?.height ?? perStripe * stripeCount,
             pictureWidth: parsed.codedWidth, pictureHeight: parsed.codedHeight,
             cropTop: parsed.cropTop, visibleHeight: parsed.visibleHeight, geometry: geometry, offerID: offerID)
-        guard parsed.visibleWidth == layout.canvasWidth,
+        // Stripes are exactly as wide as the canvas and cover its height; the last
+        // may reach below it. A single picture may be padded at the right and at
+        // the bottom by less than `ConnectionMode.paddingLimit`: the canvas is its
+        // top left part, and the layout clips the rest.
+        let padding = stripeCount == 1 ? ConnectionMode.paddingLimit : 1
+        guard (layout.canvasWidth ..< layout.canvasWidth + padding).contains(parsed.visibleWidth),
               (0..<stripeCount).allSatisfy({ layout.placement(stripe: $0).rows > 0 }),
-              perStripe * stripeCount >= layout.canvasHeight else {
+              perStripe * stripeCount >= layout.canvasHeight,
+              stripeCount > 1 || perStripe < layout.canvasHeight + padding else {
             evidence.set("media.geometryMismatch", "offer \(offerID): \(layout.summary); SPS \(parsed.summary)")
             return
         }
@@ -751,7 +936,11 @@ final class MediaPipeline: @unchecked Sendable {
             }
         }
         var attempts: [String] = []
-        for format in [kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, nil] as [OSType?] {
+        // Full-range output in the stream's own chroma resolution, so that no
+        // conversion runs between the decoder and the display.
+        let preferred = parsed.chromaFormatIDC == 1 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                                    : kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        for format in [preferred, nil] as [OSType?] {
             do {
                 let d = try HEVCDecoder(parameterSets: sets, generation: generation, pixelFormat: format, sink: sink)
                 decoder = d
@@ -768,6 +957,7 @@ final class MediaPipeline: @unchecked Sendable {
             }
         }
         counters.update { $0.generations += 1 }
+        creationAttempts = attempts.joined(separator: " | ")
         evidence.set([
             "decoder.creationAttempts.gen\(generation)": attempts.joined(separator: " | "),
             "sps.gen\(generation)": parsed.summary,

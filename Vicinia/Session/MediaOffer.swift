@@ -3,9 +3,10 @@
 //
 // Protobuf MediaBlob, f9 bitrate tier list, requested audio bitrate (field 4),
 // binary-plist wrapper, 0x1c layout and F5 canvas extraction. HEVC-only
-// codec bank (negotiates HEVC 4:4:4), first-video 60 fps + no-cursor flags with
-// second-video enablement cleared (0x05), Vicinia client name and the
-// device's own model/build in RemoteEndpointInfo.
+// codec bank, no-cursor flag with second-video enablement cleared, Vicinia
+// client name and the device's own model/build in RemoteEndpointInfo. The
+// connection mode chosen for the Mac settles the video stream that is asked
+// for (`ConnectionMode`).
 
 import Foundation
 import zlib
@@ -32,27 +33,73 @@ enum AudioRequest: Sendable, Equatable {
     var preferredBitRate: UInt64 { self == .requested ? 24_191 : 1_000 }
 }
 
+/// How a Mac is reached, chosen per Mac. It settles the video stream that is
+/// asked of the host; everything else about a session is the same.
+enum ConnectionMode: String, Codable, Sendable, CaseIterable {
+    /// Four 4:4:4 stripe pictures per desktop update at 60 frames a second:
+    /// the highest quality, for a path that carries tens of Mbit/s without loss.
+    case localNetwork
+    /// One 4:2:0 picture per desktop update at 30 frames a second, asked for
+    /// in its own negotiator mode: a lighter stream for a VPN, a cellular or
+    /// another constrained path.
+    case internet
+
+    /// `avcMediaStreamNegotiatorMode` of the video offer.
+    var negotiatorMode: Int { self == .localNetwork ? 7 : 5 }
+    /// Pictures per desktop update asked of the host (field 6 of the video description).
+    var tilesPerFrame: Int { self == .localNetwork ? 4 : 1 }
+    /// Pixel formats offered (field 8 of the video description): the full
+    /// set, from which the host picks 4:4:4, or the 8-bit 4:2:0 formats only.
+    var pixelFormats: UInt64 { self == .localNetwork ? 63 : 3 }
+    /// Big-endian: bit0 60 fps stream 1, bit2 do not send cursor; bit1 (stream 2) clear.
+    var configFlags: UInt32 { self == .localNetwork ? 0x05 : 0x04 }
+    /// A stripe group numbers its pictures in decoding order across its
+    /// sources (DONL). A stream of single pictures carries no such number.
+    var decodingOrderNumbers: Bool { tilesPerFrame > 1 }
+
+    /// A single picture may be larger than the desktop it carries: the host
+    /// can round its size up to the encoder's block size, and what it adds at
+    /// the right and bottom is not desktop. Less than this many pixels.
+    static let paddingLimit = 64
+
+    /// Whether an answered canvas is the desktop this mode asked for: the
+    /// display's backing size exactly, or for a single picture that size
+    /// rounded up by less than `paddingLimit`.
+    func canvasFits(_ canvas: (width: Int, height: Int), desktop: (width: Int, height: Int)) -> Bool {
+        let extra = tilesPerFrame == 1 ? Self.paddingLimit : 1
+        return (desktop.width ..< desktop.width + extra).contains(canvas.width)
+            && (desktop.height ..< desktop.height + extra).contains(canvas.height)
+    }
+}
+
 struct MediaOffer {
     let message: [UInt8]          // complete 0x1c message (to be record-encrypted)
     let keys: MediaKeys
     let videoSSRC: UInt32         // our viewer SSRC on the video leg
     let audioSSRC: UInt32
-    static let tilesPerFrame = 4
-    /// Big-endian: bit0 60 fps stream 1, bit2 do not send cursor; bit1 (stream 2) clear.
-    static let configFlags: UInt32 = 0x05
+
+    /// Whether an answer settles the stream that was offered: it must confirm
+    /// the offered picture count. Any other answered count is another stream
+    /// structure, never taken for the offered one. An answer that names no
+    /// count leaves the offered one, which is the most the host sends; the
+    /// stream's own parameter sets must then still fit the canvas.
+    static func answerConfirms(tiles answered: Int?, offered: Int) -> Bool {
+        (answered ?? offered) == offered
+    }
 
     static func make(clientName: String, hardwareModel: String, osBuild: String,
-                     audio: AudioRequest = .suppressed) throws -> MediaOffer {
+                     audio: AudioRequest = .suppressed, mode: ConnectionMode = .localNetwork) throws -> MediaOffer {
         let keys = try MediaKeys.random()
         let rnd = try Crypto.randomBytes(8)
         let videoSSRC = rnd[0..<4].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         let audioSSRC = rnd[4..<8].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         let endpoint = remoteEndpointInfo(hardwareModel: hardwareModel, osBuild: osBuild)
-        let video = try plist(mode: 7, blob: mediaBlob(video: true, sessionID: videoSSRC, clientName: clientName),
+        let video = try plist(mode: mode.negotiatorMode,
+                              blob: mediaBlob(video: true, sessionID: videoSSRC, clientName: clientName, mode: mode),
                               endpoint: endpoint)
         let audioOffer = try plist(mode: 8, blob: mediaBlob(video: false, sessionID: audioSSRC, clientName: clientName,
                                                          audio: audio), endpoint: endpoint)
-        return MediaOffer(message: try build0x1c(audio: audioOffer, video: video, keys: keys),
+        return MediaOffer(message: try build0x1c(audio: audioOffer, video: video, keys: keys, flags: mode.configFlags),
                           keys: keys, videoSSRC: videoSSRC, audioSSRC: audioSSRC)
     }
 
@@ -76,17 +123,17 @@ struct MediaOffer {
 
     static func mediaBlob(video: Bool, sessionID: UInt32, clientName: String,
                           timestampNanos: UInt64 = UInt64(Date().timeIntervalSince1970 * 1e9),
-                          audio: AudioRequest = .suppressed) -> [UInt8] {
+                          audio: AudioRequest = .suppressed, mode: ConnectionMode = .localNetwork) -> [UInt8] {
         let desc: [UInt8]
         if video {
             let res = fieldVarint(1, 1) + fieldVarint(2, 1) + fieldVarint(3, 50115) + fieldVarint(4, 0)
             let resAlt = fieldVarint(1, 1) + fieldVarint(2, 2) + fieldVarint(3, 50115) + fieldVarint(4, 0)
-            // Codec constant 100 with this parameter string negotiates HEVC 4:4:4 with the host.
+            // Codec constant 100 with this parameter string negotiates HEVC with the host.
             let params = Array("FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;AR:16/9,5/8;XR:16/9,5/8;".utf8)
             let bank = fieldVarint(1, 100) + fieldBytes(2, res) + fieldBytes(2, resAlt)
                 + fieldBytes(3, params) + fieldVarint(4, 14)
             let d = fieldVarint(1, UInt64(sessionID)) + fieldVarint(2, 1) + fieldBytes(3, bank)
-                + fieldVarint(6, UInt64(tilesPerFrame)) + fieldVarint(7, 1) + fieldVarint(8, 63)
+                + fieldVarint(6, UInt64(mode.tilesPerFrame)) + fieldVarint(7, 1) + fieldVarint(8, mode.pixelFormats)
                 + fieldVarint(9, 1) + fieldVarint(12, 1)
             desc = fieldBytes(5, d)
         } else {
@@ -120,14 +167,14 @@ struct MediaOffer {
         return [UInt8](try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0))
     }
 
-    static func build0x1c(audio: [UInt8], video: [UInt8], keys: MediaKeys) throws -> [UInt8] {
+    static func build0x1c(audio: [UInt8], video: [UInt8], keys: MediaKeys, flags: UInt32) throws -> [UInt8] {
         let total = audio.count + video.count + 0xD8
         guard total + 4 <= 0xFFFF else { throw WireError.invalid("offer size") }
         var b = [UInt8](repeating: 0, count: total + 4)
         b[0] = 0x1C
         b.putU16(UInt16(total), at: 2)
         b.putU16(3, at: 4)
-        b.putU32(configFlags, at: 6)
+        b.putU32(flags, at: 6)
         b.putU16(UInt16(audio.count), at: 10)
         b.putU16(UInt16(video.count), at: 12)
         b.replaceSubrange(0x14 ..< 0x24, with: try Crypto.randomBytes(16))      // CallID UUID bytes
@@ -189,36 +236,51 @@ struct MediaOffer {
         return (18 ..< 18 + a, 18 + a ..< 18 + a + v, 18 + a + v ..< 18 + a + v + v2)
     }
 
+    /// What the video answer's stream description settles, each field read by
+    /// itself: one that is missing takes no other with it.
+    struct VideoAnswer: Equatable, Sendable {
+        /// Stripe pictures per update (field 6), when it names a count.
+        var tiles: Int?
+        var ltrp: LTRPNegotiation
+    }
+
     /// LTRP flag of the video answer only (field 7 of the first field-5 stream
     /// description of the video blob); the audio and second-video blobs are never read.
-    static func videoLTRP(inAnswer body: [UInt8]) -> LTRPNegotiation {
-        guard let blobs = answerBlobs(body) else { return .unparseable("answer layout") }
+    static func videoLTRP(inAnswer body: [UInt8]) -> LTRPNegotiation { videoAnswer(body).ltrp }
+
+    /// The first field-5 stream description of the video blob of an answer; the
+    /// audio and second-video blobs are never read.
+    static func videoAnswer(_ body: [UInt8]) -> VideoAnswer {
+        func unread(_ ltrp: LTRPNegotiation) -> VideoAnswer { VideoAnswer(ltrp: ltrp) }
+        guard let blobs = answerBlobs(body) else { return unread(.unparseable("answer layout")) }
         let blob = Array(body[blobs.video])
-        guard !blob.isEmpty else { return .absent("empty video answer") }
+        guard !blob.isEmpty else { return unread(.absent("empty video answer")) }
         let compressed: [UInt8]
         if blob.starts(with: Array("bplist".utf8)) {
             guard let dict = try? PropertyListSerialization.propertyList(from: Data(blob), format: nil) as? [String: Any],
                   let data = dict["avcMediaStreamNegotiatorMediaBlob"] as? Data else {
-                return .unparseable("video property list")
+                return unread(.unparseable("video property list"))
             }
             compressed = [UInt8](data)
         } else {
             compressed = blob                       // bare negotiator blob (offer without endpoint information)
         }
-        guard let pb = try? zlibDecompress(compressed, limit: 1 << 20) else { return .unparseable("video negotiator blob") }
+        guard let pb = try? zlibDecompress(compressed, limit: 1 << 20) else { return unread(.unparseable("video negotiator blob")) }
         var it = ProtoIterator(pb), stream: [UInt8]?
         while let (field, wire, _, bytes) = it.next() {
             if field == 5, wire == 2, stream == nil { stream = bytes }
         }
-        guard it.isAtEnd else { return .unparseable("video negotiator protobuf") }
-        guard let stream else { return .absent("no video stream description") }
-        var sub = ProtoIterator(stream), ltrp: UInt64?
+        guard it.isAtEnd else { return unread(.unparseable("video negotiator protobuf")) }
+        guard let stream else { return unread(.absent("no video stream description")) }
+        var sub = ProtoIterator(stream), tiles: UInt64?, ltrp: UInt64?
         while let (field, wire, value, _) = sub.next() {
-            if field == 7, wire == 0, ltrp == nil { ltrp = value }
+            guard wire == 0 else { continue }
+            if field == 6, tiles == nil { tiles = value }
+            if field == 7, ltrp == nil { ltrp = value }
         }
-        guard sub.isAtEnd else { return .unparseable("video stream description") }
-        guard let ltrp else { return .absent("no field 5.7") }
-        return ltrp != 0 ? .enabled : .disabled
+        guard sub.isAtEnd else { return unread(.unparseable("video stream description")) }
+        return VideoAnswer(tiles: tiles.map { Int(clamping: $0) },
+                           ltrp: ltrp.map { $0 != 0 ? .enabled : .disabled } ?? .absent("no field 5.7"))
     }
 
     private static func firstIndex(of needle: [UInt8], in hay: [UInt8], from: Int) -> Int? {

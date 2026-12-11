@@ -8,31 +8,47 @@
 // before the pasteboard write. State is serial on the main actor.
 //
 // Clipboard policy:
-// - Automatic sync is opt-in. Manual Send and Receive always work.
-// - Nothing is sent automatically when a session starts, or after a device
-//   lock: the first observed change count is the baseline.
-// - Explicit sending uses the system paste control. Automatic sending reads
-//   the pasteboard programmatically on the main actor and may prompt for
-//   access. Denial, unreadable content or timeout can pause automatic reads.
-//   The paste control remains available. Re-enabling automatic sync resumes
-//   reads from the current change count. The provider deadline applies after
-//   the UIKit getter returns. Programmatic reads run outside the synchronous
-//   scene-activation callbacks and at most once per local change.
-// - Local triggers are a change notification, a return to active, and a
-//   metadata check on the session timer. The check runs at most once a second
-//   while the scene is active, authorized and automatic sync is enabled.
-//   A copy from another app can advance the count without a notification.
-//   Comparing the count lets the bridge detect that copy without reading
-//   an unchanged clipboard. An advance triggers at most one content read
-//   across all three triggers.
+// - Nothing leaves this device unless the user asks: Send Clipboard to Mac
+//   (the system paste control), or a paste on the desktop while automatic
+//   sync is on. The bridge never reads the pasteboard on its own: the read
+//   behind a paste is the one the system's paste action or paste control
+//   allows, and it is made only when the content is needed.
+// - Automatic sync is opt-in. While it is on, the Mac's clipboard is fetched
+//   whenever the Mac announces a change, and a paste first brings this
+//   device's clipboard to the Mac when it may be the newer copy. Manual Send
+//   and Receive always work.
+// - A paste brings nothing over, and the Mac pastes what it has, when this
+//   device cannot hold a newer copy: the clipboard still carries the mark of
+//   content the app wrote from a Mac, it holds nothing shareable, or its
+//   change count equals the one noted when the Mac last announced a copy of
+//   its own, when content was last sent, written or refused, or when a copy
+//   shortcut last went to the Mac. Only equal counts are evidence: the count
+//   also advances without a copy, so an advance leads to a read, never to a
+//   send by itself.
+// - Otherwise the paste reads the clipboard. Content the bridge already read
+//   for the Mac, and then sent or kept back, is not newer: the Mac pastes
+//   what it has. Other content is sent, and the Mac's paste follows only once
+//   the message is handed to the network. At the first paste of a session the
+//   content is therefore taken as the newer copy: nothing tells it from an
+//   older one.
+// - The exception is a clipboard the Mac announced and this device does not
+//   hold (unsupported, too large, not applied). Content is then sent only
+//   when it is certainly a later copy: it differs from what the device held
+//   at the announcement (the app's mark, or content the bridge had read at
+//   that same change count) or from what the bridge has read since.
+//   Otherwise which copy is newer cannot be told: the paste sends nothing,
+//   pastes nothing and says so, once; explicit Send still sends.
+// - A paste whose content is not sent pastes nothing, so the Mac never
+//   pastes other content in its place unannounced. Once the user was told
+//   why, a paste repeated on the unchanged clipboard pastes what the Mac has.
 // - Automatic receive protects newer local copies. Explicit receive may
 //   replace a copy made while waiting. Both keep local content if a send
 //   intervened or is active, and request again if the Mac announced a newer
 //   copy. Messages travel in one ordered stream, so an answer can reflect
 //   only this bridge's sends that precede its request. The answer resolves
-//   those outstanding echoes (bounded). An echo is never applied automatically, whatever
-//   was copied since. A repeated identical copy is a new change and is sent
-//   again; a resolved echo never suppresses a later identical Mac copy.
+//   those outstanding echoes (bounded). An echo is never applied
+//   automatically, whatever was copied since; a resolved echo never
+//   suppresses a later identical Mac copy.
 // - Ordering: a send's place in wire order and its local work are fixed
 //   together, when it is queued. Its outcome is recorded in the step that
 //   learns it, before any later message or anything awaiting the send resumes.
@@ -45,12 +61,9 @@
 //   then may be unsolicited or stale and is ignored. A request
 //   that is not submitted ends the fetch in the step that learns it. A request
 //   whose fetch was abandoned while it waited is never sent.
-// - Baseline: while unauthorized the baseline stays unset, whatever
-//   is toggled; the next grant sets it. Turning automatic sync on while
-//   authorized starts from the current copy. Neither ever uploads earlier content.
-// - Automatic reads start only while the session allows them (its
-//   scene active, the session running), on every path, deferred ones included.
-//   A change seen meanwhile is read on the next activation or check.
+// - Each session starts from nothing: no count, content, fingerprint or
+//   pending operation crosses sessions. Only the mark on the pasteboard
+//   itself outlives one, and it says nothing but "written from a Mac".
 // - Empty, unsupported, malformed or oversize content never replaces a
 //   valid clipboard. Nothing is persisted or logged; fingerprints live in memory only.
 
@@ -65,23 +78,35 @@ import UniformTypeIdentifiers
     var changeCount: Int { get }
     /// Whether shareable content may be present, checked without a paste prompt.
     var mayHaveShareableContent: Bool { get }
-    /// Programmatic read: the system may ask the user; empty when not allowed.
+    /// Whether the content is still what `write` put there, checked without a
+    /// paste prompt: anything copied since removes the mark.
+    var holdsMacContent: Bool { get }
+    /// Reads the items. Outside the system's paste action the system may ask
+    /// the user; empty when not allowed.
     func itemProviders() -> [NSItemProvider]
-    /// Replaces the pasteboard with these items, on this device only.
+    /// Replaces the pasteboard with these items, marked as written from a
+    /// Mac, on this device only.
     func write(_ items: [ClipboardItem])
 }
 
 @MainActor final class SystemPasteboard: LocalPasteboard {
-    private var board: UIPasteboard { .general }
+    private let board: UIPasteboard
+    /// The general pasteboard in the app; a test uses one of its own.
+    init(_ board: UIPasteboard = .general) { self.board = board }
     var changeCount: Int { board.changeCount }
     var mayHaveShareableContent: Bool {
         board.hasStrings || board.hasURLs || board.hasImages
             || board.contains(pasteboardTypes: [ClipboardFormats.rtf, ClipboardFormats.html])
     }
+    var holdsMacContent: Bool { board.contains(pasteboardTypes: [ClipboardFormats.fromMac]) }
     func itemProviders() -> [NSItemProvider] { board.itemProviders }
     func write(_ items: [ClipboardItem]) {
+        var objects = items.map(Self.objects)
+        // The mark is one more representation of the first item: it carries
+        // nothing and goes with the content when anything else is copied.
+        if !objects.isEmpty { objects[0][ClipboardFormats.fromMac] = Data([1]) }
         // Local only: content of the Mac is not handed on to Universal Clipboard.
-        board.setItems(items.map(Self.objects), options: [.localOnly: true])
+        board.setItems(objects, options: [.localOnly: true])
     }
 
     private static func objects(_ item: ClipboardItem) -> [String: Any] {
@@ -212,7 +237,7 @@ final class ClipboardBridge {
         case unsupportedToSend, unsupportedFromMac, unreadableFromMac, unreadableLocal
         case tooLargeToSend(bytes: Int, limit: Int), tooLargeToReceive(bytes: Int, limit: Int)
         case tooManyItemsToSend(limit: Int), tooManyItemsFromMac(limit: Int)
-        case localWorkChanged, automaticSendPaused, automaticReadTimedOut, busy, noAnswer, unavailable
+        case localWorkChanged, macMayBeNewer, busy, noAnswer, unavailable
 
         @MainActor var message: String {
             let device = UIDevice.current.userInterfaceIdiom == .pad ? String(localized: "iPad") : String(localized: "iPhone")
@@ -241,10 +266,8 @@ final class ClipboardBridge {
             case .tooManyItemsFromMac(let limit):
                 String(localized: "Not copied: the Mac clipboard has more than \(limit) items. The clipboard of this \(device) was kept.")
             case .localWorkChanged: String(localized: "Another clipboard operation occurred while receiving. Your clipboard was kept.")
-            case .automaticSendPaused:
-                String(localized: "Automatic sending is paused: paste was not allowed. Use Send Clipboard to Mac in Options.")
-            case .automaticReadTimedOut:
-                String(localized: "Automatic sending is paused: reading the clipboard timed out. Use Send Clipboard to Mac in Options, or turn Sync Automatically off and on to resume.")
+            case .macMayBeNewer:
+                String(localized: "Not pasted: the Mac clipboard may be newer than the clipboard of this \(device). Paste again for the Mac clipboard, or use Send Clipboard to Mac from Clipboard in session controls.")
             case .busy: String(localized: "The clipboard is busy. Try again in a moment.")
             case .noAnswer: String(localized: "The Mac did not send its clipboard.")
             case .unavailable: String(localized: "The clipboard is available while the session is active.")
@@ -252,19 +275,30 @@ final class ClipboardBridge {
         }
     }
 
+    /// What a paste on the desktop does next.
+    enum Paste {
+        /// Nothing to bring over: the Mac pastes what it has.
+        case now
+        /// This device's clipboard is read for the Mac. True: the Mac may
+        /// paste, because the content was handed to the network or the Mac
+        /// needs none of it. False: nothing is pasted, and a notice says why
+        /// unless the session itself is going.
+        case after(Task<Bool, Never>)
+        /// Nothing is pasted; a notice says why.
+        case declined
+    }
+
     private(set) var automaticSync: Bool
     private(set) var isAuthorized = false
     private(set) var notice: Notice?
-    /// The system refused, or failed, an automatic read: not tried again in this session.
-    private(set) var automaticReadPaused = false
+    /// A paste on the desktop first brings this device's clipboard to the Mac.
+    var pasteBringsClipboard: Bool { automaticSync && isAuthorized }
 
     @ObservationIgnored private var authorization: FeatureAuthorization?
     @ObservationIgnored private var ended = false
     @ObservationIgnored private let pasteboard: any LocalPasteboard
     @ObservationIgnored private let send: @MainActor ([UInt8], FeatureAuthorization) async -> AccessoryOutcome
     @ObservationIgnored private let saveAutomaticSync: @MainActor (Bool) -> Void
-    /// Whether an automatic (programmatic) read may start now, as determined by the session.
-    @ObservationIgnored private let automaticReadAllowed: @MainActor () -> Bool
     typealias OutboundEncoder = @Sendable ([ClipboardItem], ClipboardLimits, Int) async
         -> Result<ClipboardFormats.Outbound, ClipboardIssue>
     @ObservationIgnored private let encodeOutbound: OutboundEncoder
@@ -280,12 +314,35 @@ final class ClipboardBridge {
     }
 
     // Session dedup and freshness memory: in memory only, reset by a device lock.
-    @ObservationIgnored private var observedChangeCount: Int?
     @ObservationIgnored private var ownWriteChangeCount: Int?
+    /// The change count at which this device's clipboard was last known not
+    /// to be newer than the Mac's (nil: not known). Equal counts prove that
+    /// nothing was copied here since; any other count proves nothing.
+    @ObservationIgnored private var settledCount: Int?
+    /// The change count at which the bridge last read this device's clipboard
+    /// for the Mac, or wrote it, and what it read then (nil: nothing that can
+    /// be sent, or the Mac's content, which is recognised by its mark).
+    @ObservationIgnored private var identifiedCount: Int?
+    @ObservationIgnored private var identifiedContent: ClipboardFingerprint?
+    /// How the Mac's clipboard stands to this device's.
+    private enum Remote: Equatable {
+        /// Nothing announced that this device does not hold or has not replaced.
+        case level
+        /// Announced, and not held here. `overKnown`: the bridge could
+        /// identify what this device held then, so different content found
+        /// later is a later copy. False: it cannot tell.
+        case ahead(overKnown: Bool)
+    }
+    /// Not content: a device lock keeps it, and only forgets what was identified.
+    @ObservationIgnored private var remote = Remote.level
     /// Sends not yet resolved by an answer to a later request (bounded, oldest first).
     @ObservationIgnored private var outstandingEchoes: [SentCopy] = []
     @ObservationIgnored private var lastApplied: ClipboardFingerprint?
     @ObservationIgnored private var remoteRevision: UInt64 = 0
+    /// The Mac announced a copy while nothing was granted (the session was
+    /// kept with its scene in the background): this device's clipboard is not
+    /// looked at then, and the announcement is taken up at the next grant.
+    @ObservationIgnored private var announcedWhileRevoked = false
     /// Advances when a local send starts and when it is queued for the wire.
     @ObservationIgnored private var localWork: UInt64 = 0
     @ObservationIgnored private var wireSerial: UInt64 = 0
@@ -295,13 +352,11 @@ final class ClipboardBridge {
     @ObservationIgnored private var monitoring = Monitoring.off
     private struct LocalSend {
         let id: UInt64
-        let manual: Bool
-        var task: Task<Void, Never>?
+        var task: Task<Bool, Never>?
         var queuedPayload: ClipboardFormats.Outbound?
     }
     @ObservationIgnored private var localSend: LocalSend?
     @ObservationIgnored private var lastLocalSendID: UInt64 = 0
-    @ObservationIgnored private var pendingLocalCheck = false
     @ObservationIgnored private var wireTail: Task<AccessoryOutcome, Never>?
     @ObservationIgnored private var noticeSerial: UInt64 = 0
 
@@ -324,7 +379,6 @@ final class ClipboardBridge {
          maxMessage: Int = HPSSSession.accessoryBudget,
          send: @escaping @MainActor ([UInt8], FeatureAuthorization) async -> AccessoryOutcome,
          saveAutomaticSync: @escaping @MainActor (Bool) -> Void,
-         automaticReadAllowed: @escaping @MainActor () -> Bool = { true },
          readDeadline: @escaping @MainActor () -> ClipboardReadDeadline = { .init() },
          encodeOutbound: @escaping OutboundEncoder = ClipboardBridge.encode) {
         self.automaticSync = automaticSync
@@ -333,7 +387,6 @@ final class ClipboardBridge {
         self.maxMessage = maxMessage
         self.send = send
         self.saveAutomaticSync = saveAutomaticSync
-        self.automaticReadAllowed = automaticReadAllowed
         self.readDeadline = readDeadline
         self.encodeOutbound = encodeOutbound
     }
@@ -353,12 +406,9 @@ final class ClipboardBridge {
         authorization = granted
         isAuthorized = true
         enableMonitoring()
-        if observedChangeCount == nil {
-            observedChangeCount = pasteboard.changeCount   // baseline: earlier content is never sent automatically
-        } else {
-            // A copy made while this session was in the background: read after
-            // the activation completes, never inside the grant itself.
-            Task { @MainActor [weak self] in self?.localPasteboardChanged() }
+        if announcedWhileRevoked {
+            announcedWhileRevoked = false
+            remoteAnnounced(late: true, granted)
         }
     }
 
@@ -368,7 +418,6 @@ final class ClipboardBridge {
         cancelLocalSend()
         isAuthorized = false
         fetch = nil
-        pendingLocalCheck = false
         if reason == .deviceLock { resetMemory() }
     }
 
@@ -381,8 +430,11 @@ final class ClipboardBridge {
 
     private func resetMemory() {
         memoryEpoch &+= 1
-        observedChangeCount = nil
         ownWriteChangeCount = nil
+        settledCount = nil
+        identifiedCount = nil
+        identifiedContent = nil
+        if remote != .level { remote = .ahead(overKnown: false) }
         outstandingEchoes.removeAll()
         lastApplied = nil
     }
@@ -407,16 +459,7 @@ final class ClipboardBridge {
         guard !ended, on != automaticSync else { return }
         automaticSync = on
         saveAutomaticSync(on)
-        if on {
-            automaticReadPaused = false
-            // Only copies made from now on. Unauthorized (before the first grant,
-            // after a lock or a background): unset, so the next grant sets it.
-            observedChangeCount = authorization != nil ? pasteboard.changeCount : nil
-        } else {
-            pendingLocalCheck = false
-            if fetch?.manual == false { fetch = nil }
-            if localSend?.manual == false { cancelLocalSend() }
-        }
+        if !on, fetch?.manual == false { fetch = nil }
     }
 
     /// Send local: items from the system paste control.
@@ -424,9 +467,7 @@ final class ClipboardBridge {
         guard let current = authorization else { return post(.unavailable) }
         guard !providers.isEmpty else { return post(.nothingToSend) }
         guard !isSending else { return post(.busy) }
-        let count = pasteboard.changeCount
-        observedChangeCount = count                        // handled: automatic sync does not resend it
-        sendLocal(changeCount: count, manual: true, authorization: current) { providers }
+        sendLocal(pasting: false, authorization: current) { providers }
     }
 
     /// Receive current Mac.
@@ -436,58 +477,93 @@ final class ClipboardBridge {
         startFetch(manual: true, current)
     }
 
+    /// A paste on the desktop, asked through the system's paste action or
+    /// paste control. `read` gives the clipboard's items; it is called at
+    /// once, inside this call, and only when the content is needed.
+    func paste(_ read: () -> [NSItemProvider]) -> Paste {
+        guard let current = authorization, automaticSync else { return .now }
+        // Equal counts: nothing was copied here since the clipboard was
+        // settled. The mark: the content is what the app wrote from a Mac.
+        if pasteboard.changeCount == settledCount || pasteboard.holdsMacContent
+            || !pasteboard.mayHaveShareableContent { return .now }
+        guard !isSending else { post(.busy); return .declined }
+        return sendLocal(pasting: true, authorization: current, readProviders: read).map(Paste.after) ?? .declined
+    }
+
+    /// A copy or cut shortcut went to the Mac: its clipboard is about to
+    /// change, and the announcement can only arrive later. What this device
+    /// holds now is older than that copy. Only the count is noted: a shortcut
+    /// that copied nothing must not hold back a later copy made here.
+    func copyingOnMac() {
+        guard !ended else { return }
+        settledCount = pasteboard.changeCount
+    }
+
     // MARK: local → Mac
 
-    /// The local pasteboard changed, the scene became active again, or the
-    /// session's once-a-second check: reads only if the change count moved.
-    func localPasteboardChanged() {
-        guard let current = authorization, automaticSync, !automaticReadPaused else { return }
-        guard automaticReadAllowed() else { return }      // An inactive scene leaves the change unobserved.
-        let count = pasteboard.changeCount
-        guard count != observedChangeCount else { return }
-        guard count != ownWriteChangeCount else { observedChangeCount = count; return } // the bridge's own write
-        guard !isSending else { pendingLocalCheck = true; return }
-        observedChangeCount = count                       // at most one read per change: no repeated prompt
-        guard pasteboard.mayHaveShareableContent else { return } // nothing shareable: the Mac keeps its clipboard
-        sendLocal(changeCount: count, manual: false, authorization: current) {
-            pasteboard.itemProviders()                            // the system may ask the user here
+    /// The bridge read this device's clipboard for the Mac at `changeCount`
+    /// and found `content` (nil: nothing that can be sent). Until the count
+    /// moves nothing here is newer than that, and different content found
+    /// later is a later copy: later, too, than a clipboard the Mac announced
+    /// before this read.
+    private func identified(_ content: ClipboardFingerprint?, at changeCount: Int) {
+        settledCount = changeCount
+        identifiedCount = changeCount
+        identifiedContent = content
+        if remote != .level { remote = .ahead(overKnown: true) }
+    }
+
+    /// Nothing could be read, and the user is told: a paste repeated on the
+    /// unchanged clipboard pastes what the Mac has. What the clipboard holds
+    /// stays unknown.
+    private func unreadable(at changeCount: Int) {
+        settledCount = changeCount
+        post(.unreadableLocal)
+    }
+
+    private static func notice(notSending issue: ClipboardIssue) -> Notice {
+        switch issue {
+        case .empty, .malformed: .nothingToSend
+        case .unsupported: .unsupportedToSend
+        case .tooLarge(let bytes, let limit): .tooLargeToSend(bytes: bytes, limit: limit)
+        case .tooManyItems(let limit): .tooManyItemsToSend(limit: limit)
+        case .unreadable: .unreadableLocal
         }
     }
 
-    private func pauseAutomaticReads(_ notice: Notice = .automaticSendPaused) {
-        automaticReadPaused = true
-        post(notice)
-    }
-
-    private func sendLocal(changeCount: Int, manual: Bool, authorization granted: FeatureAuthorization,
-                           readProviders: () -> [NSItemProvider]) {
+    /// Reads, encodes and queues this device's clipboard: always for the
+    /// user, by Send or by a paste. nil: nothing could be read, and a notice
+    /// says so. The task's value is what a paste waits for: whether the Mac
+    /// may paste now.
+    @discardableResult
+    private func sendLocal(pasting: Bool, authorization granted: FeatureAuthorization,
+                           readProviders: () -> [NSItemProvider]) -> Task<Bool, Never>? {
         lastLocalSendID &+= 1
         let id = lastLocalSendID
-        localSend = LocalSend(id: id, manual: manual)
+        let changeCount = pasteboard.changeCount
+        localSend = LocalSend(id: id)
         localWork &+= 1                                    // an answer requested before this is older
         let providers = readProviders()
-        guard localSend?.id == id else { return }
+        guard localSend?.id == id else { return nil }
         guard !providers.isEmpty else {
-            pauseAutomaticReads()
+            unreadable(at: changeCount)                    // shareable by its metadata, yet nothing was handed over
             sendEnded(id)
-            return
+            return nil
         }
         let deadline = readDeadline()
         let limits = self.limits, maxMessage = self.maxMessage, epoch = memoryEpoch
-        localSend?.task = Task { @MainActor in
+        let task = Task { @MainActor in
             var queued = false
             defer { if !queued { sendEnded(id) } }
             let loaded: Result<LocalClipboardReader.Loaded, ClipboardIssue>
             do throws(ClipboardReadStop) {
                 loaded = try await LocalClipboardReader.load(providers, limits: limits, deadline: deadline)
             } catch {
-                guard error == .timedOut, localSend?.id == id else { return }
-                // The system prompt can outlive the timed-out read.
-                // Pause automatic reads so the same copy cannot prompt again.
-                if manual { post(.unreadableLocal) } else { pauseAutomaticReads(.automaticReadTimedOut) }
-                return
+                guard error == .timedOut, localSend?.id == id else { return false }
+                unreadable(at: changeCount)
+                return false
             }
-            guard localSend?.id == id, authorization == granted else { return }
+            guard localSend?.id == id, authorization == granted else { return false }
             let encoded: Result<ClipboardFormats.Outbound, ClipboardIssue>
             switch loaded {
             case .failure(let issue): encoded = .failure(issue)
@@ -498,22 +574,34 @@ final class ClipboardBridge {
                 encoded = result.map { .init(message: $0.message, fingerprint: $0.fingerprint,
                                              omittedImages: $0.omittedImages || local.omittedImage != nil) }
             }
-            guard localSend?.id == id, authorization == granted else { return }
+            guard localSend?.id == id, authorization == granted else { return false }
             let payload: ClipboardFormats.Outbound
             switch encoded {
             case .success(let value): payload = value
-            case .failure(.empty): if manual { post(.nothingToSend) }; return
-            case .failure(.unsupported): post(.unsupportedToSend); return
-            case .failure(.tooLarge(let bytes, let limit)): post(.tooLargeToSend(bytes: bytes, limit: limit)); return
-            case .failure(.tooManyItems(let limit)): post(.tooManyItemsToSend(limit: limit)); return
-            case .failure(.malformed): if manual { post(.nothingToSend) }; return
             case .failure(.unreadable):
-                // Possibly a refused paste: automatic reads stop, the paste control remains.
-                if manual { post(.unreadableLocal) } else { pauseAutomaticReads() }
-                return
+                unreadable(at: changeCount)
+                return false
+            case .failure(let issue):
+                // Not sent, and the user is told why: a paste repeated on the
+                // unchanged clipboard pastes what the Mac has.
+                identified(nil, at: changeCount)
+                post(Self.notice(notSending: issue))
+                return false
             }
-            // A newer local copy arrived meanwhile: it supersedes this one.
-            if !manual, pasteboard.changeCount != changeCount { pendingLocalCheck = true; return }
+            if pasting {
+                // Read before, and then sent or kept back: it is not newer now.
+                if payload.fingerprint == identifiedContent {
+                    identified(payload.fingerprint, at: changeCount)
+                    return true
+                }
+                // The Mac holds a copy this device never saw, and nothing
+                // tells whether this content was copied before or after it.
+                if remote == .ahead(overKnown: false) {
+                    identified(payload.fingerprint, at: changeCount)
+                    post(.macMayBeNewer)
+                    return false
+                }
+            }
             // Its local work and its place in wire order are fixed together, in
             // this step: an answer to an earlier request is older than this send.
             localWork &+= 1
@@ -521,19 +609,25 @@ final class ClipboardBridge {
             localSend?.task = nil
             localSend?.queuedPayload = payload
             var dispatched: ClipboardFormats.Outbound?
-            enqueue(granted, message: { [self] in
+            let done = enqueue(granted, message: { [self] in
                 guard localSend?.id == id else { return nil }
                 dispatched = localSend?.queuedPayload
                 localSend?.queuedPayload = nil
                 return dispatched?.message
             }, completion: { [self] serial, outcome in
                 if let dispatched {
-                    record(outcome, of: dispatched, serial: serial, changeCount: changeCount, manual: manual,
+                    record(outcome, of: dispatched, pasting: pasting, serial: serial, changeCount: changeCount,
                            granted: granted, epoch: epoch)
                 }
                 sendEnded(id)
-            })
+            }).done
+            // A write already on its way completes across a revocation or the
+            // session's end: the Mac may paste only under the grant the paste
+            // was made with.
+            return await done.value == .submitted && authorization == granted
         }
+        localSend?.task = task
+        return task
     }
 
     @concurrent private static func encode(_ items: [ClipboardItem], _ limits: ClipboardLimits, _ maxMessage: Int)
@@ -542,20 +636,28 @@ final class ClipboardBridge {
     }
 
     /// Record the outcome before another clipboard message can be dispatched.
-    private func record(_ outcome: AccessoryOutcome, of payload: ClipboardFormats.Outbound, serial: UInt64, changeCount: Int,
-                        manual: Bool, granted: FeatureAuthorization, epoch: UInt64) {
-        // Handed to the network: its echo may still come back, even after a
-        // background revocation. Never recorded across a memory reset (lock, end).
-        if outcome == .submitted, epoch == memoryEpoch {
-            outstandingEchoes.append(SentCopy(fingerprint: payload.fingerprint, changeCount: changeCount, serial: serial))
-            if outstandingEchoes.count > Self.outstandingEchoLimit { outstandingEchoes.removeFirst() }
+    private func record(_ outcome: AccessoryOutcome, of payload: ClipboardFormats.Outbound, pasting: Bool, serial: UInt64,
+                        changeCount: Int, granted: FeatureAuthorization, epoch: UInt64) {
+        if outcome == .submitted {
+            remote = .level                                   // the Mac now has this copy
+            // Handed to the network: its echo may still come back, even after a
+            // background revocation. Never recorded across a memory reset (lock, end).
+            if epoch == memoryEpoch {
+                outstandingEchoes.append(SentCopy(fingerprint: payload.fingerprint, changeCount: changeCount, serial: serial))
+                if outstandingEchoes.count > Self.outstandingEchoLimit { outstandingEchoes.removeFirst() }
+                identified(payload.fingerprint, at: changeCount)
+            }
         }
         guard authorization == granted else { return }    // notices only under the grant it was sent with
         switch outcome {
-        case .submitted: if payload.omittedImages { post(.sentWithoutImages) } else if manual { post(.sentToMac) }
+        case .submitted:
+            // A paste that brought everything over shows on the Mac: only
+            // Send, which pastes nothing, is confirmed. What was left out is
+            // always said.
+            if payload.omittedImages { post(.sentWithoutImages) } else if !pasting { post(.sentToMac) }
         case .tooLarge(let limit): post(.tooLargeToSend(bytes: payload.message.count, limit: limit))
         case .busy: post(.busy)
-        case .unavailable: if manual { post(.unavailable) }
+        case .unavailable: post(.unavailable)
         case .cancelled, .failed: break                   // revoked or ending: nothing to report
         }
     }
@@ -569,7 +671,6 @@ final class ClipboardBridge {
     private func sendEnded(_ id: UInt64) {
         guard localSend?.id == id else { return }
         localSend = nil
-        if pendingLocalCheck { pendingLocalCheck = false; localPasteboardChanged() }
     }
 
     // MARK: Mac → local
@@ -579,8 +680,8 @@ final class ClipboardBridge {
         switch event {
         case .remoteChanged:
             remoteRevision &+= 1
-            guard let current = authorization, automaticSync, fetch == nil else { return }
-            startFetch(manual: false, current)
+            guard let current = authorization else { announcedWhileRevoked = true; return }
+            remoteAnnounced(late: false, current)
         case .oversize(let compressed):
             guard let request = fetch, request.dispatched, request.authorization == authorization else { return }
             fetch = nil
@@ -596,6 +697,26 @@ final class ClipboardBridge {
                 apply(decoded, answering: request.id)
             }
         }
+    }
+
+    /// The Mac announced a new copy. `late`: it did so while nothing was
+    /// granted, and this is the grant that followed.
+    private func remoteAnnounced(late: Bool, _ granted: FeatureAuthorization) {
+        let count = pasteboard.changeCount
+        let known = pasteboard.holdsMacContent || count == identifiedCount
+        remote = .ahead(overKnown: known)
+        // The Mac's copy is newer than whatever this device held when it was
+        // announced. Late, something may have been copied here since, in
+        // another app: only the mark or a count that has not moved says that
+        // nothing was. Without either the order is not known, so nothing is
+        // settled and the Mac's copy is not fetched over a copy that may be
+        // newer: the next paste finds the Mac ahead and says so.
+        guard !late || known || count == settledCount else { return }
+        // Unless the Mac is reporting a copy this device sent: while one may
+        // still be reported, a count that has moved since stays open.
+        if outstandingEchoes.isEmpty { settledCount = count }
+        guard automaticSync, fetch == nil else { return }
+        startFetch(manual: false, granted)
     }
 
     private func startFetch(manual: Bool, _ granted: FeatureAuthorization) {
@@ -635,6 +756,11 @@ final class ClipboardBridge {
             if manual || automaticSync { startFetch(manual: manual, request.authorization) }
             return
         }
+        // The Mac still holds a copy this device sent: it is not ahead,
+        // whatever becomes of this answer below.
+        if case .success(let content) = decoded, outstandingEchoes.contains(where: {
+            $0.serial < request.serial && $0.fingerprint.isCovered(by: content.fingerprint)
+        }) { remote = .level }
         let current = pasteboard.changeCount
         let freshnessOK = current == request.localChangeCount || current == ownWriteChangeCount
         guard manual || freshnessOK,
@@ -658,13 +784,16 @@ final class ClipboardBridge {
                 if echo.changeCount == current { return post(.alreadyHere) } // this device still has what it sent
             }
             if lastApplied == content.fingerprint, current == ownWriteChangeCount {
+                remote = .level
                 if manual { post(.alreadyHere) }            // unchanged since the bridge wrote it
                 return
             }
             pasteboard.write(content.items)
-            ownWriteChangeCount = pasteboard.changeCount
-            observedChangeCount = ownWriteChangeCount
+            let written = pasteboard.changeCount
+            ownWriteChangeCount = written
             lastApplied = content.fingerprint
+            remote = .level
+            identified(nil, at: written)                    // copied here again later, it is a new copy
             if manual { post(.copiedFromMac) }
         }
     }

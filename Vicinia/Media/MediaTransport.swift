@@ -3,8 +3,10 @@
 //
 // Local UDP 5900 (audio + both legs' RTCP muxed) and 5901
 // (video + video RTCP), RFC 5761 demux by second byte 192–223, SSRC group of
-// consecutive SSRCs per tile, PT-101 keepalive every 0.5 s on the audio leg,
+// consecutive SSRCs per tile (one source for a stream of single pictures),
+// PT-101 keepalive every 0.5 s on the audio leg,
 // RR every 0.5 s (+ empty SR every 5 s) on the video leg, audio RR every 1 s,
+// each report block carrying the source's measured loss and jitter,
 // RCTL every 50 ms alone in its datagram, rate-limited FIR/PLI/legacy-FIR.
 // libsrtp with per-SSRC replay windows (SRTP and SRTCP),
 // authenticated PT-101 audio handed to the session's AudioPipeline (discarded
@@ -45,6 +47,13 @@ final class MediaTransport: @unchecked Sendable {
         var longestSilenceNanos: UInt64 = 0   // longest gap between authenticated datagrams
         var longestUnshownNanos: UInt64 = 0   // longest span of arriving pictures without a presentation
         var droppedByFaultInjection = 0
+        #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+        var rctlLossBursts = [Int](repeating: 0, count: 16)   // rate reports sent, by the burst value they carried
+        /// The first rate reports sent with a burst: when (this device's uptime and wall clock) and the value.
+        /// Sent is all this side knows; whether the host received one is not.
+        var rctlLossBurstEvents: [(uptimeNanos: UInt64, wallSeconds: Double, burst: UInt8)] = []
+        var rctlLossBurstEventsOmitted = 0                    // sent with a burst after the list was full
+        #endif
         var firstVideoNanos: UInt64?
         var lastVideoNanos: UInt64 = 0
         var videoBytes = 0                    // protected video-leg bytes received (effective bitrate)
@@ -56,18 +65,19 @@ final class MediaTransport: @unchecked Sendable {
     private let audio: AudioPipeline?
     private let evidence: EvidenceLog
     private let tiles: Int
+    private let decodingOrderNumbers: Bool
     private var videoConnection: NWConnection?
     private var audioConnection: NWConnection?
     private var videoIn: SRTPSession?, audioIn: SRTPSession?, videoOut: SRTPSession?, audioOut: SRTPSession?
     private var ourVideoSSRC: UInt32 = 0, ourAudioSSRC: UInt32 = 0
     private var stripeOf: [UInt32: Int]?
     private var canvasReady = false
-    private var pending: [(Data, UInt64)] = []
+    private var pending: [(RTPPacket, UInt64)] = []
     private var seenSSRCs: [UInt32: Int] = [:]
-    private var extendedSeq: [UInt32: (seq: UInt16, roc: UInt32)] = [:]
+    private var reception: [UInt32: ReceptionStatistics] = [:]
     private var videoSR: [UInt32: (UInt32, UInt64)] = [:] // at most the resolved stripe group
     private var audioSR: (UInt32, UInt64)?
-    private var audioRemote: (ssrc: UInt32, seq: UInt16)?
+    private var audioRemote: UInt32?                      // SSRC of the host's audio stream
     private var rctl = RctlState()
     private var lastFIR: [Int: UInt64] = [:]
     private var firSequence: UInt8 = 0
@@ -93,33 +103,46 @@ final class MediaTransport: @unchecked Sendable {
     #endif
     private(set) var counters = Counters()
     #if DEBUG
+    /// Tests only: whether this transport holds its UDP connections.
+    var holdsSockets: Bool { videoConnection != nil || audioConnection != nil }
     /// Tests only: each LTRP acknowledgment as built and as protected for the video leg.
     var onReferenceAcknowledgmentSent: (([UInt8], Data) -> Void)?
     #endif
     static let localAudioPort: UInt16 = 5900, localVideoPort: UInt16 = 5901
     static let maxPendingPackets = 8192
     static let firMinIntervalNanos: UInt64 = 500_000_000
+    #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+    static let maxLossBurstEvents = 512
+    #endif
 
-    init(pipeline: MediaPipeline, evidence: EvidenceLog, tiles: Int, audio: AudioPipeline? = nil) {
+    /// `tiles` pictures per desktop update, each on its own source, with or
+    /// without a DONL in their payloads: what the session's offers ask for.
+    init(pipeline: MediaPipeline, evidence: EvidenceLog, tiles: Int, decodingOrderNumbers: Bool = true,
+         audio: AudioPipeline? = nil) {
         self.pipeline = pipeline
         self.audio = audio
         self.queue = pipeline.queue
         self.evidence = evidence
         self.tiles = tiles
+        self.decodingOrderNumbers = decodingOrderNumbers
     }
 
     // MARK: setup (call on queue)
 
-    /// `audioPort`/`videoPort` come from the host (media-init message 1).
-    func bind(host: String, audioPort: UInt16, videoPort: UInt16) throws {
+    /// `remote` is the address the control connection reached; `audioPort`/
+    /// `videoPort` come from the host (media-init message 1). Refused once
+    /// stopped: a transport its owner already tore down never opens its fixed
+    /// ports or takes callbacks again, whichever order the queue ran the two in.
+    func bind(remote: NWEndpoint.Host, audioPort: UInt16, videoPort: UInt16) throws {
         dispatchPrecondition(condition: .onQueue(queue))
+        guard !stopped else { throw CancellationError() }
         let video = try Self.endpointPort(videoPort, "video"), audio = try Self.endpointPort(audioPort, "audio")
         let localVideo = try Self.endpointPort(Self.localVideoPort, "local video")
         let localAudio = try Self.endpointPort(Self.localAudioPort, "local audio")
-        videoConnection = connect(host: host, remotePort: video, localPort: localVideo) { [weak self] in
+        videoConnection = connect(remote: remote, remotePort: video, localPort: localVideo) { [weak self] in
             self?.ingestVideo($0)
         }
-        audioConnection = connect(host: host, remotePort: audio, localPort: localAudio) { [weak self] in
+        audioConnection = connect(remote: remote, remotePort: audio, localPort: localAudio) { [weak self] in
             self?.ingestAudio($0)
         }
         pipeline.onRecoveryNeeded = { [weak self] stripe in self?.requestRecovery(stripe: stripe) }
@@ -147,7 +170,7 @@ final class MediaTransport: @unchecked Sendable {
         let outboundAudio = try SRTPSession(keySalt: keys.audioToHost, inbound: false)
         configuredOffer = offerID
         self.offerID = offerID
-        extendedSeq = [:]
+        reception = [:]
         videoSR = [:]
         audioSR = nil
         audioRemote = nil
@@ -167,12 +190,14 @@ final class MediaTransport: @unchecked Sendable {
     }
 
     /// Applies this offer's video answer before `canvasKnown` releases buffered packets.
-    /// The standard build acknowledges references when HEVC and LTRP are negotiated.
+    /// The standard build acknowledges references when HEVC and LTRP are negotiated
+    /// for a stream with decoding order numbers: an acknowledgment names one, so a
+    /// stream without them is never acknowledged, whatever the answer says.
     func referenceAcknowledgments(answer: LTRPNegotiation, codec: VideoCodec, offerID: UInt64,
                                   defaults: UserDefaults? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard !stopped, configuredOffer == offerID else { return }
-        let negotiated = ReferenceAcknowledgment.gate(answer: answer, codec: codec)
+        let negotiated = decodingOrderNumbers && ReferenceAcknowledgment.gate(answer: answer, codec: codec)
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         let control = ReferenceAcknowledgmentControl(launchValue: (defaults ?? .standard).string(forKey: "ltrp-ack"))
         let active = negotiated && control == .on
@@ -193,7 +218,7 @@ final class MediaTransport: @unchecked Sendable {
         guard !stopped, videoIn != nil, configuredOffer == offerID else { return }
         self.offerID = offerID
         pipeline.configureStream(canvas: (width, height), stripeCount: tiles, ssrcToStripe: stripeOf ?? [:],
-                                 geometry: geometry, offerID: offerID)
+                                 decodingOrderNumbers: decodingOrderNumbers, geometry: geometry, offerID: offerID)
         canvasReady = true
         pipeline.startPolling()                 // gap/marker/order timeouts without further packets
         flushIfResolved()
@@ -227,6 +252,7 @@ final class MediaTransport: @unchecked Sendable {
         for t in timers { t.cancel() }
         timers = []
         pipeline.stopPolling()
+        pipeline.onInitialRecovery = nil
         pipeline.resetStream()
         pipeline.setReferenceAcknowledgments(active: false)
         videoIn = nil; audioIn = nil; videoOut = nil; audioOut = nil
@@ -245,6 +271,7 @@ final class MediaTransport: @unchecked Sendable {
         videoConnection = nil; audioConnection = nil
         videoIn = nil; audioIn = nil; videoOut = nil; audioOut = nil
         pipeline.onRecoveryNeeded = nil
+        pipeline.onInitialRecovery = nil
         pipeline.onFailure = nil
         pipeline.setReferenceAcknowledgments(active: false)
         pipeline.onReferenceAcknowledgment = nil
@@ -254,12 +281,15 @@ final class MediaTransport: @unchecked Sendable {
         #endif
     }
 
-    private func connect(host: String, remotePort: NWEndpoint.Port, localPort: NWEndpoint.Port,
+    /// The local address family follows the remote address: an IPv6 Mac is
+    /// reached over IPv6 (its zone included), never moved to IPv4.
+    private func connect(remote: NWEndpoint.Host, remotePort: NWEndpoint.Port, localPort: NWEndpoint.Port,
                          onDatagram: @escaping @Sendable (Data) -> Void) -> NWConnection {
         let params = NWParameters.udp
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.any), port: localPort)
+        let local: NWEndpoint.Host = if case .ipv6 = remote { .ipv6(.any) } else { .ipv4(.any) }
+        params.requiredLocalEndpoint = .hostPort(host: local, port: localPort)
         params.allowLocalEndpointReuse = true
-        let c = NWConnection(host: NWEndpoint.Host(host), port: remotePort, using: params)
+        let c = NWConnection(host: remote, port: remotePort, using: params)
         let evidence = self.evidence
         c.stateUpdateHandler = { state in
             evidence.set("udp.\(localPort.rawValue).state", "\(state)")
@@ -365,22 +395,20 @@ final class MediaTransport: @unchecked Sendable {
         } catch SRTPError.replay { counters.srtpReplays += 1; return } catch { counters.srtpOtherErrors += 1; return }
         noteMedia(now)
         guard let rtp = try? RTPPacket(plain) else { counters.srtpOtherErrors += 1; return }
+        noteReception(rtp, arrival: now, clockHz: RctlState.videoClockHz)
         guard rtp.payloadType == 100 else { counters.nonHEVCVideo += 1; return }
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         if counters.firstVideoNanos == nil { counters.firstVideoNanos = now; publishEvidence() }
         counters.lastVideoNanos = now
         #endif
-        noteSequence(ssrc: rtp.ssrc, seq: rtp.sequence)
         if let map = stripeOf, canvasReady {
-            if let stripe = map[rtp.ssrc] {
-                rctl.onPacket(ssrc: rtp.ssrc, stripe: stripe, timestamp: rtp.timestamp, arrival: Double(now) / 1e9)
-            }
-            pipeline.ingest(plain, arrival: now)
+            if map[rtp.ssrc] != nil { rctl.onPacket(timestamp: rtp.timestamp, arrival: Double(now) / 1e9) }
+            pipeline.ingest(rtp, arrival: now)
             return
         }
         // Until the stripe group and canvas are known, keep packets in order (bounded).
         seenSSRCs[rtp.ssrc, default: 0] += 1
-        if pending.count < Self.maxPendingPackets { pending.append((plain, now)); counters.bufferedBeforeResolution += 1 } else {
+        if pending.count < Self.maxPendingPackets { pending.append((rtp, now)); counters.bufferedBeforeResolution += 1 } else {
             counters.bufferOverflow += 1
         }
         if stripeOf == nil { resolveStripes() }
@@ -402,7 +430,7 @@ final class MediaTransport: @unchecked Sendable {
         let map = Dictionary(uniqueKeysWithValues: (0..<tiles).map { (best.base &+ UInt32($0), $0) })
         stripeOf = map
         // All stripes of an update share its RTP timestamp. Native video
-        // sender reports come from stripe zero, the same source as RCTL's clock.
+        // sender reports come from stripe zero.
         audio?.avClock.selectSource(.video, ssrc: best.base, offer: offerID)
         evidence.set("media.ssrcGroup.offer\(offerID)", map.sorted { $0.value < $1.value }.map { String(format: "0x%08x", $0.key) }.joined(separator: ","))
         evidence.set("media.ssrcGroup", map.sorted { $0.value < $1.value }.map { String(format: "0x%08x", $0.key) }.joined(separator: ","))
@@ -417,14 +445,11 @@ final class MediaTransport: @unchecked Sendable {
         for (p, t) in buffered { pipeline.ingest(p, arrival: t) }
     }
 
-    private func noteSequence(ssrc: UInt32, seq: UInt16) {
-        if let e = extendedSeq[ssrc] {
-            if seq < e.seq && e.seq &- seq > 0x8000 { extendedSeq[ssrc] = (seq, e.roc &+ 1) } else if seq &- e.seq < 0x8000 {
-                extendedSeq[ssrc] = (seq, e.roc)
-            }
-        } else {
-            extendedSeq[ssrc] = (seq, 0)
-        }
+    /// Every authenticated RTP packet of a source counts as received, whatever
+    /// is then done with its payload: the report describes the path.
+    private func noteReception(_ rtp: RTPPacket, arrival: UInt64, clockHz: Double) {
+        reception[rtp.ssrc, default: ReceptionStatistics()]
+            .note(sequence: rtp.sequence, timestamp: rtp.timestamp, arrivalNanos: arrival, clockHz: clockHz)
     }
 
     /// Audio leg (5900): the host's RTCP and its PT-101 audio. Only packets that
@@ -443,14 +468,14 @@ final class MediaTransport: @unchecked Sendable {
         } catch SRTPError.replay { counters.srtpReplays += 1; return } catch { counters.srtpOtherErrors += 1; return }
         noteMedia(now)
         guard let rtp = try? RTPPacket(plain) else { counters.srtpOtherErrors += 1; return }
+        noteReception(rtp, arrival: now, clockHz: HPSSAudio.sampleRate)
         guard rtp.payloadType == HPSSAudio.payloadType else { counters.nonAACAudio += 1; return }
         guard (1...HPSSAudio.maxAccessUnitBytes).contains(rtp.payload.count) else { counters.audioDiscarded += 1; return }
-        noteSequence(ssrc: rtp.ssrc, seq: rtp.sequence)
-        if audioRemote?.ssrc != rtp.ssrc {
+        if audioRemote != rtp.ssrc {
             audioSR = nil
             audio?.avClock.selectSource(.audio, ssrc: rtp.ssrc, offer: offerID)
         }
-        audioRemote = (rtp.ssrc, rtp.sequence)
+        audioRemote = rtp.ssrc
         let packet = AudioPacket(sequence: rtp.sequence, timestamp: rtp.timestamp, ssrc: rtp.ssrc,
                                  payload: rtp.payload, arrival: now, mediaGeneration: offerID)
         if audio?.accept(packet) == true { counters.audioForwarded += 1 } else { counters.audioDiscarded += 1 }
@@ -466,7 +491,7 @@ final class MediaTransport: @unchecked Sendable {
         for report in reports {
             switch leg {
             case .audio:
-                if report.ssrc == audioRemote?.ssrc { audioSR = (report.middleNTP, now) }
+                if report.ssrc == audioRemote { audioSR = (report.middleNTP, now) }
             case .video:
                 if stripeOf?[report.ssrc] != nil { videoSR[report.ssrc] = (report.middleNTP, now) }
             }
@@ -482,15 +507,38 @@ final class MediaTransport: @unchecked Sendable {
         })
     }
 
-    private func sendRCTL() {
-        guard let videoOut, let ts = rctl.lastTimestamp else { return }
-        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
-        let pkt = RTCPBuild.rctl(sender: ourVideoSSRC, echoTimestamp: ts, holdMs: (now - rctl.lastArrival) * 1000,
-                                 clockSeconds: now, delaySeconds: rctl.delaySeconds, received: rctl.received,
-                                 bandwidthKbps: 60_000)
+    /// The rate report for `now`, once a video timestamp can be echoed: the
+    /// newest update's, with the time since its first packet and the packets
+    /// received before that one. Its burst is the longest loss run among the
+    /// sources of the stripe group, each with its own sequence numbers, and
+    /// every run is reported once: the report must be sent.
+    func rateReport(now nanos: UInt64) -> [UInt8]? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let newest = rctl.newest else { return nil }
+        let now = Double(nanos) / 1e9
+        var burst = 0
+        for ssrc in (stripeOf ?? [:]).keys { burst = max(burst, reception[ssrc]?.takeLossBurst(now: nanos) ?? 0) }
+        return RTCPBuild.rctl(sender: ourVideoSSRC, echoTimestamp: newest.timestamp, holdMs: (now - newest.arrival) * 1000,
+                              clockSeconds: now, delaySeconds: rctl.delaySeconds, received: newest.received,
+                              lossBurst: burst, bandwidthKbps: 60_000)
+    }
+
+    /// Every 50 ms while feedback runs (`now` injected by tests).
+    func sendRCTL(now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let videoOut, let pkt = rateReport(now: now) else { return }
         guard let protected = try? videoOut.protectRTCP(pkt) else { return }
         send(protected, on: videoConnection)
         counters.rctlSent += 1
+        #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+        let burst = pkt[28] >> 4
+        counters.rctlLossBursts[Int(burst)] += 1
+        if burst > 0 {
+            if counters.rctlLossBurstEvents.count < Self.maxLossBurstEvents {
+                counters.rctlLossBurstEvents.append((now, Date().timeIntervalSince1970, burst))
+            } else { counters.rctlLossBurstEventsOmitted += 1 }
+        }
+        #endif
     }
 
     /// Sends one SRTCP-protected LTRP acknowledgment on the video leg.
@@ -526,30 +574,39 @@ final class MediaTransport: @unchecked Sendable {
         }
         // Video-leg RR (+ empty SR every 5 s) with one block per stripe SSRC.
         if let videoOut {
-            let sources = (stripeOf ?? [:]).keys.sorted().map { ssrc -> (UInt32, UInt32, UInt32, UInt32) in
-                let e = extendedSeq[ssrc] ?? (0, 0)
-                let (lsr, dlsr) = Self.lsrDLSR(videoSR[ssrc], now: now)
-                return (ssrc, (e.roc & 0xFFFF) << 16 | UInt32(e.seq), lsr, dlsr)
-            }
-            var pkt = RTCPBuild.rr(sender: ourVideoSSRC, sources: sources.map { ($0.0, $0.1, $0.2, $0.3) })
+            var pkt = RTCPBuild.rr(sender: ourVideoSSRC, sources: videoReports(now: now))
             if ticks % 10 == 0 { pkt = RTCPBuild.emptySR(sender: ourVideoSSRC) + pkt }
             if let p = try? videoOut.protectRTCP(pkt) { send(p, on: videoConnection); counters.rrSent += 1 }
         }
         // Audio-leg RR about once a second.
         if ticks % 2 == 0, let audioOut {
-            var sources: [(UInt32, UInt32, UInt32, UInt32)] = []
-            if let a = audioRemote {
-                let (lsr, dlsr) = Self.lsrDLSR(audioSR, now: now)
-                let e = extendedSeq[a.ssrc] ?? (a.seq, 0)
-                sources.append((a.ssrc, (e.roc & 0xFFFF) << 16 | UInt32(e.seq), lsr, dlsr))
-            }
-            if let p = try? audioOut.protectRTCP(RTCPBuild.rr(sender: ourAudioSSRC, sources: sources.map { ($0.0, $0.1, $0.2, $0.3) })) {
+            if let p = try? audioOut.protectRTCP(RTCPBuild.rr(sender: ourAudioSSRC, sources: audioReports(now: now))) {
                 send(p, on: audioConnection)
             }
         }
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         if ticks % 2 == 0 { publishEvidence() }
         #endif
+    }
+
+    /// One report block per source of the resolved stripe group, in SSRC order,
+    /// for the receiver report about to be sent (periodic or leading a recovery
+    /// request): each call reports the loss since the previous one.
+    func videoReports(now: UInt64) -> [ReceptionReport] {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return (stripeOf ?? [:]).keys.sorted().compactMap { ssrc in
+            let (lsr, dlsr) = Self.lsrDLSR(videoSR[ssrc], now: now)
+            return reception[ssrc]?.report(ssrc: ssrc, lsr: lsr, dlsr: dlsr)
+        }
+    }
+
+    /// The report block of the host's current audio source, for the audio
+    /// leg's receiver report about to be sent.
+    func audioReports(now: UInt64) -> [ReceptionReport] {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let ssrc = audioRemote else { return [] }
+        let (lsr, dlsr) = Self.lsrDLSR(audioSR, now: now)
+        return (reception[ssrc]?.report(ssrc: ssrc, lsr: lsr, dlsr: dlsr)).map { [$0] } ?? []
     }
 
     private static func lsrDLSR(_ sr: (UInt32, UInt64)?, now: UInt64) -> (UInt32, UInt32) {
@@ -568,7 +625,8 @@ final class MediaTransport: @unchecked Sendable {
         if let last = lastFIR[stripe], now &- last < Self.firMinIntervalNanos { return }
         lastFIR[stripe] = now
         firSequence &+= 1
-        let pkt = RTCPBuild.recoveryRequest(sender: ourVideoSSRC, target: target, firSequence: firSequence)
+        let pkt = RTCPBuild.recoveryRequest(sender: ourVideoSSRC, target: target, firSequence: firSequence,
+                                            reports: videoReports(now: now))
         if let p = try? videoOut.protectRTCP(pkt) { send(p, on: videoConnection); counters.firSent += 1 }
     }
 
@@ -577,6 +635,7 @@ final class MediaTransport: @unchecked Sendable {
     func publishEvidence() {
         let c = counters, delay = rctl.delaySeconds
         let ack = pipeline.referenceAcknowledgmentState
+        let received = (stripeOf ?? [:]).sorted { $0.value < $1.value }.compactMap { reception[$0.key] }
         evidence.deferred { log in
         var mbps = "n/a"
         if let first = c.firstVideoNanos, c.lastVideoNanos > first {
@@ -600,6 +659,16 @@ final class MediaTransport: @unchecked Sendable {
             "feedback.heartbeatsSent": "\(c.heartbeatsSent)", "feedback.firSent": "\(c.firSent)",
             "feedback.sendErrors": "\(c.sendErrors)",
             "feedback.rctlDelayMs": String(format: "%.2f", delay * 1000),
+            "feedback.rctlLossBursts": c.rctlLossBursts.enumerated().dropFirst().filter { $0.element > 0 }
+                .map { "\($0.offset)x\($0.element)" }.joined(separator: " "),
+            // uptime nanoseconds (the clock of fault.dropMedia and the trace) / wall-clock seconds = burst sent
+            "feedback.rctlLossBurstsSent": c.rctlLossBurstEvents.map {
+                "\($0.uptimeNanos)/" + String(format: "%.3f", $0.wallSeconds) + "=\($0.burst)"
+            }.joined(separator: ","),
+            "feedback.rctlLossBurstsSentOmitted": "\(c.rctlLossBurstEventsOmitted)",
+            "feedback.videoReception": received.map {
+                "lost \($0.lost)/\($0.expected) jitter " + String(format: "%.2f ms", $0.jitter / RctlState.videoClockHz * 1000)
+            }.joined(separator: " | "),
             "feedback.ltrpAcksSent": "\(c.ltrpAcksSent)", "feedback.ltrpAckFailures": "\(c.ltrpAckFailures)",
             "ltrp.state": "active \(ack.active) noted \(ack.counters.noted) superseded \(ack.counters.superseded) dropped \(ack.counters.dropped) taken \(ack.counters.taken)",
         ])

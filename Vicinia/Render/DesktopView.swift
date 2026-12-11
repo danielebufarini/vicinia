@@ -95,6 +95,19 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// Local only: reports the two-finger double-tap activation point (window
     /// coordinates when attached to a window, otherwise view coordinates).
     var onToolbarToggleAt: ((CGPoint) -> Void)?
+    /// Whether a paste here first brings this device's clipboard to the Mac
+    /// (the controller's answer). While it does, ⌘V on a hardware keyboard is
+    /// the system's Paste command and the accessory shows the Paste key;
+    /// otherwise ⌘V is two keys like any other shortcut.
+    var pasteBringsClipboard = false {
+        didSet { if oldValue != pasteBringsClipboard { keyboardAccessory?.showsPaste = pasteBringsClipboard } }
+    }
+    /// Local only: the user pasted. The clipboard's items when the system's
+    /// paste control handed them over (nil: to be read by the receiver, now),
+    /// and what emits the Mac's paste keystroke.
+    var onPaste: ((_ providers: [NSItemProvider]?, _ keys: () -> Void) -> Void)?
+    /// Local only: a copy or cut shortcut is about to reach the Mac.
+    var onCopyShortcut: (() -> Void)?
     /// Mirrors the toolbar for the accessibility action and VoiceOver focus.
     var toolbarVisible = true {
         didSet {
@@ -136,6 +149,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
         inputEventTime = time() ?? ProcessInfo.processInfo.systemUptime
         #endif
+        if case .key(let key, true) = input, commandHeld, [0x63, 0x43, 0x78, 0x58].contains(key) { onCopyShortcut?() } // ⌘C, ⌘X
         onInput?(input)
         guard generation == resets else { return }
         switch input {
@@ -316,6 +330,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             onKeyboardShown?(false)
         }
         accessory.onHeightChange = { [weak self] in self?.reloadInputViews() }
+        accessory.onPaste = { [weak self] in self?.paste(with: $0) }
+        accessory.showsPaste = pasteBringsClipboard
         accessory.showModifiers(modifiers)
         keyboardAccessory = accessory
         return accessory
@@ -360,6 +376,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         emit(.key(key, false))
     }
     private var shiftHeld: Bool { [UInt32(0xffe1), 0xffe2].contains { virtualHeld.contains($0) || physicallyHeld($0) } }
+    /// Command is held on the Mac, by a physical key or by the accessory.
+    private var commandHeld: Bool { [UInt32(0xffeb), 0xffec].contains { virtualHeld.contains($0) || physicallyHeld($0) } }
     private func physicallyHeld(_ key: UInt32) -> Bool { physicalKeys.values.contains(key) }
 
     // MARK: Accessory modifiers, remote actions and arrow repeat
@@ -552,7 +570,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// accessory's modifiers and key repeat end too. The current touch sequence
     /// is over, so none of its later callbacks acts.
     func cancelInput() {
-        endTouchOwnership(); physicalKeys.removeAll(); forgetVirtualInput(); resetPointerState(); emit(.release)
+        endTouchOwnership(); physicalKeys.removeAll(); systemKeys.removeAll(); forgetVirtualInput(); resetPointerState(); emit(.release)
     }
     /// Releases what touches hold on the Mac: the button they pressed and the
     /// scroll they opened. Keys held on the physical keyboard are independent
@@ -1071,8 +1089,8 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         let shortcut = !key.modifierFlags.intersection([.command, .control]).isEmpty
         return (shortcut ? key.charactersIgnoringModifiers : key.characters).unicodeScalars.first.flatMap { $0.value < 128 ? $0.value : nil }
     }
-    /// Every physical key reaches the Mac unchanged (no local shortcut);
-    /// `pressesBegan`/`pressesEnded` delegate here so tests drive this path.
+    /// Every physical key reaches the Mac unchanged (no local shortcut but
+    /// the Paste command, below); `pressBegan`/`pressEnded` delegate here.
     /// A key other than a modifier is a remote action from its down to its up,
     /// so an armed accessory modifier applies to it. A keysym the accessory
     /// already holds is not sent down again, and goes up only once neither
@@ -1094,13 +1112,91 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         guard generation == resets else { return }
         endAction(.key(code))
     }
+    /// Hardware keys whose press was left to UIKit, which turns it into the
+    /// Paste command: their release is UIKit's too, and sends nothing.
+    private var systemKeys: Set<UIKeyboardHIDUsage> = []
+    /// A hardware key went down. True: it is left to UIKit and nothing is
+    /// sent; otherwise it is a key for the Mac. The `presses…` overrides
+    /// delegate here and to `pressEnded` so tests drive this path.
+    func pressBegan(_ code: UIKeyboardHIDUsage, symbol: UInt32?, pastes: Bool) -> Bool {
+        guard pastes else { systemKeys.remove(code); keyDown(code, symbol: symbol); return false }
+        systemKeys.insert(code)
+        return true
+    }
+    /// A hardware key went up, or its press was cancelled. True: the press was UIKit's.
+    func pressEnded(_ code: UIKeyboardHIDUsage) -> Bool {
+        guard systemKeys.remove(code) == nil else { return true }
+        keyUp(code)
+        return false
+    }
+    /// ⌘V with no other modifier and Caps Lock off, in the keyboard's own
+    /// layout, while a paste brings the clipboard over. With Caps Lock on the
+    /// system would ask the user before that paste reads the clipboard: there
+    /// ⌘V is two keys, the Mac's own paste.
+    func pastes(characters: String, modifiers: UIKeyModifierFlags) -> Bool {
+        pasteBringsClipboard && characters.lowercased() == "v"
+            && modifiers.intersection([.command, .control, .alternate, .shift, .alphaShift]) == .command
+    }
+    // A press reaches the view before UIKit looks for a key command, and
+    // UIKit performs the command only for a press passed on to it: the V of
+    // ⌘V is passed on, every other key is the Mac's and never is.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        for p in presses { if let k = p.key { keyDown(k.keyCode, symbol: keySymbol(k)) } }
+        let system = presses.filter { press in
+            press.key.map { pressBegan($0.keyCode, symbol: keySymbol($0),
+                                       pastes: pastes(characters: $0.charactersIgnoringModifiers, modifiers: $0.modifierFlags)) } ?? false
+        }
+        if !system.isEmpty { super.pressesBegan(system, with: event) }
     }
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        for p in presses { if let k = p.key { keyUp(k.keyCode) } }
+        let system = presses.filter { press in press.key.map { pressEnded($0.keyCode) } ?? false }
+        if !system.isEmpty { super.pressesEnded(system, with: event) }
     }
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { physicalKeys.removeAll(); cancelInput() }
+    /// A cancelled key of the Mac's ends all input, as before. The
+    /// cancellation of a press that was UIKit's changes nothing here: the
+    /// keys held on the Mac, Command among them, stay held.
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let system = presses.filter { press in press.key.map { systemKeys.remove($0.keyCode) != nil } ?? false }
+        if !system.isEmpty { super.pressesCancelled(system, with: event) }
+        guard system.count < presses.count else { return }
+        physicalKeys.removeAll(); cancelInput()
+    }
+
+    // MARK: Paste
+
+    /// ⌘V alone, while a paste brings the clipboard over, is the system's
+    /// Paste command: asked this way, the paste may read the clipboard it
+    /// carries. As two keys it could only paste what the Mac already has.
+    override var keyCommands: [UIKeyCommand]? {
+        guard pasteBringsClipboard else { return nil }
+        let paste = UIKeyCommand(input: "v", modifierFlags: .command, action: #selector(paste(_:)))
+        paste.wantsPriorityOverSystemBehavior = true
+        return [paste]
+    }
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        action == #selector(paste(_:)) ? pasteBringsClipboard : super.canPerformAction(action, withSender: sender)
+    }
+    /// The system's Paste command. The clipboard is read inside it, by the
+    /// receiver, and only if its content is needed.
+    override func paste(_ sender: Any?) { paste(with: nil) }
+    /// A paste from the Paste command (`providers` nil) or from the Paste
+    /// key, whose paste control hands the clipboard's items over itself.
+    func paste(with providers: [NSItemProvider]?) {
+        guard pasteBringsClipboard else { return }
+        onPaste?(providers, pasteKeys)
+    }
+    /// The Mac's paste keystroke: V, with Command around it unless Command
+    /// is already held there (as it is for ⌘V on a hardware keyboard). It is
+    /// not a remote action of the accessory's: armed modifiers stay armed.
+    private func pasteKeys() {
+        let generation = resets, command = VirtualModifier.command.keysym, own = !commandHeld
+        if own { emit(.key(command, true)) }
+        for down in [true, false] {
+            guard generation == resets else { return }
+            emit(.key(0x76, down))
+        }
+        guard own, generation == resets else { return }
+        emit(.key(command, false))
+    }
 
     override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
         get {

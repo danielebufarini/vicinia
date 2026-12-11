@@ -1,11 +1,12 @@
 // Vicinia tests — ClipboardBridge policy with a fake local pasteboard and a
-// fake accessory writer: permissions, freshness, echo, repeated copies,
+// fake accessory writer: sending by a paste or by Send only, freshness, echo,
 // revocation, lock reset and host switch.
 // SPDX-License-Identifier: MIT
 
 import Foundation
 import Synchronization
 import Testing
+import UIKit
 import UniformTypeIdentifiers
 @testable import Vicinia
 
@@ -69,9 +70,12 @@ final class NoFileProvider: NSItemProvider, @unchecked Sendable {
 @MainActor final class FakePasteboard: LocalPasteboard {
     private(set) var items: [ClipboardItem] = []
     private(set) var changeCount = 0
-    /// false: the system refuses programmatic reads (denied paste).
+    /// The content is what `write` put there: a copy removes the mark.
+    private(set) var holdsMacContent = false
+    /// false: the system hands nothing over to a read (the paste was not allowed).
     var allowsRead = true
-    var automaticProviders: [NSItemProvider]?
+    /// What a read hands over in place of the items' own providers.
+    var readProviders: [NSItemProvider]?
     private(set) var reads = 0
     private(set) var writes = 0
     let probe = ProviderProbe()
@@ -82,10 +86,11 @@ final class NoFileProvider: NSItemProvider, @unchecked Sendable {
     }
     func itemProviders() -> [NSItemProvider] {
         reads += 1
-        return allowsRead ? (automaticProviders ?? providers) : []
+        return allowsRead ? (readProviders ?? providers) : []
     }
-    func write(_ items: [ClipboardItem]) { self.items = items; changeCount += 1; writes += 1 }
-    func copy(_ items: [ClipboardItem]) { self.items = items; changeCount += 1 }
+    func write(_ items: [ClipboardItem]) { self.items = items; changeCount += 1; writes += 1; holdsMacContent = true }
+    func copy(_ items: [ClipboardItem]) { self.items = items; changeCount += 1; holdsMacContent = false }
+    /// The count moves and nothing is copied, as the system's count does.
     func advanceChangeCount(by amount: Int) { changeCount += amount }
 
     /// What the system paste control would hand over for the current content.
@@ -154,15 +159,24 @@ struct ClipboardBridgeTests {
 
     private func grant(_ operation: UInt64) -> FeatureAuthorization { FeatureAuthorization(session: session, operation: operation) }
 
-    private func bridge(automatic: Bool = true, saved: @escaping @MainActor (Bool) -> Void = { _ in },
-                        allowed: @escaping @MainActor () -> Bool = { true }) -> ClipboardBridge {
+    private func bridge(automatic: Bool = true, saved: @escaping @MainActor (Bool) -> Void = { _ in }) -> ClipboardBridge {
         let wire = self.wire
         return ClipboardBridge(automaticSync: automatic, pasteboard: pasteboard,
-                               send: { await wire.send($0, $1) }, saveAutomaticSync: saved, automaticReadAllowed: allowed)
+                               send: { await wire.send($0, $1) }, saveAutomaticSync: saved)
     }
 
-    /// Runs the main-actor jobs already enqueued (they run in order), without a delay.
-    private func drain() async { for _ in 0..<3 { await Task { @MainActor in }.value } }
+    /// A paste on the desktop: the read behind it, if it makes one, is the pasteboard's.
+    @discardableResult private func paste(_ bridge: ClipboardBridge) -> ClipboardBridge.Paste {
+        bridge.paste { pasteboard.itemProviders() }
+    }
+    /// The same, to its end: whether the Mac's paste keystroke follows.
+    private func pastes(_ bridge: ClipboardBridge) async -> Bool {
+        switch paste(bridge) {
+        case .now: true
+        case .after(let transfer): await transfer.value
+        case .declined: false
+        }
+    }
 
     private func eventually(_ timeout: Duration = .seconds(3), _ condition: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + timeout
@@ -182,29 +196,292 @@ struct ClipboardBridgeTests {
         if extra { flavors.append(.init(type: "com.apple.traditional-mac-plain-text", tags: [], data: Array(s.utf8))) }
         return ClipboardFixture.message(archive: ClipboardFixture.archive([flavors]))
     }
+    /// A Mac clipboard of a kind that is never applied here.
+    private var macFile: [UInt8] {
+        ClipboardFixture.message(archive: ClipboardFixture.archive([[.init(type: "public.file-url", tags: [], data: Array("file:///x".utf8))]]))
+    }
+    /// The Mac copies something that cannot be applied here, and says so.
+    private func macCopiesAFile(_ bridge: ClipboardBridge) async {
+        let requests = wire.requests
+        bridge.handle(.remoteChanged)
+        #expect(await eventually { wire.requests == requests + 1 })
+        bridge.handle(.content(macFile))
+        #expect(await eventually { bridge.notice == .unsupportedFromMac && !bridge.hasRequestInFlight })
+    }
+    /// The Mac reports the copy this device just sent: fetched, recognised, not applied.
+    private func macReportsOurCopy(_ bridge: ClipboardBridge, _ s: String) async {
+        let requests = wire.requests
+        bridge.handle(.remoteChanged)
+        #expect(await eventually { wire.requests == requests + 1 })
+        bridge.handle(.content(mac(s, extra: true)))
+        #expect(await eventually { !bridge.hasRequestInFlight && bridge.outstandingEchoCount == 0 })
+    }
 
-    @Test func aSessionNeverUploadsTheClipboardItStartedWith() async {
+    // MARK: Paste on the desktop
+
+    /// No grant, toggle, return or change of the count reads or sends: the
+    /// first paste does, and takes what the clipboard holds for the newer copy.
+    @Test func nothingLeavesThisDeviceUntilAPasteAndTheFirstPasteSendsTheCopy() async {
         pasteboard.copy(text("copied before connecting"))
         let bridge = bridge()
         bridge.grant(grant(1))
-        bridge.localPasteboardChanged()
+        bridge.setAutomaticSync(false)
+        bridge.setAutomaticSync(true)
+        bridge.revoke(.background)
+        bridge.grant(grant(2))
+        pasteboard.advanceChangeCount(by: 2)
         #expect(await eventually { wire.enables == 1 })
         await settle()
         #expect(wire.texts.isEmpty && pasteboard.reads == 0)
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["copied before connecting"] && pasteboard.reads == 1 && bridge.notice == nil)
     }
 
-    @Test func localCopiesAreSentAndAnIdenticalRepeatedCopyIsSentAgain() async {
+    /// The count advancing is no copy: it leads to a read, and the same
+    /// content is not sent again. An unchanged count is not even read.
+    @Test func aCopyIsSentOnceAndTheCountAloneNeverSendsItAgain() async {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("same"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["same"] })
-        pasteboard.copy(text("same"))                      // an intentional identical copy
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["same", "same"] })
-        bridge.localPasteboardChanged()                    // no new change: nothing
-        await settle()
-        #expect(wire.texts.count == 2)
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["same"] && pasteboard.reads == 1)
+        #expect(paste(bridge).isNow && pasteboard.reads == 1)              // unchanged: the Mac pastes what it has
+        pasteboard.advanceChangeCount(by: 3)                               // the count moves without a copy
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["same"] && pasteboard.reads == 2)           // read, found the same, not sent
+        #expect(paste(bridge).isNow && pasteboard.reads == 2)              // and settled again
+        pasteboard.copy(text("same"))                                      // an identical copy cannot be told from that
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["same"])
+        pasteboard.copy(text("another"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["same", "another"] && bridge.outstandingEchoCount == 2)
+    }
+
+    /// The Mac's paste follows only content handed to the network. A transfer
+    /// that did not go through pastes nothing and is made again by the next paste.
+    @Test(arguments: [AccessoryOutcome.submitted] + notSubmitted)
+    func aPasteWaitsForItsTransferAndFollowsOnlyWhatWasSubmitted(_ outcome: AccessoryOutcome) async throws {
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        #expect(await eventually { wire.enables == 1 })
+        wire.outcome = outcome
+        wire.held = true
+        pasteboard.copy(text("A"))
+        guard case .after(let transfer) = paste(bridge) else { Issue.record("the paste did not wait for a transfer"); return }
+        try #require(await eventually { wire.waiting == 1 })               // read, encoded, being written
+        wire.release()
+        #expect(await transfer.value == (outcome == .submitted))
+        #expect(wire.texts == ["A"] && !bridge.isSending)
+        guard outcome != .submitted else { return }
+        wire.outcome = .submitted
+        let said = bridge.notice                                           // of the transfer that did not go through
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["A", "A"] && pasteboard.reads == 2 && bridge.notice == said)
+    }
+
+    /// A paste that brought the whole clipboard over is not announced: it
+    /// shows on the Mac. Images left out are said, as for Send, and Send is
+    /// always confirmed.
+    @Test func aPasteThatGoesThroughSaysNothingUnlessImagesWereLeftOut() async {
+        let bridge = ClipboardBridge(automaticSync: true, pasteboard: pasteboard, maxMessage: 64 << 10,
+                                     send: { [wire] in await wire.send($0, $1) }, saveAutomaticSync: { _ in })
+        bridge.grant(grant(1))
+        pasteboard.copy(text("whole"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["whole"] && bridge.notice == nil)
+        pasteboard.copy([["public.png": ClipboardFixture.noisePNG(side: 200), ClipboardFormats.text: Data("caption".utf8)]])
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["whole", "caption"] && bridge.notice == .sentWithoutImages)
+        pasteboard.copy(text("by Send"))
+        bridge.sendManual(pasteboard.pasteControlProviders)
+        #expect(await eventually { wire.texts == ["whole", "caption", "by Send"] && bridge.notice == .sentToMac })
+    }
+
+    enum Crossing: String, CaseIterable, Sendable { case background, deviceLock, end, syncOff }
+
+    /// A write already handed to the network completes across a revocation
+    /// or the session's end, and is never recalled; the Mac's paste does not
+    /// follow it, because the grant the paste was made with is gone. Under
+    /// the same grant it follows, also with automatic sync turned off meanwhile.
+    @Test(arguments: Crossing.allCases)
+    func theMacsPasteFollowsAWriteInFlightOnlyUnderTheGrantItWasMadeWith(_ crossing: Crossing) async throws {
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        #expect(await eventually { wire.enables == 1 })
+        wire.held = true
+        pasteboard.copy(text("in flight"))
+        guard case .after(let transfer) = paste(bridge) else { Issue.record("the paste did not wait for a transfer"); return }
+        try #require(await eventually { wire.waiting == 1 })               // handed to the writer: it will complete
+        switch crossing {
+        case .background:
+            bridge.revoke(.background)
+            bridge.grant(grant(2))                                         // back at once, under a new grant
+        case .deviceLock: bridge.revoke(.deviceLock)
+        case .end: bridge.end()
+        case .syncOff: bridge.setAutomaticSync(false)
+        }
+        wire.release()
+        #expect(await transfer.value == (crossing == .syncOff))
+        #expect(wire.texts == ["in flight"] && bridge.notice == nil)
+    }
+
+    /// Nothing is read when this device cannot hold a newer copy: automatic
+    /// sync off, no grant, nothing that can be shared, or content the app
+    /// wrote from the Mac, whatever the count has done since.
+    @Test func aPasteReadsNothingWhenThisDeviceCannotHoldANewerCopy() async {
+        pasteboard.copy(text("local"))
+        let off = bridge(automatic: false)
+        #expect(paste(off).isNow)                                          // no grant yet
+        off.grant(grant(1))
+        #expect(paste(off).isNow && !off.pasteBringsClipboard)             // Share Clipboard off
+        off.end()
+        let bridge = bridge()
+        #expect(paste(bridge).isNow && !bridge.pasteBringsClipboard)       // on, no grant yet
+        bridge.grant(grant(2))
+        #expect(bridge.pasteBringsClipboard)
+        pasteboard.copy([["com.adobe.pdf": Data("%PDF-1.7".utf8)]])
+        #expect(paste(bridge).isNow)                                       // nothing that can be shared
+        bridge.handle(.remoteChanged)
+        #expect(await eventually { wire.requests == 1 })
+        bridge.handle(.content(mac("from the Mac")))
+        #expect(await eventually { pasteboard.writes == 1 })
+        pasteboard.advanceChangeCount(by: 4)
+        #expect(paste(bridge).isNow)                                       // written from the Mac, whatever the count
+        bridge.revoke(.background)
+        #expect(paste(bridge).isNow && !bridge.pasteBringsClipboard)
+        #expect(pasteboard.reads == 0 && wire.texts.isEmpty && bridge.notice == nil)
+    }
+
+    /// A copy shortcut sent to the Mac is announced only later: until then
+    /// what this device holds is the older copy, and a paste sends nothing.
+    @Test func aCopyShortcutSentToTheMacKeepsAnOlderCopyHereFromOverwritingIt() async {
+        pasteboard.copy(text("older, on this device"))
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        bridge.copyingOnMac()
+        #expect(paste(bridge).isNow && pasteboard.reads == 0)
+        pasteboard.copy(text("newer, on this device"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["newer, on this device"])
+    }
+
+    /// The Mac announced a clipboard that this device does not hold, and what
+    /// this device held then was never read. Unchanged since, it is the older
+    /// copy. Once the count has moved nothing tells which is newer: nothing
+    /// is sent and nothing pasted, said once; then the Mac pastes what it has.
+    @Test func whenTheMacMayHoldTheNewerCopyAPasteSendsNothingAndSaysSoOnce() async {
+        pasteboard.copy(text("of unknown age"))
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        await macCopiesAFile(bridge)
+        #expect(paste(bridge).isNow && pasteboard.reads == 0)              // unchanged since the announcement
+        pasteboard.advanceChangeCount(by: 1)                               // a copy, or nothing: it cannot be told
+        #expect(await !pastes(bridge))
+        #expect(bridge.notice == .macMayBeNewer && wire.texts.isEmpty && pasteboard.reads == 1)
+        #expect(paste(bridge).isNow && pasteboard.reads == 1)              // said once
+        pasteboard.advanceChangeCount(by: 1)
+        #expect(await pastes(bridge))                                      // the same content: still the Mac's paste
+        #expect(wire.texts.isEmpty && pasteboard.reads == 2)
+        pasteboard.copy(text("copied after that"))                         // different from what was read: a later copy
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["copied after that"])
+    }
+
+    /// Explicit Send is the user's decision and is not held back.
+    @Test func explicitSendStillSendsWhenTheMacMayHoldTheNewerCopy() async {
+        pasteboard.copy(text("of unknown age"))
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        await macCopiesAFile(bridge)
+        pasteboard.advanceChangeCount(by: 1)
+        #expect(await !pastes(bridge) && bridge.notice == .macMayBeNewer)
+        bridge.sendManual(pasteboard.pasteControlProviders)
+        #expect(await eventually { wire.texts == ["of unknown age"] && bridge.notice == .sentToMac })
+        pasteboard.copy(text("next"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["of unknown age", "next"])
+    }
+
+    /// What this device held when the Mac announced its copy was known (sent
+    /// before, or written from the Mac): the same content found later is the
+    /// older copy and is not sent; different content was copied later and is.
+    @Test(arguments: ["sent before", "written from the Mac"])
+    func aCopyMadeAfterAMacCopyThatWasNotAppliedIsSent(_ known: String) async {
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        if known == "sent before" {
+            pasteboard.copy(text("A"))
+            #expect(await pastes(bridge))
+            await macReportsOurCopy(bridge, "A")
+        } else {
+            bridge.handle(.remoteChanged)
+            #expect(await eventually { wire.requests == 1 })
+            bridge.handle(.content(mac("A")))
+            #expect(await eventually { pasteboard.writes == 1 })
+        }
+        let sent = wire.texts
+        await macCopiesAFile(bridge)
+        pasteboard.advanceChangeCount(by: 2)
+        #expect(await pastes(bridge))                                      // still A: the Mac pastes its own, newer copy
+        #expect(wire.texts == sent)
+        pasteboard.copy(text("B"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == sent + ["B"])
+    }
+
+    /// A paste whose content is not sent pastes nothing and says why, once: a
+    /// paste repeated on the unchanged clipboard is the Mac's own, and the
+    /// next copy is sent as usual.
+    @Test(arguments: ["not allowed", "unreadable", "too large", "too many items"])
+    func aPasteWhoseContentCannotBeSentPastesNothingAndSaysWhyOnce(_ kind: String) async {
+        let wire = self.wire
+        let bridge = ClipboardBridge(automaticSync: true, pasteboard: pasteboard, maxMessage: 4 << 10,
+                                     send: { await wire.send($0, $1) }, saveAutomaticSync: { _ in })
+        bridge.grant(grant(1))
+        var seed: UInt32 = 7
+        let noise = String((0..<(64 << 10)).map { _ -> Character in
+            seed = seed &* 1_103_515_245 &+ 12_345
+            return Character(UnicodeScalar(UInt8(33 + (seed >> 16) % 90)))
+        })
+        let limit = ClipboardLimits.standard.items
+        switch kind {
+        case "not allowed": pasteboard.allowsRead = false; pasteboard.copy(text("refused"))
+        case "unreadable": pasteboard.probe.fail([ClipboardFormats.text]); pasteboard.copy(text("refused"))
+        case "too large": pasteboard.copy(text(noise))
+        default: pasteboard.copy(Array(repeating: [ClipboardFormats.text: Data("x".utf8)], count: limit + 1))
+        }
+        #expect(await !pastes(bridge))
+        switch kind {
+        case "too large": #expect({ if case .tooLargeToSend(_, 4 << 10) = bridge.notice { true } else { false } }())
+        case "too many items": #expect(bridge.notice == .tooManyItemsToSend(limit: limit))
+        default: #expect(bridge.notice == .unreadableLocal)
+        }
+        #expect(wire.texts.isEmpty && pasteboard.reads == 1 && !bridge.isSending)
+        #expect(paste(bridge).isNow && pasteboard.reads == 1)              // told once: now the Mac pastes what it has
+        pasteboard.allowsRead = true
+        pasteboard.probe.fail([])
+        pasteboard.copy(text("next"))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["next"] && pasteboard.reads == 2)
+    }
+
+    /// One transfer at a time: a paste made while another copy is being sent
+    /// is refused, reads nothing and pastes nothing.
+    @Test func aPasteDuringAnotherTransferIsRefusedAndReadsNothing() async throws {
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        #expect(await eventually { wire.enables == 1 })
+        wire.held = true
+        pasteboard.copy(text("A"))
+        guard case .after(let transfer) = paste(bridge) else { Issue.record("the paste did not wait for a transfer"); return }
+        try #require(await eventually { wire.waiting == 1 })
+        pasteboard.copy(text("B"))
+        #expect(paste(bridge).isDeclined && bridge.notice == .busy && pasteboard.reads == 1)
+        wire.release()
+        #expect(await transfer.value)
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["A", "B"] && pasteboard.reads == 2)
     }
 
     @Test func macCopiesAreAppliedAndTheBridgesOwnWriteIsNotSentBack() async {
@@ -214,16 +491,16 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.requests == 1 })
         bridge.handle(.content(mac("from the Mac")))
         #expect(await eventually { pasteboard.items == text("from the Mac") })
-        bridge.localPasteboardChanged()                    // UIKit reports the bridge's own write
-        await settle()
-        #expect(wire.texts.isEmpty && pasteboard.writes == 1)
+        pasteboard.advanceChangeCount(by: 3)               // the count moves on; the content is still the Mac's
+        #expect(paste(bridge).isNow)
+        #expect(wire.texts.isEmpty && pasteboard.reads == 0 && pasteboard.writes == 1)
     }
 
     @Test func theMacsEchoOfOurOwnCopyIsNotApplied() async {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("mine"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.texts == ["mine"] })
         bridge.handle(.remoteChanged)                       // the Mac reports the change we caused
         #expect(await eventually { wire.requests == 1 })
@@ -241,7 +518,7 @@ struct ClipboardBridgeTests {
         let bridge = bridge(automatic: false)
         bridge.grant(grant(1))
         pasteboard.copy(text("local"))
-        bridge.localPasteboardChanged()
+        #expect(paste(bridge).isNow)                       // a paste is only its keystroke
         bridge.handle(.remoteChanged)
         await settle()
         #expect(wire.texts.isEmpty && wire.requests == 0 && pasteboard.reads == 0)
@@ -253,21 +530,18 @@ struct ClipboardBridgeTests {
         #expect(await eventually { pasteboard.items == text("remote") && bridge.notice == .copiedFromMac })
     }
 
-    @Test func deniedPasteStopsAutomaticReadsWithoutAnotherPrompt() async {
+    /// A paste that was not allowed leaves the system paste control as the explicit path.
+    @Test func afterAPasteThatWasNotAllowedThePasteControlStillSends() async {
         pasteboard.allowsRead = false
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("secret"))
-        bridge.localPasteboardChanged()
-        #expect(bridge.automaticReadPaused && bridge.notice == .automaticSendPaused && pasteboard.reads == 1)
-        pasteboard.copy(text("secret again"))
-        bridge.localPasteboardChanged()
-        bridge.grant(grant(2))                              // even after a re-grant
+        #expect(paste(bridge).isDeclined && bridge.notice == .unreadableLocal && pasteboard.reads == 1)
+        bridge.grant(grant(2))                              // a re-grant reads nothing
         await settle()
         #expect(pasteboard.reads == 1 && wire.texts.isEmpty)
-        // The system paste control remains the explicit path.
         bridge.sendManual(pasteboard.pasteControlProviders)
-        #expect(await eventually { wire.texts == ["secret again"] })
+        #expect(await eventually { wire.texts == ["secret"] })
     }
 
     @Test(arguments: ["empty", "unsupported", "malformed", "oversize", "bomb"])
@@ -339,7 +613,7 @@ struct ClipboardBridgeTests {
             #expect(pasteboard.items == text("same"))
             #expect(pasteboard.writes == (request == 3 ? 2 : 1))
             #expect(bridge.notice == (request == 2 ? .alreadyHere : .copiedFromMac))
-            bridge.localPasteboardChanged()
+            #expect(paste(bridge).isNow)
             #expect(pasteboard.reads == 0 && wire.texts.isEmpty && wire.requests == request)
         }
     }
@@ -381,7 +655,7 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.enables == 1 })
         wire.held = true
         pasteboard.copy(text("held"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.waiting == 1 })    // handed to the writer: possibly delivered
         bridge.revoke(.background)
         wire.release()
@@ -394,20 +668,43 @@ struct ClipboardBridgeTests {
         #expect(wire.texts == ["held"] && wire.enables == 1)
     }
 
-    @Test func aCopyMadeInTheBackgroundIsSentOnReturnButNotAfterALock() async {
+    /// The return to the session sends nothing by itself, after the
+    /// background or after a lock: the paste that follows does.
+    @Test func aCopyMadeAwayFromTheSessionIsSentOnlyByAPasteAfterTheReturn() async {
         let bridge = bridge()
         bridge.grant(grant(1))
         bridge.revoke(.background)
         pasteboard.copy(text("while away"))
-        bridge.localPasteboardChanged()
-        #expect(wire.texts.isEmpty)
         bridge.grant(grant(2))
-        #expect(await eventually { wire.texts == ["while away"] })
+        await settle()
+        #expect(wire.texts.isEmpty && pasteboard.reads == 0)
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["while away"])
         bridge.revoke(.deviceLock)
         pasteboard.copy(text("while locked"))
-        bridge.grant(grant(3))                              // full reset: a new baseline
+        bridge.grant(grant(3))
         await settle()
-        #expect(wire.texts == ["while away"])
+        #expect(wire.texts == ["while away"] && pasteboard.reads == 1)
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["while away", "while locked"])
+    }
+
+    /// A device lock forgets what was sent (the same clipboard is read and
+    /// sent again) and keeps that the Mac announced a copy not held here.
+    @Test func aDeviceLockForgetsWhatWasSentAndKeepsWhatTheMacAnnounced() async {
+        let bridge = bridge()
+        bridge.grant(grant(1))
+        pasteboard.copy(text("A"))
+        #expect(await pastes(bridge))
+        bridge.revoke(.deviceLock)
+        bridge.grant(grant(2))
+        #expect(await pastes(bridge))
+        #expect(wire.texts == ["A", "A"] && pasteboard.reads == 2)
+        await macCopiesAFile(bridge)
+        bridge.revoke(.deviceLock)
+        bridge.grant(grant(3))
+        #expect(await !pastes(bridge))
+        #expect(bridge.notice == .macMayBeNewer && wire.texts == ["A", "A"])
     }
 
     @Test func aNewSessionForAnotherMacStartsWithNoSharedMemory() async {
@@ -419,29 +716,44 @@ struct ClipboardBridgeTests {
         #expect(await eventually { pasteboard.writes == 1 })
         first.end()
         first.handle(.remoteChanged)
-        first.localPasteboardChanged()
+        #expect(paste(first).isNow)
         // Host B: nothing is uploaded at start, and Mac A's content is not "already applied".
         let second = bridge()
         second.grant(FeatureAuthorization(session: SessionToken(profileID: UUID(), generation: 901), operation: 9))
         await settle()
         #expect(wire.texts.isEmpty && wire.requests == 1)
+        // Content written from a Mac is not brought to another by a paste: only by Send.
+        #expect(paste(second).isNow && pasteboard.reads == 0)
         second.receiveManual()
         #expect(await eventually { wire.requests == 2 })
         second.handle(.content(mac("from Mac A")))
         #expect(await eventually { pasteboard.writes == 2 && second.notice == .copiedFromMac })
     }
 
-    @Test func automaticSyncIsSavedAndStartsFromTheCurrentCopy() async {
+    /// A session knows nothing of what an earlier one sent: the same
+    /// clipboard is read and sent again by its first paste.
+    @Test func noCountOrContentCrossesSessions() async {
+        let first = bridge()
+        first.grant(grant(1))
+        pasteboard.copy(text("A"))
+        #expect(await pastes(first))
+        first.end()
+        let second = bridge()
+        second.grant(FeatureAuthorization(session: SessionToken(profileID: UUID(), generation: 902), operation: 1))
+        #expect(await pastes(second))
+        #expect(wire.texts == ["A", "A"] && pasteboard.reads == 2)
+    }
+
+    @Test func automaticSyncIsSavedAndTurningItOnSendsNothingByItself() async {
         var saved: [Bool] = []
         pasteboard.copy(text("before enabling"))
         let bridge = bridge(automatic: false) { saved.append($0) }
         bridge.grant(grant(1))
         bridge.setAutomaticSync(true)
-        bridge.localPasteboardChanged()
         await settle()
-        #expect(saved == [true] && wire.texts.isEmpty)
+        #expect(saved == [true] && wire.texts.isEmpty && pasteboard.reads == 0 && bridge.pasteBringsClipboard)
         bridge.setAutomaticSync(false)
-        #expect(saved == [true, false])
+        #expect(saved == [true, false] && !bridge.pasteBringsClipboard)
     }
 
     @Test func anImageTooLargeForTheSessionIsSentAsItsTextAndSaidSo() async {
@@ -477,11 +789,11 @@ struct ClipboardBridgeTests {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.texts == ["A"] })
         let unsupported: [ClipboardItem] = [["public.file-url": Data("file:///private/b".utf8)]]
         pasteboard.copy(unsupported)                                   // B: nothing shareable, never sent
-        bridge.localPasteboardChanged()
+        #expect(paste(bridge).isNow)
         bridge.handle(.remoteChanged)                                  // the Mac's late notice of A
         #expect(await eventually { wire.requests == 1 })
         bridge.handle(.content(mac("A", extra: true)))
@@ -501,7 +813,7 @@ struct ClipboardBridgeTests {
                                      send: { [wire] in await wire.send($0, $1) }, saveAutomaticSync: { _ in })
         bridge.grant(grant(1))
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.texts == ["A"] })
         var seed: UInt32 = 3
         let noise = String((0..<(64 << 10)).map { _ -> Character in
@@ -509,8 +821,8 @@ struct ClipboardBridgeTests {
             return Character(UnicodeScalar(UInt8(33 + (seed >> 16) % 90)))
         })
         pasteboard.copy(text(noise))                                   // B: too large for the session
-        bridge.localPasteboardChanged()
-        #expect(await eventually { if case .tooLargeToSend = bridge.notice { true } else { false } })
+        #expect(await !pastes(bridge))
+        #expect({ if case .tooLargeToSend = bridge.notice { true } else { false } }())
         bridge.handle(.remoteChanged)
         #expect(await eventually { wire.requests == 1 })
         bridge.handle(.content(mac("A")))
@@ -523,11 +835,11 @@ struct ClipboardBridgeTests {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.texts == ["A"] })
         pasteboard.probe.hold()
         pasteboard.copy(text("B"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { pasteboard.probe.parkedLoads == 1 })   // B is still being read
         bridge.handle(.remoteChanged)
         #expect(await eventually { wire.requests == 1 })
@@ -580,7 +892,7 @@ struct ClipboardBridgeTests {
         bridge.grant(grant(1))
         for i in 0..<12 {
             pasteboard.copy(text("n\(i)"))
-            bridge.localPasteboardChanged()
+            paste(bridge)
             #expect(await eventually { wire.texts.count == i + 1 })
         }
         #expect(bridge.outstandingEchoCount == ClipboardBridge.outstandingEchoLimit)
@@ -693,7 +1005,7 @@ struct ClipboardBridgeTests {
         probe.fail([ClipboardFormats.text])
         bridge.sendManual([probe.provider([(ClipboardFormats.text, Data("x".utf8))])])
         #expect(await eventually { bridge.notice == .unreadableLocal })
-        #expect(sentItems.isEmpty && !bridge.automaticReadPaused)
+        #expect(sentItems.isEmpty)
         // One failed representation among others: what loaded is sent.
         let partial = ProviderProbe()
         partial.fail([ClipboardFormats.html])
@@ -702,31 +1014,11 @@ struct ClipboardBridgeTests {
         #expect(sentItems.last == [.init(flavors: [.init(type: ClipboardFormats.text, data: Array("x".utf8))])])
     }
 
-    @Test func anAutomaticReadThatFailsPausesAutomaticSendingWithoutAnotherPrompt() async {
-        let bridge = bridge()
-        bridge.grant(grant(1))
-        pasteboard.probe.fail([ClipboardFormats.text])
-        pasteboard.copy(text("refused"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { bridge.automaticReadPaused && bridge.notice == .automaticSendPaused })
-        #expect(pasteboard.reads == 1)
-        pasteboard.copy(text("again"))
-        bridge.localPasteboardChanged()
-        bridge.grant(grant(2))
-        await settle()
-        #expect(pasteboard.reads == 1 && wire.texts.isEmpty)
-        // The system paste control remains the explicit path.
-        pasteboard.probe.fail([])
-        bridge.sendManual(pasteboard.pasteControlProviders)
-        #expect(await eventually { wire.texts == ["again"] })
-    }
-
-    @Test func unsupportedLocalContentIsNeverReadAutomaticallyAndIsExplicitWhenPasted() async {
+    @Test func unsupportedLocalContentIsNotReadByAPasteAndIsExplicitWhenSent() async {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy([["com.adobe.pdf": Data("%PDF-1.7".utf8)]])
-        bridge.localPasteboardChanged()
-        await settle()
+        #expect(paste(bridge).isNow)
         #expect(pasteboard.reads == 0 && sentItems.isEmpty && bridge.notice == nil)
         bridge.sendManual(pasteboard.pasteControlProviders)
         #expect(await eventually { bridge.notice == .unsupportedToSend })
@@ -781,7 +1073,7 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.enables == 1 })
         wire.atNextClipboardWrite(moment) { bridge.handle(.remoteChanged) }
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.requests == 1 })
         #expect(wire.texts == ["A"] && wire.sent.last == ClipboardWire.request)       // the request after the send
         bridge.handle(.content(mac("B, copied on the Mac after A")))
@@ -798,7 +1090,7 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.enables == 1 })
         wire.atNextClipboardWrite(moment) { bridge.handle(.remoteChanged) }
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.requests == 1 })
         bridge.handle(.content(mac("A", extra: true)))
         #expect(await eventually { !bridge.hasRequestInFlight })
@@ -815,7 +1107,7 @@ struct ClipboardBridgeTests {
         let bridge = bridge()
         bridge.grant(grant(1))
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.texts == ["A"] })
         bridge.handle(.remoteChanged)                                   // the Mac applied A
         #expect(await eventually { wire.requests == 1 })
@@ -852,9 +1144,10 @@ struct ClipboardBridgeTests {
         #expect(pasteboard.writes == 0 && pasteboard.items == text("A") && bridge.outstandingEchoCount == 0)
     }
 
-    /// A newer copy made in the background after a submitted send (one that
-    /// cannot be sent, or one sent on the return): the late echo of the earlier
-    /// send never overwrites it.
+    /// A newer copy made in the background after a submitted send: the late
+    /// echo of the earlier send never overwrites it, and the Mac reporting
+    /// that send does not make the newer copy the older one. The next paste
+    /// sends it; one that cannot be shared leaves the paste to the Mac.
     @Test(arguments: [false, true])
     func theLateEchoOfASendSubmittedBeforeTheBackgroundNeverOverwritesANewerCopy(_ newerIsSendable: Bool) async {
         let bridge = bridge()
@@ -862,7 +1155,7 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.enables == 1 })
         wire.held = true
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.waiting == 1 })
         bridge.revoke(.background)
         wire.release()
@@ -870,13 +1163,14 @@ struct ClipboardBridgeTests {
         let newer: [ClipboardItem] = newerIsSendable ? text("B") : [["public.file-url": Data("file:///private/b".utf8)]]
         pasteboard.copy(newer)                                          // B, while in the background
         bridge.grant(grant(2))
-        #expect(await eventually { wire.texts == (newerIsSendable ? ["A", "B"] : ["A"]) && !bridge.isSending })
         bridge.handle(.remoteChanged)
         #expect(await eventually { wire.requests == 1 })
         bridge.handle(.content(mac("A", extra: true)))                  // the Mac's late echo of A
         #expect(await eventually { !bridge.hasRequestInFlight })
         await settle()
-        #expect(pasteboard.items == newer && pasteboard.writes == 0)
+        #expect(pasteboard.items == newer && pasteboard.writes == 0 && wire.texts == ["A"])
+        #expect(await pastes(bridge))
+        #expect(wire.texts == (newerIsSendable ? ["A", "B"] : ["A"]))
     }
 
     /// A memory reset (lock, end) while a send is being written: its outcome
@@ -907,7 +1201,7 @@ struct ClipboardBridgeTests {
         #expect(await eventually { wire.enables == 1 })
         wire.held = true
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { wire.waiting == 1 })
         bridge.revoke(.background)
         #expect(!bridge.isSending)
@@ -979,25 +1273,26 @@ struct ClipboardBridgeTests {
         let seen = NoticeLog()
         wire.atNextClipboardWrite(.after) { seen.sending.append(bridge.isSending) }
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        paste(bridge)
         #expect(await eventually { seen.sending.count == 1 })
         #expect(seen.sending == [false])
     }
 
     /// Queued behind another write, then revoked before its turn: never sent,
-    /// and the send is over.
+    /// the send is over, and its paste pastes nothing.
     @Test func aSendCancelledInTheQueueEndsTheSend() async {
         let bridge = bridge()
         wire.held = true
         bridge.grant(grant(1))                                          // the 0x15 enable is held
         #expect(await eventually { wire.waiting == 1 })
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        guard case .after(let transfer) = paste(bridge) else { Issue.record("the paste did not wait for a transfer"); return }
         #expect(await eventually { bridge.messagesQueued == 2 })        // read, encoded, queued behind the enable
         #expect(bridge.isSending)
         bridge.revoke(.background)
         wire.release()
         #expect(await eventually { !bridge.isSending })
+        #expect(await !transfer.value)
         #expect(wire.texts.isEmpty && bridge.outstandingEchoCount == 0)
     }
 
@@ -1019,18 +1314,22 @@ struct ClipboardBridgeTests {
         case "background":
             bridge.revoke(.background)                                  // #1 abandoned; its answer still to come
             pasteboard.copy(text("A"))
-            bridge.grant(grant(2))                                      // A, copied in the background, sent on the return
+            bridge.grant(grant(2))                                      // A, copied in the background
         default:
             bridge.setAutomaticSync(false)                              // #1 abandoned
             bridge.setAutomaticSync(true)
             pasteboard.copy(text("A"))
-            bridge.localPasteboardChanged()
         }
+        // Sent with Send: a paste would not send A while the Mac's announced copy is unknown here.
+        bridge.sendManual(pasteboard.pasteControlProviders)
         #expect(await eventually { wire.waiting == 1 })                 // A is being written
         bridge.handle(.remoteChanged)                                   // #2, queued behind A: the Mac now has A
         #expect(bridge.hasRequestInFlight && wire.requests == 1)
         return bridge
     }
+
+    /// The only notices these sequences may show: none, or that of the send of A.
+    private static let ownNotices: [ClipboardBridge.Notice?] = [nil, .sentToMac]
 
     /// #2's own answer (the Mac's echo of A) after #2 is dispatched: taken by
     /// #2, resolving A; A is never overwritten.
@@ -1074,9 +1373,9 @@ struct ClipboardBridgeTests {
         }
         wire.release()
         #expect(await eventually { seen.notices.count == 1 })
-        #expect(seen.notices == [nil])
+        #expect(seen.notices.allSatisfy(Self.ownNotices.contains))      // never the oversize notice
         await answerTheQueuedRequest(bridge)
-        #expect(bridge.notice == nil)
+        #expect(Self.ownNotices.contains(bridge.notice))
     }
 
     /// A request's own answer can be read before its outcome reaches the bridge:
@@ -1138,7 +1437,7 @@ struct ClipboardBridgeTests {
         bridge.setAutomaticSync(false)                                  // #1 abandoned in the queue, same grant
         bridge.setAutomaticSync(true)
         pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
+        bridge.sendManual(pasteboard.pasteControlProviders)
         #expect(await eventually { bridge.messagesQueued == 3 })        // A, queued behind #1
         if newer == "manual" { bridge.receiveManual() } else { bridge.handle(.remoteChanged) }   // #2, behind A
         #expect(bridge.hasRequestInFlight && bridge.messagesQueued == 4)
@@ -1151,9 +1450,11 @@ struct ClipboardBridgeTests {
         wire.release()
         #expect(await eventually { wire.requests == 1 && !bridge.isSending })
         #expect(wire.sent.map { $0[0] } == [0x15, 0x1F, 0x0B])          // wire order: #1 never left
-        #expect(seen.notices == [nil] && bridge.notice == nil)          // silent cancellation, nothing taken early
+        // Silent cancellation, nothing taken early: no notice but that of the send of A.
+        #expect(seen.notices.count == 1 && seen.notices.allSatisfy(Self.ownNotices.contains))
+        #expect(Self.ownNotices.contains(bridge.notice))
         await answerTheQueuedRequest(bridge, requests: 1)
-        #expect(bridge.notice == (newer == "manual" ? .alreadyHere : nil))
+        #expect(newer == "manual" ? bridge.notice == .alreadyHere : Self.ownNotices.contains(bridge.notice))
         #expect(wire.sent.map { $0[0] } == [0x15, 0x1F, 0x0B])
     }
 
@@ -1177,124 +1478,6 @@ struct ClipboardBridgeTests {
         #expect(await eventually { bridge.notice == .copiedFromMac })
         #expect(pasteboard.items == text("from the Mac") && wire.requests == 1)
     }
-
-    // MARK: Pasteboard baseline requires authorization
-
-    /// Sync Automatically turned on (or off and on) while unauthorized: before
-    /// the first grant, after a device lock, or in the background. Nothing
-    /// copied before the next grant is read or uploaded, by the grant itself,
-    /// its deferred read or a later check; a copy made after it is sent.
-    @Test(arguments: ["before the first grant", "after a lock", "in the background"])
-    func syncTurnedOnWhileUnauthorizedNeverUploadsEarlierCopies(_ when: String) async {
-        let bridge = bridge(automatic: when == "before the first grant" ? false : true)
-        var next: UInt64 = 1
-        if when != "before the first grant" {
-            bridge.grant(grant(next)); next += 1
-            #expect(await eventually { wire.enables == 1 })
-            bridge.revoke(when == "after a lock" ? .deviceLock : .background)
-        }
-        pasteboard.copy(text("copied while unauthorized"))
-        bridge.localPasteboardChanged()                                 // unauthorized: nothing
-        bridge.setAutomaticSync(true)
-        bridge.setAutomaticSync(false)
-        bridge.setAutomaticSync(true)                                   // toggled while unauthorized
-        pasteboard.copy(text("copied after the toggle, before the grant"))
-        bridge.localPasteboardChanged()
-        bridge.grant(grant(next))                                       // the baseline
-        bridge.localPasteboardChanged()                                 // as a notification or check would
-        await drain()                                                   // the grant's deferred read, if any
-        #expect(await eventually { wire.enables == 1 })
-        #expect(pasteboard.reads == 0 && wire.texts.isEmpty)
-        pasteboard.copy(text("after the grant"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["after the grant"] })
-        #expect(pasteboard.reads == 1)
-    }
-
-    /// While authorized, turning Sync Automatically off and on again starts
-    /// from the current copy: what was copied while it was off is not sent; a
-    /// later copy is.
-    @Test func turningSyncBackOnWhileAuthorizedStartsFromTheCurrentCopy() async {
-        let bridge = bridge()
-        bridge.grant(grant(1))
-        pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["A"] })
-        bridge.setAutomaticSync(false)
-        pasteboard.copy(text("B, while off"))
-        bridge.localPasteboardChanged()
-        bridge.setAutomaticSync(true)                                   // the new baseline
-        bridge.localPasteboardChanged()
-        await drain()
-        #expect(wire.texts == ["A"] && pasteboard.reads == 1)
-        pasteboard.copy(text("C"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["A", "C"] })
-        #expect(pasteboard.reads == 2)
-    }
-
-    /// A session that never got its grant (and was ended), then another
-    /// session for another Mac: no toggle, baseline or copy carries over.
-    @Test func noToggleOrCopyCarriesIntoAnotherSessionOrMac() async {
-        let first = bridge(automatic: false)
-        first.setAutomaticSync(true)                                    // during the first attempt, never granted
-        pasteboard.copy(text("during the first attempt"))
-        first.end()
-        first.setAutomaticSync(false)
-        first.setAutomaticSync(true)                                    // after its end: no effect
-        first.localPasteboardChanged()
-        let second = bridge()                                           // another Mac
-        pasteboard.copy(text("between the sessions"))
-        second.grant(FeatureAuthorization(session: SessionToken(profileID: UUID(), generation: 902), operation: 1))
-        second.localPasteboardChanged()
-        await drain()
-        #expect(await eventually { wire.enables == 1 })                 // the second session's enable only
-        #expect(pasteboard.reads == 0 && wire.texts.isEmpty)
-        pasteboard.copy(text("in the second session"))
-        second.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["in the second session"] })
-        #expect(pasteboard.reads == 1)
-    }
-
-    // MARK: Automatic reads require scene eligibility
-
-    /// While the session disallows automatic reads (scene inactive), no path
-    /// reads: a notification or check, a re-grant's deferred read, or the
-    /// check deferred behind a send in flight. The change stays unobserved and
-    /// is read once when reads are allowed again.
-    @Test func noAutomaticReadStartsWhileTheSessionDisallowsIt() async {
-        let scene = SceneGate()
-        let bridge = bridge(allowed: { scene.active })
-        bridge.grant(grant(1))
-        #expect(await eventually { wire.enables == 1 })
-        scene.active = false                                            // Control Center, the paste prompt
-        pasteboard.copy(text("A"))
-        bridge.localPasteboardChanged()
-        bridge.revoke(.background)
-        bridge.grant(grant(2))                                          // a re-grant's deferred read
-        await drain()
-        #expect(pasteboard.reads == 0 && wire.texts.isEmpty)
-        scene.active = true
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["A"] })
-        #expect(pasteboard.reads == 1)
-
-        wire.held = true
-        pasteboard.copy(text("B"))
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.waiting == 1 })                 // B is being written
-        pasteboard.copy(text("C"))
-        bridge.localPasteboardChanged()                                 // deferred behind B's send
-        scene.active = false
-        wire.release()
-        #expect(await eventually { !bridge.isSending })
-        await drain()
-        #expect(pasteboard.reads == 2 && wire.texts == ["A", "B"])
-        scene.active = true
-        bridge.localPasteboardChanged()
-        #expect(await eventually { wire.texts == ["A", "B", "C"] })
-        #expect(pasteboard.reads == 3)
-    }
 }
 
 /// Main-actor observations made inside a forced interleaving.
@@ -1303,7 +1486,27 @@ struct ClipboardBridgeTests {
     var sending: [Bool] = []
 }
 
-/// The session's permission for automatic reads, as a test sets it.
-@MainActor final class SceneGate {
-    var active = true
+@Suite("Pasteboard mark of content written from a Mac")
+@MainActor struct PasteboardMarkTests {
+    /// On a pasteboard of the test's own, never the general one: what is
+    /// written from a Mac carries the mark and keeps its content, and the
+    /// next copy removes the mark.
+    @Test func contentWrittenFromAMacIsMarkedUntilTheNextCopy() {
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+        let pasteboard = SystemPasteboard(board)
+        #expect(!pasteboard.holdsMacContent && !pasteboard.mayHaveShareableContent)
+        let count = pasteboard.changeCount
+        pasteboard.write([[ClipboardFormats.text: Data("synthetic, from the Mac".utf8)],
+                          [ClipboardFormats.text: Data("second item".utf8)]])
+        #expect(pasteboard.holdsMacContent && pasteboard.mayHaveShareableContent && pasteboard.changeCount != count)
+        #expect(board.strings == ["synthetic, from the Mac", "second item"])
+        board.string = "synthetic, copied here"
+        #expect(!pasteboard.holdsMacContent && pasteboard.mayHaveShareableContent)
+    }
+}
+
+private extension ClipboardBridge.Paste {
+    var isNow: Bool { if case .now = self { true } else { false } }
+    var isDeclined: Bool { if case .declined = self { true } else { false } }
 }

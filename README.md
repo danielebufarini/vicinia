@@ -3,23 +3,81 @@
 Vicinia is a native iPhone and iPad app for accessing your Mac over the local
 network. It uses Apple's High Performance Screen Sharing (HPSS) protocol.
 
-You can work on your Mac directly from the touchscreen or use a keyboard,
-mouse or trackpad.
+**Less interface. More Mac.**
 
-## Vicinia 2.1
+Vicinia is designed to keep the remote desktop in focus, with natural touch
+gestures and controls within easy reach. Use your iPhone or iPad on its own,
+or add a physical keyboard, mouse or trackpad when you prefer.
 
-Vicinia 2.1 adds an adaptive keyboard accessory bar with Mac modifiers,
-symbols, function keys and navigation controls. It builds on the native file
-copy, remote audio, clipboard synchronization and more precise desktop
-interaction of Vicinia 2.0.
+## Vicinia 2.2.1
 
-Vicinia 2.1 is the current source release, identified by tag `v2.1.0`.
-App Store availability is separate.
+Vicinia 2.2.1 can keep your session open during a brief visit to another
+app. It also adds a lighter video mode for slower connections and gives
+you control over when your device sends clipboard content to the Mac.
+
+Vicinia 2.2 introduced a catalog of your Macs in place of the connection form, with
+nearby discovery, optional saved passwords and large desktop previews for
+saved Macs. It also does less work while the Mac's desktop is still. It
+builds on the keyboard accessory bar of Vicinia 2.1 and on
+the native file copy, remote audio, clipboard synchronization and more precise
+desktop interaction of Vicinia 2.0.
+
+Vicinia 2.2.1 is identified by tag `v2.2.1`. App Store availability is separate.
 
 ![Vicinia 2.0 displaying the Mac desktop on iPad](Docs/v2/images/hero-ipad.PNG)
 
 For setup, gestures and step-by-step instructions, see the illustrated
-[Vicinia 2.1 user manual](Docs/v2/USER_MANUAL.md).
+[Vicinia 2.2.1 user manual](Docs/v2/USER_MANUAL.md).
+
+### Designed for iPhone and iPad
+
+- **Direct interaction.** Pinch to zoom without selecting a zoom mode. Show
+  eight dedicated session controls with a two-finger double tap; they hide
+  automatically when you return to your desktop.
+- **No physical keyboard required for everyday controls.** Use the system
+  keyboard and its dedicated Mac accessory bar, with one-shot and locked
+  modifiers for shortcuts, selections and drags. See the [keyboard accessory
+  bar](#keyboard-accessory-bar) and the [known limitations](#known-limitations).
+- **Efficiency by design.** Native hardware video decoding and Metal rendering
+  help avoid unnecessary processing. Vicinia 2.2 also stops redrawing an
+  unchanged desktop when nothing changes locally. Further efficiency work aims
+  to reduce energy use without sacrificing picture quality or responsiveness;
+  battery-life improvements have not yet been measured.
+
+### What's new in 2.2.1
+
+- Choose **Internet** for a saved Mac to request a lighter picture. Vicinia
+  allows more time to recover the first picture when packets arrive late.
+- With your device unlocked, a session can stay open for up to 25 seconds
+  while you switch apps, subject to system limits. After an automatic
+  reconnection, Vicinia can restore your zoom and position.
+- With **Share Clipboard** on, pasting on the remote desktop can send
+  your device's copy, even if you copied it before connecting. The Mac's
+  existing clipboard may not arrive when you connect.
+
+### What's new in 2.2
+
+- A catalog of your Macs: **My Macs** for the Macs you save and **Nearby** for
+  unsaved Macs found on the local network with Bonjour. My Macs is always
+  available; Nearby appears only when there are unsaved discovered Macs.
+- Connections by host name, IPv4 address or IPv6 address, including a port
+  other than 5900.
+- An optional saved password for each saved Mac, kept in this device's
+  Keychain.
+- An automatically captured desktop preview for each saved Mac, kept only on
+  this device.
+- When the system interrupts a session with a saved Mac, Vicinia can reconnect
+  to that Mac on your return, provided the resume intent is still valid. A
+  lost connection is retried for up to a minute.
+- The Mac's identity is saved on first use, without a fingerprint
+  confirmation, and checked on every later connection.
+- More accurate reception reports and rate-control feedback sent to the Mac.
+- Less work while nothing changes: Vicinia stops redrawing while the Mac's
+  desktop is still and resumes at the next change, touch or pointer movement.
+  Incoming video is handled with fewer copies and timer wake-ups. No regression in picture
+  quality or responsiveness was observed in the checks performed.
+
+See [Connections](#connections) below.
 
 ### What's new in 2.1
 
@@ -113,8 +171,7 @@ in the user manual for complete instructions.
 
 Clipboard synchronization supports text, web URLs, rich text, HTML, and images within payload and dimension limits. Rich-text interoperability may vary between applications.
 
-If a clipboard permission or timeout notice refers to **Options**, open
-**Clipboard** in the radial menu for the manual send action.
+With **Share Clipboard** on, new copies made on the Mac during the session transfer automatically. The Mac’s existing clipboard may not arrive when you connect. Your first paste can send something copied on your device before connecting and replace the Mac’s clipboard. Use **Get Mac Clipboard** first if you need the Mac’s copy. A copy made on the device leaves it only when you paste on the remote desktop, with `⌘V` on a physical keyboard (Caps Lock off) or **Paste** on the keyboard accessory bar, or when you use **Send Clipboard to Mac…**.
 
 The observed HPSS clipboard exchange does not provide a confirmed request/reply correlation mechanism. Under certain conditions, a late reply may replace local clipboard content with stale remote data. See [HPSS Protocol Documentation](Docs/HPSS_PROTOCOL.md) for further details.
 
@@ -204,9 +261,133 @@ session-interruption checks remain outstanding.
 - The accessory bar has no Fn or Globe key. It was checked with a Mac running
   macOS 27.2.1; other macOS releases may interpret keys differently.
 
+## Connections
+
+Vicinia 2.2 introduced a catalog in place of the connection form. It lists
+your Macs.
+
+- **My Macs** lists the Macs you have saved, most recently connected first,
+  with large desktop previews in a spacious iPad window. Search filters the
+  selected tab. Add a Mac from the toolbar; edit, rename or remove it from its
+  context menu or with a swipe.
+- **Nearby** appears only while at least one unsaved Mac announces Screen
+  Sharing with Bonjour. A saved Mac appears only in **My Macs**, with a green
+  Bonjour presence indicator while it is seen. This does not guarantee that
+  the Mac is reachable or that a connection will succeed.
+- **Add Mac** accepts a host name, an IPv4 address or an IPv6 address,
+  including a scoped link-local address such as `fe80::1%en0`. Enter a port
+  other than 5900 under **Advanced**, or in the address as `host:5901` or
+  `[2001:db8::1]:5901`.
+- Vicinia asks for the macOS account password when you connect, unless you
+  saved it. A Mac chosen under **Nearby** that is not saved yet can be added to
+  My Macs with **Save to My Macs**; it is saved once its desktop first appears.
+- After its first connection, a saved Mac shows a small picture of its desktop.
+- **Settings** holds the pointer, display, audio and clipboard settings for
+  every Mac. Each saved Mac can keep **Default** or choose its own.
+- **Cancel** stops a connection until the Mac's desktop appears.
+- Only one Mac session runs at a time, across all Vicinia windows.
+
+![Vicinia 2.2 connection catalog on iPad, showing a saved Mac with its desktop preview and green Bonjour indicator](Docs/v2/images/catalog-my-macs.png)
+
+### Saved passwords
+
+**Save Password** is off by default. Turn it on when you connect to a Mac that
+is saved, or that you save with **Save to My Macs**, and Vicinia saves the
+password after the first complete authenticated desktop appears. The next
+connection to that Mac uses it without asking while it remains valid. If the
+Mac rejects it, Vicinia stops using it and asks for the password. Choose
+**Forget Saved Password** in the Mac's context menu to revoke it. Vicinia
+confirms removal only when Keychain deletion succeeds or the item is absent;
+if deletion fails, the password is no longer used and the failure is reported.
+
+Saved passwords are kept in this device's Keychain. They are never
+synchronized to other devices, can be read only while the device is unlocked,
+and need a device passcode: without one, **Save Password** cannot be turned
+on, and removing the passcode removes the saved passwords.
+
+Vicinia has no lock of its own. To require Face ID, Touch ID or your passcode
+to open Vicinia, use the system's **Require Face ID** (or **Require Touch ID**,
+or **Require Passcode**): touch and hold Vicinia's icon on the Home Screen.
+This protects opening the app; Vicinia does not ask for Face ID before using a
+saved password. With Require Face ID off, the remote desktop may remain visible
+when you open the app switcher directly from a session. Vicinia adds no privacy
+cover of its own; with native protection enabled, shielding and authentication
+are controlled by the system.
+
+### Leaving Vicinia and reconnecting
+
+When you switch to another app with the device unlocked, Vicinia keeps the
+session for up to about 25 seconds, if the system allows it. Meanwhile nothing
+is drawn, played or sent to the Mac. If you return in time, the same session
+continues with a fresh picture. After that time, and at once when the device
+locks, the session ends.
+
+When you return to that window after the session has ended, Vicinia reconnects
+to the same saved Mac if the resume intent is still valid, the window is
+active and protected data is available. It uses a valid saved password and
+restores the zoom and position you left when the desktop still has the same
+shape. Without a saved password it asks for one and starts a new session with
+the default view. It does not reconnect after **Close**, **Cancel**,
+authentication failure, an identity mismatch or a cold launch.
+
+With **Require Face ID** on, a kept session continues once the system reports
+the window active, which can be a moment before Face ID finishes; the system's
+own cover is in front until then. If Face ID does not succeed, nothing resumes.
+
+If an established connection to a saved Mac is lost while you use it, Vicinia
+tries again for up to a minute, showing **Reconnecting…** with **Cancel**.
+If it cannot reconnect, choose **Try Again** or **Close**. A saved Mac
+without a saved password asks for it instead.
+
+### Desktop pictures
+
+Each saved Mac shows a small picture of its desktop, taken when its desktop
+first appears if it has none yet, and refreshed when you close the session or
+the scene is about to become inactive. No picture is taken when the session
+ends on its own, goes directly into the background or the device locks. The pictures are kept only on this device, in a folder excluded
+from backups. A picture is deleted with its Mac, and when the Mac's address,
+account or saved identity changes. There is no setting to turn the pictures
+off; use **Require Face ID** to keep them, and the rest of Vicinia, from
+people who can open your device.
+
+### Network and validation
+
+Nearby Macs need Local Network access. They are found only on networks that
+carry Bonjour between this device and the Mac; on other networks, add the Mac
+by its name or address. If you already use a VPN that makes your Mac
+reachable, you can enter the Mac's address as reached through it and set
+**Connection** to **Internet** for that Mac, which asks the Mac for a lighter
+picture. Whether a complete session works depends on the VPN.
+
+Saved Macs are kept in a versioned file. Vicinia 2.1 keeps a file saved by
+this version unchanged and does not save changes to it.
+
+The original catalog, nearby discovery, the Local Network permission and connections
+by host name and IPv6 address were checked on an iPad Pro and an iPhone Air
+with one Mac running macOS 27.2.1. Saved passwords, **Require Face ID**,
+reconnection after leaving Vicinia and desktop pictures were checked on the
+iPad only, as was the final catalog layout.
+
+Short visits to another app were checked on iPad Pro over a local network and a VPN. Energy use was not measured.
+With **Internet** selected, an iPad Pro running iPadOS 27.3 connected to one Mac running macOS 27.3 over WireGuard.
+Connections started over a cellular hotspot. During a longer session over home Wi-Fi with the VPN on, video sometimes took several seconds to recover.
+These checks did not cover iPhone or other VPNs.
+
+A second Mac and a port other than 5900 have not been checked with a real Mac. On iPad, Return on a hardware keyboard does not yet
+connect the selected Mac, and VoiceOver has not been checked in the catalog.
+
+The efficiency changes were compared with the previous build on one iPad Pro:
+processor use and wake-ups fell markedly while the desktop was still, and
+wake-ups fell while it was changing. Graphics processor use, energy use and
+battery life were not measured, and no improvement in them is claimed. The
+Mac may keep sending updates for several seconds after a change, so the
+idle saving applies only once the desktop has settled.
+
 ## Features
 
 - High Performance Screen Sharing in Adaptive mode.
+- A catalog of saved and nearby Macs, with optional saved passwords and
+  desktop pictures.
 - Hardware-accelerated HEVC decoding, including 4:4:4, with Metal rendering.
 - Encrypted connections with host-key verification.
 - Remote mouse and keyboard input, with pointer lock.
@@ -218,28 +399,46 @@ session-interruption checks remain outstanding.
 - Five-second auto-hide, with a two-finger double tap to show the controls.
 
 Vicinia connects directly to your Mac over the local network. It does not
-require Internet port forwarding.
+require Internet port forwarding. It has no account, cloud relay, advertising
+or analytics; see the [application privacy policy](https://danielebufarini.codeberg.page/vicinia/app-privacy.html).
 
 ## Requirements
 
-- iPhone or iPad running iOS or iPadOS 27 or later.
-- A Mac running macOS 27 or later with Screen Sharing enabled.
+- An iPhone running iOS 27 or later, or an iPad running iPadOS 27 or later.
+- A Mac running macOS 27.3 or later with High Performance Screen Sharing
+  supported and Screen Sharing enabled.
+
+No additional processor generation or device model is required. Actual
+compatibility and performance depend on the device's available hardware and
+HPSS capabilities; not every compatible device has been physically tested.
 
 To build the app, you'll need Xcode 27 or later and Swift 6.4 or later.
 
 ## Getting started
 
 Enable Screen Sharing on your Mac, then open Vicinia on your iPhone or iPad.
-Enter your Mac's IP address or hostname and your macOS username and password.
+Choose a saved Mac in **My Macs**, an unsaved Mac under **Nearby**, or tap
+**Add Mac** and enter its name or address, then enter your macOS account name and password. (Vicinia 2.1 and
+earlier use a connection form instead; their own README describes it.)
 
-The first time you connect, Vicinia asks you to verify the Mac's key fingerprint
-before trusting it. The key is saved for future connections.
+The first time Vicinia connects to a Mac at an address, it saves the identity
+the Mac presents, without asking you, but only after the Mac has accepted
+your account and Vicinia has verified the Mac's sign-in proof.
+That first identity is not checked against anything saved before: this is
+trust on first use. If another device intercepted that first connection,
+Vicinia could save the wrong identity, and a local network or a VPN does not
+rule this out. On every later connection to that address, the Mac must present
+the saved identity; if it differs, Vicinia stops before sending your account
+name or password and lets you review the change. Forgetting the saved identity
+is always your explicit choice, and Vicinia does not reconnect afterwards.
+Removing the last saved Mac that uses an identity forgets that identity too,
+as the confirmation says; while another saved Mac uses it, it is kept.
 
 Once connected, double-tap with two fingers to show the [radial session
 controls](#radial-session-controls).
 
-The illustrated [Vicinia 2.1 user manual](Docs/v2/USER_MANUAL.md) covers
-Mac setup, host identity verification, session controls, display modes,
+The illustrated [Vicinia 2.2.1 user manual](Docs/v2/USER_MANUAL.md) covers
+Mac setup, connecting and saved Macs, saved passwords, host identity, session controls, display modes,
 keyboard input and the keyboard accessory bar, audio, clipboard and file
 transfer. The
 [Vicinia 1.1 user manual](Docs/v1/USER_MANUAL.md) remains available for
@@ -289,6 +488,23 @@ instead. The hardware-decoding test is skipped on simulators.
 
 Vicinia is being developed incrementally.
 
+### Available in 2.2.1
+
+- Per-Mac Internet video mode and improved recovery at startup.
+- Brief session continuity and view restoration after reconnection.
+- Paste-driven clipboard sharing from the device to the Mac.
+
+### Available in 2.2
+
+- Catalog of saved and nearby Macs, with Bonjour discovery and connections by
+  host name, IPv4 or IPv6 address and port.
+- Optional saved passwords in the device Keychain and optional native Require
+  Face ID protection for the app.
+- Conditional automatic reconnection to the same saved Mac.
+- Desktop pictures of saved Macs.
+- More accurate reception and rate-control feedback.
+- Lower processor use and fewer wake-ups while the desktop is still.
+
 ### Available in 2.1
 
 - Keyboard accessory bar with one-shot and locked modifiers, symbols,
@@ -310,29 +526,24 @@ Vicinia is being developed incrementally.
 - Native pinch recognition, third-finger handling and more consistent input-mode
   switching.
 
-### Next priorities
-
-- **Connections.** Find nearby Macs with Bonjour, manage saved Macs and add
-  connections manually.
-
 ### Planned features
 
-- **Pointer and gesture interaction:** further refinements to pointer behavior
-  and transitions between touch and external pointing devices.
-- Local desktop previews.
-- Face ID and Keychain integration.
-- Native text entry beyond ASCII and further physical keyboard support.
-- Live Text for the remote desktop.
-- Focus Zones and Workspaces.
-- Customizable radial session controls.
+The next priorities are measuring energy use, improving native text entry
+and physical keyboard support (including key repeat), then refining pointer
+behavior and transitions between touch and external pointing devices.
+
+Further work under consideration includes the following.
+
+- Additional recovery improvements for constrained networks.
+- HDR, then multiple displays, where supported by HPSS.
 - App Intents, widgets and Shortcuts integration.
-- Clipboard Shelf for clipboard history.
-- Improved Apple Pencil support.
-- Session recovery and continuity.
-- Adaptive image quality and improved handling of network jitter.
-- GPU, memory and energy efficiency improvements.
-- HDR and multiple displays, where supported.
-- Accessibility and haptic feedback improvements.
+- Native multitouch and digitizer input, conditional on demonstrated HPSS
+  support.
+
+Energy efficiency remains an ongoing design priority, with further GPU,
+memory and energy improvements guided by measurements. Accessibility,
+haptic feedback, Live Text, Focus Zones and further Apple Pencil improvements
+remain possible future work without a scheduled release.
 
 The roadmap may change as development progresses. No release dates are set
 for these features.

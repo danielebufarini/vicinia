@@ -1,5 +1,6 @@
 // Vicinia — the keyboard accessory: its keys and keysyms, one-shot and locked
-// modifiers around remote actions, arrow repeat, panels and layout.
+// modifiers around remote actions, arrow repeat, panels and layout; and the
+// paste on the desktop, by ⌘V and by the accessory's Paste key.
 // SPDX-License-Identifier: MIT
 import Testing
 import UIKit
@@ -34,21 +35,25 @@ private extension Hand {
 /// A key of a physical keyboard, as UIKit reports it in a press.
 private final class KeySample: UIKey {
     private let code: UIKeyboardHIDUsage
-    init(_ code: UIKeyboardHIDUsage) {
+    private let typed: String
+    private let flags: UIKeyModifierFlags
+    init(_ code: UIKeyboardHIDUsage, characters: String, modifiers: UIKeyModifierFlags) {
         self.code = code
+        typed = characters
+        flags = modifiers
         super.init()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     override var keyCode: UIKeyboardHIDUsage { code }
-    override var characters: String { "" }
-    override var charactersIgnoringModifiers: String { "" }
-    override var modifierFlags: UIKeyModifierFlags { [] }
+    override var characters: String { typed }
+    override var charactersIgnoringModifiers: String { typed }
+    override var modifierFlags: UIKeyModifierFlags { flags }
 }
 
 private final class PressSample: UIPress {
     private let sample: KeySample
-    init(_ code: UIKeyboardHIDUsage) {
-        sample = KeySample(code)
+    init(_ code: UIKeyboardHIDUsage, characters: String = "", modifiers: UIKeyModifierFlags = []) {
+        sample = KeySample(code, characters: characters, modifiers: modifiers)
         super.init()
     }
     override var key: UIKey? { sample }
@@ -1137,5 +1142,241 @@ private extension KeyboardAccessoryView {
             }
         }
         #expect(hand.sent.isEmpty)
+    }
+}
+
+@Suite("Paste on the desktop")
+@MainActor struct DesktopPasteTests {
+    private static let pasteCommand = #selector(UIResponderStandardEditActions.paste(_:))
+    private static func v(_ modifiers: UIKeyModifierFlags = .command) -> Set<UIPress> {
+        [PressSample(.keyboardV, characters: "v", modifiers: modifiers)]
+    }
+
+    /// Pastes the view reported, with the clipboard items handed over (nil: to be read).
+    @MainActor private final class Pastes {
+        var items: [[NSItemProvider]?] = []
+    }
+    /// The controller's part: `allow` lets the Mac's keystroke through.
+    private func receive(_ view: DesktopView, allow: Bool = true) -> Pastes {
+        let pastes = Pastes()
+        view.onPaste = { providers, keys in
+            pastes.items.append(providers)
+            if allow { keys() }
+        }
+        return pastes
+    }
+
+    @Test func commandVIsThePasteCommandOnlyWhileAPasteBringsTheClipboardOver() {
+        let view = Hand(trackpad: true, []).view
+        #expect(view.keyCommands == nil && !view.canPerformAction(Self.pasteCommand, withSender: nil))
+        #expect(!view.pastes(characters: "v", modifiers: .command))
+        view.pasteBringsClipboard = true
+        let commands = view.keyCommands ?? []
+        #expect(commands.count == 1 && commands.first?.input == "v" && commands.first?.modifierFlags == .command)
+        #expect(commands.first?.action == Self.pasteCommand && commands.first?.wantsPriorityOverSystemBehavior == true)
+        #expect(view.canPerformAction(Self.pasteCommand, withSender: nil))
+        #expect(view.pastes(characters: "v", modifiers: .command))
+        // With Caps Lock on the system does not let that paste read the clipboard unasked.
+        #expect(!view.pastes(characters: "V", modifiers: [.command, .alphaShift]))
+        for other: UIKeyModifierFlags in [[], .shift, .control, [.command, .shift], [.command, .alternate], [.command, .control],
+                                          [.command, .alphaShift]] {
+            #expect(!view.pastes(characters: "v", modifiers: other), "\(other.rawValue)")
+        }
+        #expect(!view.pastes(characters: "c", modifiers: .command))
+        view.pasteBringsClipboard = false
+        #expect(view.keyCommands == nil && !view.canPerformAction(Self.pasteCommand, withSender: nil))
+    }
+
+    /// ⌘V on a hardware keyboard: Command reaches the Mac as its key; the V
+    /// is left to UIKit and is never a key of the Mac's, down or up. The
+    /// Paste command then sends V inside the Command already held.
+    @Test func commandVIsLeftToUIKitAndThePasteSendsVInsideTheHeldCommand() {
+        let hand = Hand(trackpad: true, [])
+        let view = hand.view
+        view.pasteBringsClipboard = true
+        let pastes = receive(view)
+        view.pressKey(.keyboardLeftGUI)
+        view.pressesBegan(Self.v(), with: nil)
+        #expect(hand.sent == [.down(command)] && pastes.items.isEmpty)
+        view.paste(nil)                                                    // UIKit performs the key command
+        #expect(pastes.items.count == 1 && pastes.items[0] == nil)         // the clipboard is the receiver's to read
+        #expect(hand.sent == [.down(command)] + stroke(0x76))
+        view.pressesEnded(Self.v(), with: nil)
+        #expect(hand.sent == [.down(command)] + stroke(0x76))
+        view.releaseKey(.keyboardLeftGUI)
+        #expect(hand.sent == [.down(command)] + stroke(0x76) + [.up(command)])
+    }
+
+    /// The same V with another modifier, or while no paste brings the
+    /// clipboard over, is a key like any other.
+    @Test(arguments: [false, true]) func anyOtherVIsAKeyOfTheMacs(_ bringsClipboard: Bool) {
+        let hand = Hand(trackpad: true, [])
+        let view = hand.view
+        view.pasteBringsClipboard = bringsClipboard
+        let pastes = receive(view)
+        let modifiers: UIKeyModifierFlags = bringsClipboard ? [.command, .shift] : .command
+        view.pressKey(.keyboardLeftGUI)
+        view.pressesBegan(Self.v(modifiers), with: nil)
+        view.pressesEnded(Self.v(modifiers), with: nil)
+        view.releaseKey(.keyboardLeftGUI)
+        #expect(hand.sent == [.down(command)] + stroke(0x76) + [.up(command)] && pastes.items.isEmpty)
+    }
+
+    /// ⌘V typed with Caps Lock on is the Mac's own paste: its two keys, and no
+    /// paste here, so this device's clipboard is not read.
+    @Test func commandVWithCapsLockOnIsTheMacsOwnPaste() {
+        let hand = Hand(trackpad: true, [])
+        let view = hand.view
+        view.pasteBringsClipboard = true
+        let pastes = receive(view)
+        let v = Self.v([.command, .alphaShift])
+        view.pressKey(.keyboardLeftGUI)
+        view.pressesBegan(v, with: nil)
+        #expect(hand.sent == [.down(command), .down(0x76)] && pastes.items.isEmpty)   // a key of the Mac's, not left to UIKit
+        view.pressesEnded(v, with: nil)
+        view.releaseKey(.keyboardLeftGUI)
+        #expect(hand.sent == [.down(command)] + stroke(0x76) + [.up(command)] && pastes.items.isEmpty)
+    }
+
+    /// A paste the controller does not let through sends the Mac nothing.
+    @Test func aPasteThatIsNotLetThroughSendsNoKey() {
+        let hand = Hand(trackpad: true, [])
+        hand.view.pasteBringsClipboard = true
+        let pastes = receive(hand.view, allow: false)
+        hand.view.paste(nil)
+        #expect(pastes.items.count == 1 && hand.sent.isEmpty)
+        hand.view.pasteBringsClipboard = false
+        hand.view.paste(nil)                                               // not offered: not even reported
+        #expect(pastes.items.count == 1)
+    }
+
+    /// The V left to UIKit is forgotten when input is cancelled, and its
+    /// own cancellation ends nothing that is held on the Mac.
+    @Test func theCancellationOfTheVLeftToUIKitKeepsWhatIsHeldOnTheMac() {
+        let hand = Hand(trackpad: true, [])
+        let view = hand.view
+        view.pasteBringsClipboard = true
+        view.pressKey(.keyboardLeftGUI)
+        view.pressesBegan(Self.v(), with: nil)
+        view.pressesCancelled(Self.v(), with: nil)
+        #expect(hand.sent == [.down(command)])                             // Command stays held: no release barrier
+        view.pressesBegan(Self.v(), with: nil)
+        view.cancelInput()
+        #expect(hand.sent == [.down(command), .release])
+        view.pasteBringsClipboard = false
+        view.pressesEnded(Self.v(), with: nil)                             // a late release of a forgotten key
+        #expect(hand.sent == [.down(command), .release])
+    }
+
+    /// A copy or cut shortcut on its way to the Mac is reported before its key.
+    @Test func aCopyOrCutShortcutIsReportedBeforeItReachesTheMac() throws {
+        let hand = Hand(trackpad: true, [])
+        let view = hand.view
+        var reported: [Int] = []
+        view.onCopyShortcut = { reported.append(hand.inputs.count) }
+        view.insertText("cx")                                              // typed without Command: not a shortcut
+        #expect(reported.isEmpty)
+        let before = hand.inputs.count
+        view.pressKey(.keyboardLeftGUI)
+        view.pressesBegan([PressSample(.keyboardC, characters: "c", modifiers: .command)], with: nil)
+        view.pressesEnded([PressSample(.keyboardC, characters: "c", modifiers: .command)], with: nil)
+        view.pressesBegan([PressSample(.keyboardX, characters: "x", modifiers: .command)], with: nil)
+        view.pressesEnded([PressSample(.keyboardX, characters: "x", modifiers: .command)], with: nil)
+        view.releaseKey(.keyboardLeftGUI)
+        #expect(reported == [before + 1, before + 3])                      // each before its own key-down, once
+        let accessory = try keyboard(hand)
+        accessory.tap(.command)                                            // the accessory's Command counts too
+        view.insertText("c")
+        #expect(reported.count == 3)
+    }
+
+    /// The Paste key is the system's paste control: it hands the clipboard's
+    /// items over, and the Mac gets the whole chord, Command around V.
+    @Test func thePasteKeyHandsOverTheClipboardItemsAndSendsTheWholeChord() throws {
+        let hand = Hand(trackpad: true, [])
+        hand.view.pasteBringsClipboard = true
+        let accessory = try keyboard(hand)
+        resize(accessory, to: 1032)
+        let pastes = receive(hand.view)
+        let control = try #require(accessory.pasteControl)
+        let target = try #require(control.target)
+        #expect(!(target is UIView))                                       // no view becomes a drop target for it
+        #expect(target.pasteConfiguration?.acceptableTypeIdentifiers == ClipboardFormats.pasteTypes.map(\.identifier))
+        let provider = NSItemProvider()
+        target.paste?(itemProviders: [provider])
+        #expect(pastes.items.count == 1 && pastes.items[0]?.first === provider)
+        #expect(hand.sent == [.down(command)] + stroke(0x76) + [.up(command)])
+        #expect(hand.view.pasteConfiguration == nil && accessory.pasteConfiguration == nil)
+    }
+
+    /// The paste control is usable only while its target says it can paste.
+    /// The key always can: with nothing on this device's clipboard, or
+    /// nothing that can be shared, it is still the Mac's own paste.
+    @Test func thePasteKeyCanPasteWhateverTheClipboardHolds() throws {
+        let hand = Hand(trackpad: true, [])
+        hand.view.pasteBringsClipboard = true
+        let accessory = try keyboard(hand)
+        resize(accessory, to: 1032)
+        let pastes = receive(hand.view)
+        let target = try #require(accessory.pasteControl?.target)
+        let text = NSItemProvider(object: "text" as NSString)
+        let unsupported = NSItemProvider()
+        unsupported.registerDataRepresentation(forTypeIdentifier: "com.adobe.pdf", visibility: .all) { completion in
+            completion(Data("%PDF-1.7".utf8), nil)
+            return nil
+        }
+        for providers in [[], [text], [unsupported]] {
+            #expect(target.canPaste?(providers) == true, "\(providers.count)")
+        }
+        target.paste?(itemProviders: [])
+        #expect(pastes.items.count == 1 && pastes.items[0]?.isEmpty == true)   // handed over, though empty: nothing is left to read
+        #expect(hand.sent == [.down(command)] + stroke(0x76) + [.up(command)])
+    }
+
+    @Test func thePasteKeyIsShownOnlyWhileAPasteBringsTheClipboardOver() throws {
+        let hand = Hand(trackpad: true, [])
+        let accessory = try keyboard(hand)
+        resize(accessory, to: 1032)
+        #expect(!accessory.showsPaste && accessory.pasteControl == nil)
+        #expect(!accessory.layout.slots.contains { $0.key == .paste })
+        hand.view.pasteBringsClipboard = true
+        let control = try #require(accessory.pasteControl)
+        let slot = try #require(accessory.layout.slots.first { $0.key == .paste })
+        #expect(accessory.showsPaste && !control.isHidden && control.superview === accessory)
+        #expect(control.frame == slot.frame.insetBy(dx: 2, dy: 2))
+        #expect(accessory.button(for: .paste) == nil)                      // never an ordinary key
+        hand.view.pasteBringsClipboard = false
+        #expect(control.isHidden && !accessory.layout.slots.contains { $0.key == .paste })
+        // An accessory made while a paste brings the clipboard over shows it from the start.
+        let later = Hand(trackpad: true, [])
+        later.view.pasteBringsClipboard = true
+        #expect(try keyboard(later).showsPaste)
+    }
+
+    /// With the Paste key the primary row is still one row, the key next to
+    /// Hide Keyboard and every key within the width; the full row keeps its
+    /// key width, so it needs one key more of room.
+    @Test func thePasteKeySharesThePrimaryRow() {
+        let compact = [AccessoryKey.escape, .tab] + AccessoryKey.modifiers + [.navigationPanel, .symbolsPanel, .functionsPanel, .paste, .hide]
+        for width: CGFloat in [200, 320, 375, 390, 420, 600, 912] {
+            for panel in [nil, AccessoryPanel.symbols, .functions, .navigation] {
+                let layout = AccessoryLayout(width: width, idiom: .phone, panel: panel, paste: true)
+                let row = layout.slots.suffix(compact.count)
+                #expect(row.map(\.key) == compact && Set(row.map(\.frame.minY)).count == 1, "\(width) pt")
+                #expect(row.allSatisfy { abs($0.frame.width - (width - 8) / 11) < 0.001 }, "\(width) pt")
+                #expect(layout.slots.allSatisfy { $0.frame.minX >= 4 - 0.001 && $0.frame.maxX <= width - 4 + 0.001 }, "\(width) pt")
+                #expect(layout.height == AccessoryLayout(width: width, idiom: .phone, panel: panel).height, "\(width) pt")
+            }
+        }
+        let widest = AccessoryLayout.fullMinimumWidth + AccessoryLayout.fullKeyWidth
+        #expect(AccessoryLayout.presentation(width: widest, idiom: .pad, paste: true) == .full)
+        #expect(AccessoryLayout.presentation(width: widest - 1, idiom: .pad, paste: true) == .compact)
+        #expect(AccessoryLayout.presentation(width: widest - 1, idiom: .pad) == .full)
+        for width in [widest, 744, 1032] {
+            let full = AccessoryLayout(width: width, idiom: .pad, panel: nil, paste: true)
+            #expect(full.slots.count == 14 && full.height == 52 && Set(full.slots.map(\.frame.minY)).count == 1, "\(width) pt")
+            #expect(full.slots.suffix(2).map(\.key) == [.paste, .hide], "\(width) pt")
+            #expect(full.slots.allSatisfy { $0.frame.width >= AccessoryLayout.fullKeyWidth - 0.001 && $0.frame.maxX <= width - 4 + 0.001 }, "\(width) pt")
+        }
     }
 }

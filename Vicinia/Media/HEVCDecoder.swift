@@ -102,6 +102,33 @@ final class HEVCDecoder {
         VTDecompressionSessionInvalidate(session)
     }
 
+    /// The data of one sample, `length` bytes: each NAL unit after its 4-byte
+    /// big-endian length, written straight into the block's memory.
+    static func sampleData(_ nals: [Data], length: Int) -> (block: CMBlockBuffer?, status: OSStatus) {
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: length,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+            dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
+            let block else { return (nil, kCMBlockBufferBadCustomBlockSourceErr) }
+        var status = noErr, offset = 0
+        for nal in nals where status == noErr {
+            var prefix = UInt32(nal.count).bigEndian
+            status = CMBlockBufferReplaceDataBytes(with: &prefix, blockBuffer: block,
+                                                   offsetIntoDestination: offset, dataLength: 4)
+            if status == noErr {
+                status = nal.withUnsafeBytes { bytes in
+                    bytes.baseAddress.map {
+                        CMBlockBufferReplaceDataBytes(with: $0, blockBuffer: block,
+                                                      offsetIntoDestination: offset + 4, dataLength: bytes.count)
+                    } ?? noErr
+                }
+            }
+            offset += 4 + nal.count
+        }
+        return (block, status)
+    }
+
     /// Submits the VCL NAL units of one complete AU as one length-prefixed sample.
     /// `now` (the submission time) is read only by instrumented builds.
     func decode(_ au: AccessUnit, vclNALs: [Data], now: @autoclosure () -> UInt64) {
@@ -113,24 +140,8 @@ final class HEVCDecoder {
         #endif
         let total = vclNALs.reduce(0) { $0 + 4 + $1.count }
         guard total > 0 else { return }
-        var bytes = [UInt8]()
-        bytes.reserveCapacity(total)
-        for nal in vclNALs {
-            let n = UInt32(nal.count)
-            bytes += [UInt8(n >> 24), UInt8((n >> 16) & 0xFF), UInt8((n >> 8) & 0xFF), UInt8(n & 0xFF)]
-            bytes += nal
-        }
-        var block: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: total,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
-            dataLength: total, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
-            let block else { return report(au, kCMBlockBufferBadCustomBlockSourceErr) }
-        let copied = bytes.withUnsafeBytes {
-            CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
-                                          offsetIntoDestination: 0, dataLength: total)
-        }
-        guard copied == noErr else { return report(au, copied) }
+        let (block, filled) = Self.sampleData(vclNALs, length: total)
+        guard filled == noErr, let block else { return report(au, filled) }
         var sample: CMSampleBuffer?
         var size = total
         let made = CMSampleBufferCreateReady(

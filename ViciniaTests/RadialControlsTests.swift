@@ -952,11 +952,11 @@ struct RadialControlsLiveViewTests {
             safeAreaInsets: insets
         )
         let timers = ManualSchedule(), controller = SessionController(toolbar: makeRadialToolbar(timers))
-        var closed = 0
+        var closed = 0, endedBeforeDismissal: [Bool] = []
         let host = SessionHostingController(rootView: SessionView(
             source: SessionSource(id: "radial-live", clipURL: nil),
             controller: controller,
-            onClose: { closed += 1 }
+            onClose: { closed += 1; endedBeforeDismissal.append(controller.toolbar.stage == .ended) }
         ))
         window.rootViewController = host
         window.isHidden = false
@@ -1028,11 +1028,6 @@ struct RadialControlsLiveViewTests {
         retina.performWithSender(nil, target: nil)
         #expect(controller.profile == .retina)
 
-        // Close executes onClose (distinct from central X dismissal).
-        closeButton.sendActions(for: .touchDown)
-        closeButton.sendActions(for: .touchUpInside)
-        #expect(closed == 1 && controller.toolbar.isVisible)
-
         // Keyboard opens the software keyboard and immediately dismisses radial controls
         // without dismissing the newly opened software keyboard.
         keyboardButton.sendActions(for: .touchDown)
@@ -1089,7 +1084,7 @@ struct RadialControlsLiveViewTests {
         try #require(await settleWindow(window) {
             !controller.toolbar.isVisible && findViews(RadialMenuContainerView.self, in: host.view).isEmpty
         })
-        #expect(remoteInputs.isEmpty && closed == 1)
+        #expect(remoteInputs.isEmpty && closed == 0)
 
         edgeTap.send(to: desktop, "toolbarToggled:")
         try #require(await settleWindow(window) {
@@ -1105,7 +1100,7 @@ struct RadialControlsLiveViewTests {
         try #require(await settleWindow(window) {
             !controller.toolbar.isVisible && findViews(SessionDismissButton.self, in: host.view).isEmpty
         })
-        #expect(remoteInputs.isEmpty && closed == 1)
+        #expect(remoteInputs.isEmpty && closed == 0)
         #expect(window.hitTest(dismissCenter, with: nil) === desktop)
 
         // Remote desktop gestures work normally once dismissed.
@@ -1118,6 +1113,18 @@ struct RadialControlsLiveViewTests {
             return nil
         }
         #expect(clickMasks == [1, 4])
+
+        // Close, last because it ends the session: it stops the session before
+        // asking for the dismissal (distinct from the central X dismissal).
+        edgeTap.send(to: desktop, "toolbarToggled:")
+        var finalClose: SessionActionButton?
+        try #require(await settleWindow(window) {
+            finalClose = findViews(SessionActionButton.self, in: host.view).first { $0.configuration?.title == "Close" }
+            return finalClose != nil
+        })
+        finalClose?.sendActions(for: .touchDown)
+        finalClose?.sendActions(for: .touchUpInside)
+        #expect(closed == 1 && endedBeforeDismissal == [true] && controller.toolbar.isVisible)
     }
 
     @Test(arguments: [
@@ -1598,7 +1605,9 @@ struct RadialAudioCoexistenceTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: "vicinia-radial-audio-\(UUID().uuidString)")
         let store = ProfileStore(directory: directory, legacyDefaults: nil)
         let binding = store.binding(host: Self.pinHost, username: "tester")
-        let other = store.binding(host: "other.invalid", username: "tester")
+        let otherID = try store.create(endpoint: ConnectionEndpoint(host: "other.invalid", port: ConnectionEndpoint.defaultPort),
+                                       username: "tester").get()
+        let other = try #require(store.binding(for: otherID))
         other.save(ProfilePreferences(audio: AudioPreference(enabled: true)))
 
         let hostServer = try FakeHost(behavior: .valid)
@@ -1627,16 +1636,17 @@ struct RadialAudioCoexistenceTests {
             frame: CGRect(x: 0, y: 0, width: 912, height: 420),
             safeAreaInsets: insets
         )
-        var closes = 0
+        var closes = 0, stoppedBeforeDismissal: [Bool] = []
         let liveSource = SessionSource(
             id: "radial-live-audio",
             clipURL: nil,
-            live: LiveRequest(host: Self.pinHost, username: "tester", password: SecretBytes("correct horse"), profile: binding)
+            live: LiveRequest(endpoint: ConnectionEndpoint(host: Self.pinHost, port: ConnectionEndpoint.defaultPort), username: "tester",
+                              password: SecretBytes("correct horse"), profile: binding)
         )
         let viewHost = SessionHostingController(rootView: SessionView(
             source: liveSource,
             controller: controller,
-            onClose: { closes += 1 }
+            onClose: { closes += 1; stoppedBeforeDismissal.append(controller.session == nil) }
         ))
         window.rootViewController = viewHost
         window.isHidden = false
@@ -1653,9 +1663,7 @@ struct RadialAudioCoexistenceTests {
 
         // Lay out the hosting window so `DesktopSurface` attaches, reports geometry, and starts live auth
         // (allow >3s in case the simulator scene starts in portrait and `startLive` waits out its 3s landscape grace).
-        try #require(await settle(window, timeout: .seconds(8)) { controller.trustPrompt != nil })
-        controller.resolveTrust(true)
-        try #require(await settle(window, timeout: .seconds(4)) { controller.phase == .awaitingRandomAccess })
+        try #require(await settle(window, timeout: .seconds(12)) { controller.phase == .awaitingRandomAccess })
 
         // Establish the first presented desktop.
         let session = try #require(controller.session)
@@ -1706,7 +1714,7 @@ struct RadialAudioCoexistenceTests {
         try #require(await settleWindow(window) { clipboard.isAuthorized && files.macAccepts == true })
         let clipboardItems = try #require(clipboardButton.menu?.children as? [UIAction])
         let filesItems = try #require(filesButton.menu?.children as? [UIAction])
-        #expect(clipboardItems.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Sync Automatically"])
+        #expect(clipboardItems.map(\.title) == ["Send Clipboard to Mac…", "Get Mac Clipboard", "Share Clipboard"])
         #expect(filesItems.map(\.title) == ["Send Files to Mac Desktop…", "Transfers"])
         #expect((clipboardItems + filesItems).allSatisfy { !$0.attributes.contains(.disabled) })
         clipboardItems[0].performWithSender(nil, target: nil)
@@ -1896,14 +1904,10 @@ struct RadialAudioCoexistenceTests {
         try #require(await settleWindow(window) { !controller.toolbar.isVisible && findViews(RadialMenuContainerView.self, in: viewHost.view).isEmpty })
         #expect(lifetime.authorization == originalAuth && audio.snapshot.running && audio.snapshot.accepting)
 
-        // 6. Radial Close invokes onClose cleanly (distinct from central X dismiss).
+        // 6. Revoked clipboard and file access disable their send items in place.
         tap.send(to: desktop, "toolbarToggled:")
         try #require(await settleWindow(window) { findViews(SessionActionButton.self, in: viewHost.view).count == 3 })
-        let reopenedClose = try #require(findViews(SessionActionButton.self, in: viewHost.view).first { $0.configuration?.title == "Close" })
-        reopenedClose.sendActions(for: .touchDown)
-        reopenedClose.sendActions(for: .touchUpInside)
-        #expect(closes == 1)
-
+        #expect(closes == 0)
         let finalContainer = try #require(findViews(RadialMenuContainerView.self, in: viewHost.view).first)
         let slots = finalContainer.commandButtons.mapValues(\.frame)
         clipboard.revoke(.background)
@@ -1919,8 +1923,197 @@ struct RadialAudioCoexistenceTests {
         #expect((finalFiles.menu?.children[1] as? UIAction)?.attributes.contains(.disabled) == false)
         #expect(finalContainer.commandButtons.mapValues(\.frame) == slots)
 
+        // 7. Radial Close, last because it ends the session: the session stops
+        //    before the dismissal is requested (distinct from central X dismiss).
+        let reopenedClose = try #require(findViews(SessionActionButton.self, in: viewHost.view).first { $0.configuration?.title == "Close" })
+        reopenedClose.sendActions(for: .touchDown)
+        reopenedClose.sendActions(for: .touchUpInside)
+        #expect(closes == 1 && stoppedBeforeDismissal == [true])
+
         await store.flush()
         await session.disconnect()
         await channel.close()
+    }
+}
+
+/// Close from the session's own controls: the session stops, and its
+/// connection attempt is revoked, before the dismissal is requested. A late,
+/// valid sign-in result then neither saves the Mac's identity nor continues
+/// the session; a sign-in accepted before the Close keeps what it saved.
+@Suite("Close during and after sign-in", .serialized)
+@MainActor
+struct SessionCloseTests {
+    /// What the dismissal request found when it was made.
+    private struct Dismissal: Equatable {
+        /// The controller had stopped: it let go of its session (only its stop
+        /// does) and holds no live claim.
+        let stopped: Bool
+        /// The session's connection attempt was already revoked.
+        let revoked: Bool
+    }
+
+    @MainActor private final class Rig {
+        let window: SafeAreaTestWindow, controller: SessionController, viewHost: SessionHostingController
+        let mac: FakeHost, slot: LiveSessionSlot, evidence: EvidenceLog
+        let proof: SendGate, sends: Recorder<Int>, trustID: String, defaults: TestDefaults
+        /// The session the dismissal checks (the controller lets go of it when it stops).
+        var session: HPSSSession?
+        var dismissals: [Dismissal] = []
+
+        init(window: SafeAreaTestWindow, controller: SessionController, viewHost: SessionHostingController, mac: FakeHost,
+             slot: LiveSessionSlot, evidence: EvidenceLog, proof: SendGate, sends: Recorder<Int>, trustID: String, defaults: TestDefaults) {
+            self.window = window; self.controller = controller; self.viewHost = viewHost; self.mac = mac; self.slot = slot
+            self.evidence = evidence; self.proof = proof; self.sends = sends; self.trustID = trustID; self.defaults = defaults
+        }
+
+        var radialClose: SessionActionButton? { findViews(RadialMenuContainerView.self, in: viewHost.view).first?.closeButton }
+
+        func dispose() {
+            proof.open()
+            window.isHidden = true
+            window.rootViewController = nil
+            controller.stop()
+            mac.stop()
+            defaults.remove()
+            try? HostKeyPinStore.forget(host: trustID)
+        }
+    }
+
+    /// The session view of a live request, hosted in a window as the app
+    /// presents it; the control channel is injected so that the SRP proof
+    /// (the fourth control send) can be held, and the configured endpoint
+    /// names a test-only identity.
+    private func present(_ behavior: FakeHost.Behavior = .valid, holdProof: Bool, savedIdentity: Bool = false) async throws -> Rig {
+        let mac = try FakeHost(behavior: behavior)
+        let peer = FakeControlPeer()
+        mac.afterAuthentication = { channel, key in await peer.serve(channel, wrapKey: key) }
+        let port = try await mac.start()
+        let trustID = "close-test-\(UUID().uuidString).invalid"
+        if savedIdentity { try HostKeyPinStore.pin(host: trustID, fingerprint: mac.fingerprint) }
+        let channel = ControlChannel(host: "127.0.0.1", port: port)
+        let proof = SendGate(), sends = Recorder<Int>()
+        if holdProof { proof.close() }
+        await channel.gateSends {
+            sends.add(1)
+            if sends.all.count == 4 { await proof.pass() }
+        }
+        let defaults = TestDefaults(), slot = LiveSessionSlot(), evidence = EvidenceLog(), audioSession = FakeAudioSession()
+        let controller = SessionController(
+            channel: channel, evidence: evidence, toolbar: makeRadialToolbar(ManualSchedule(), defaults: defaults.defaults),
+            makeAudio: { AudioPipeline(enabled: $0, session: audioSession, output: .offline) },
+            pasteboard: FakePasteboard(), slot: slot)  // parallel suites: not the app's single-session owner
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = SafeAreaTestWindow(windowScene: scene, frame: CGRect(x: 0, y: 0, width: 912, height: 420), safeAreaInsets: .zero)
+        var rig: Rig?
+        let source = SessionSource(id: "close-\(UUID().uuidString)", clipURL: nil,
+                                   live: LiveRequest(endpoint: ConnectionEndpoint(host: trustID, port: ConnectionEndpoint.defaultPort),
+                                                     username: "tester", password: SecretBytes("correct horse")))
+        let viewHost = SessionHostingController(rootView: SessionView(source: source, controller: controller, onClose: {
+            guard let rig else { return }
+            rig.dismissals.append(Dismissal(stopped: !rig.slot.isLive && rig.controller.session == nil,
+                                            revoked: rig.session?.trustGate.isRevoked == true))
+        }))
+        let made = Rig(window: window, controller: controller, viewHost: viewHost, mac: mac, slot: slot, evidence: evidence,
+                       proof: proof, sends: sends, trustID: trustID, defaults: defaults)
+        rig = made
+        window.rootViewController = viewHost
+        window.isHidden = false
+        return made
+    }
+
+    /// The window is laid out so the session surface attaches and the live
+    /// request starts (allowing for the landscape grace at start).
+    private func settle(_ window: UIWindow, timeout: Duration = .seconds(12), until condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        repeat {
+            window.layoutIfNeeded()
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < deadline
+        return condition()
+    }
+
+    /// Waits for `condition` without giving up the main actor (bounded): work
+    /// queued for it, such as the disconnect the controller starts when it
+    /// stops, cannot run meanwhile. The order this enforces does not depend on
+    /// how long anything takes.
+    private static func holdingMainActor(_ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(10)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            usleep(1_000)
+        }
+        return true
+    }
+
+    private static func tap(_ button: UIControl) {
+        button.sendActions(for: .touchDown)
+        button.sendActions(for: .touchUpInside)
+    }
+
+    /// Close while the SRP proof is still unanswered, first use and saved
+    /// identity alike. The Mac then accepts the sign-in (valid proof, M2), but
+    /// only after the Close: nothing is saved, the saved identity is kept, and
+    /// ClientInit is never sent.
+    @Test(arguments: [false, true])
+    func closeDuringSignInLetsALateValidResultChangeNothing(_ savedIdentity: Bool) async throws {
+        let rig = try await present(holdProof: true, savedIdentity: savedIdentity)
+        defer { rig.dispose() }
+        try #require(await settle(rig.window) { rig.proof.waiting == 1 && rig.radialClose != nil })
+        let session = try #require(rig.controller.session)
+        rig.session = session
+        Self.tap(try #require(rig.radialClose))
+        #expect(rig.dismissals == [Dismissal(stopped: true, revoked: true)])
+        // The proof goes out and the Mac answers it. The main actor is kept
+        // until the session has decided on that late result, so the
+        // controller's disconnect cannot reach the session first.
+        rig.proof.open()
+        #expect(Self.holdingMainActor { rig.evidence.value("auth.outcome") != nil })
+        #expect(rig.mac.proofs.all == [true] && rig.evidence.value("auth.m2Verified") == "true")
+        #expect(rig.evidence.value("auth.outcome") == (savedIdentity
+            ? "M2 verified; discarded: session closed during authentication" : "M2 verified; identity not saved"))
+        await session.awaitTeardown()
+        #expect(try HostKeyPinStore.pinned(host: rig.trustID) == (savedIdentity ? rig.mac.fingerprint : nil))
+        #expect(rig.sends.all.count == 4)                                         // no ClientInit
+        #expect(rig.evidence.value("session.phase.encryptedControl") == nil)
+        #expect(rig.controller.issue == nil)
+    }
+
+    /// A sign-in accepted before the Close keeps the identity it saved. Close
+    /// again, and the view's disappearance, change nothing more.
+    @Test func closeAfterSignInKeepsTheSavedIdentityAndRepeatsHarmlessly() async throws {
+        let rig = try await present(holdProof: false)
+        defer { rig.dispose() }
+        try #require(await settle(rig.window) { rig.controller.phase == .awaitingRandomAccess && rig.radialClose != nil })
+        #expect(try HostKeyPinStore.pinned(host: rig.trustID) == rig.mac.fingerprint)
+        let session = try #require(rig.controller.session)
+        rig.session = session
+        let close = try #require(rig.radialClose)
+        Self.tap(close)
+        Self.tap(close)
+        #expect(rig.dismissals == [Dismissal(stopped: true, revoked: true), Dismissal(stopped: true, revoked: true)])
+        await session.awaitTeardown()
+        try #require(await settle(rig.window, timeout: .seconds(3)) { !rig.slot.isLive && !rig.slot.isTearingDown })
+        rig.window.isHidden = true
+        rig.window.rootViewController = nil                                      // disappearance: the fallback stop
+        #expect(try HostKeyPinStore.pinned(host: rig.trustID) == rig.mac.fingerprint)
+        #expect(rig.controller.issue == nil && rig.mac.proofs.all == [true] && !rig.slot.isLive)
+    }
+
+    /// The panel shown after a session ended closes through the same stop,
+    /// before its dismissal. Its SwiftUI button has no accessibility element
+    /// in process (none exists without an assistive technology running), so
+    /// its action, the view's `close`, is invoked as the button invokes it.
+    @Test func theEndedSessionPanelClosesThroughTheSameStop() async throws {
+        let rig = try await present(.wrongPassword, holdProof: false)
+        defer { rig.dispose() }
+        try #require(await settle(rig.window) { rig.controller.phase == .failed && rig.controller.terminalTitle != nil })
+        let session = try #require(rig.controller.session)                       // kept until the person closes
+        rig.session = session
+        rig.viewHost.rootView.close()
+        #expect(rig.dismissals == [Dismissal(stopped: true, revoked: true)])
+        rig.viewHost.rootView.close()                                             // again: one stop, one more dismissal request
+        #expect(rig.dismissals.count == 2 && rig.controller.session == nil)
+        #expect(try HostKeyPinStore.pinned(host: rig.trustID) == nil)
     }
 }

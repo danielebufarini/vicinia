@@ -10,6 +10,11 @@ enum SRTPError: Error, Equatable, CustomStringConvertible {
     case replay
     case other(UInt32)
 
+    /// Raised by this wrapper, in libsrtp's own terms: a packet whose length
+    /// cannot be stated to libsrtp, and a result length it cannot have meant.
+    static let inputLength = SRTPError.other(srtp_err_status_bad_param.rawValue)
+    static let outputLength = SRTPError.other(srtp_err_status_fail.rawValue)
+
     var description: String {
         switch self {
         case .setup(let s): "SRTP setup failed (\(s))"
@@ -57,20 +62,63 @@ final class SRTPSession {
         }
     }
 
-    func unprotectRTP(_ packet: Data) throws -> Data { try transform(packet, extra: 0) { srtp_unprotect(ctx, $0, $1) } }
-    func unprotectRTCP(_ packet: Data) throws -> Data { try transform(packet, extra: 0) { srtp_unprotect_rtcp(ctx, $0, $1) } }
-    func protectRTP(_ packet: [UInt8]) throws -> Data { try transform(Data(packet), extra: Int(SRTP_MAX_TRAILER_LEN)) { srtp_protect(ctx, $0, $1) } }
-    func protectRTCP(_ packet: [UInt8]) throws -> Data {
-        try transform(Data(packet), extra: Int(SRTP_MAX_TRAILER_LEN) + 4) { srtp_protect_rtcp(ctx, $0, $1) }
+    /// nil for success, otherwise libsrtp's status as an error.
+    private static func failure(_ st: srtp_err_status_t) -> SRTPError? {
+        st == srtp_err_status_ok ? nil : map(st)
     }
 
-    private func transform(_ packet: Data, extra: Int,
-                           _ op: (UnsafeMutableRawPointer, UnsafeMutablePointer<Int32>) -> srtp_err_status_t) throws -> Data {
-        var buffer = [UInt8](repeating: 0, count: packet.count + extra)
-        buffer.replaceSubrange(0 ..< packet.count, with: packet)
-        var length = Int32(packet.count)
-        let st = buffer.withUnsafeMutableBytes { op($0.baseAddress!, &length) }
-        guard st == srtp_err_status_ok else { throw Self.map(st) }
-        return Data(buffer.prefix(Int(length)))
+    /// The writable room libsrtp requires behind a packet it protects: its
+    /// `SRTP_MAX_TRAILER_LEN` for RTP and its `SRTP_MAX_SRTCP_TRAILER_LEN` for
+    /// RTCP. Swift cannot import the second, a macro of three terms, so it is
+    /// written as libsrtp defines it: the SRTCP index, then that same trailer.
+    private static let rtpRoom = Int(SRTP_MAX_TRAILER_LEN)
+    private static let rtcpRoom = Int(SRTP_SRCTP_INDEX_LEN) + Int(SRTP_MAX_TRAILER_LEN)
+
+    func unprotectRTP(_ packet: Data) throws -> Data {
+        try packet.withUnsafeBytes { bytes in
+            try Self.transform(bytes, room: 0) { Self.failure(srtp_unprotect(ctx, $0, &$1)) }
+        }
+    }
+    func unprotectRTCP(_ packet: Data) throws -> Data {
+        try packet.withUnsafeBytes { bytes in
+            try Self.transform(bytes, room: 0) { Self.failure(srtp_unprotect_rtcp(ctx, $0, &$1)) }
+        }
+    }
+    func protectRTP(_ packet: [UInt8]) throws -> Data {
+        try packet.withUnsafeBytes { bytes in
+            try Self.transform(bytes, room: Self.rtpRoom) { Self.failure(srtp_protect(ctx, $0, &$1)) }
+        }
+    }
+    func protectRTCP(_ packet: [UInt8]) throws -> Data {
+        try packet.withUnsafeBytes { bytes in
+            try Self.transform(bytes, room: Self.rtcpRoom) { Self.failure(srtp_protect_rtcp(ctx, $0, &$1)) }
+        }
+    }
+
+    /// Runs one libsrtp operation on a copy of `packet` and returns the result.
+    /// libsrtp works in place and requires of its buffer a 32-bit boundary,
+    /// `room` writable bytes behind the packet, and lengths it can state in an
+    /// `Int32`: the copy goes into a buffer allocated to exactly that, and the
+    /// result takes the buffer over without another copy. The caller's bytes
+    /// are only read, and a rejected packet yields nothing of what the
+    /// operation wrote. `op` is given the buffer and the packet's length,
+    /// leaves the result's length there and returns nil, or returns its error.
+    /// Internal for tests.
+    static func transform(_ packet: UnsafeRawBufferPointer, room: Int,
+                          _ op: (UnsafeMutableRawPointer, inout Int32) -> SRTPError?) throws -> Data {
+        guard let source = packet.baseAddress, let count = Int32(exactly: packet.count), count > 0,
+              let room = Int32(exactly: room), room >= 0, room <= Int32.max - count else { throw SRTPError.inputLength }
+        let capacity = count + room
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Int(capacity), alignment: MemoryLayout<UInt32>.alignment)
+        buffer.copyMemory(from: source, byteCount: Int(count))
+        // Zeroed, so that no result can carry bytes nobody wrote.
+        (buffer + Int(count)).initializeMemory(as: UInt8.self, repeating: 0, count: Int(room))
+        var length = count
+        let failure = op(buffer, &length) ?? (length > 0 && length <= capacity ? nil : SRTPError.outputLength)
+        if let failure {
+            buffer.deallocate()
+            throw failure
+        }
+        return Data(bytesNoCopy: buffer, count: Int(length), deallocator: .custom { bytes, _ in bytes.deallocate() })
     }
 }

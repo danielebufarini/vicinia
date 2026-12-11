@@ -1,6 +1,7 @@
 // Vicinia — the keyboard accessory above the software keyboard: Escape, Tab,
 // the four modifiers, arrows, symbols and function keys, in a full layout when
-// the keyboard is wide enough and a compact one otherwise.
+// the keyboard is wide enough and a compact one otherwise; and the Paste key,
+// while a paste brings this device's clipboard to the Mac.
 // SPDX-License-Identifier: MIT
 import UIKit
 
@@ -49,7 +50,7 @@ enum AccessoryPanel: Equatable { case symbols, functions, navigation }
 enum AccessoryPresentation: Equatable { case full, compact }
 
 struct AccessoryKey: Hashable {
-    enum Action: Hashable { case key(UInt32), arrow(UInt32), modifier(VirtualModifier), panel(AccessoryPanel), hide }
+    enum Action: Hashable { case key(UInt32), arrow(UInt32), modifier(VirtualModifier), panel(AccessoryPanel), paste, hide }
     let action: Action
     let title: String
     let symbolName: String?
@@ -85,14 +86,16 @@ struct AccessoryKey: Hashable {
     static let functionsPanel = AccessoryKey(.panel(.functions), "F1…", label: String(localized: "Function Keys"))
     static let navigationPanel = AccessoryKey(.panel(.navigation), "", label: String(localized: "Arrow Keys"),
                                               symbol: "arrow.up.and.down.and.arrow.left.and.right")
+    /// Its place in the layout only: the key itself is the system's paste control.
+    static let paste = AccessoryKey(.paste, "", label: String(localized: "Paste"))
     static let hide = AccessoryKey(.hide, "", label: String(localized: "Hide Keyboard"), symbol: "keyboard.chevron.compact.down")
 }
 
 /// Key frames for a width: rows from top to bottom, an open panel above the
 /// primary row. Each frame is the key's whole touch target and lies within the
-/// width. The primary row is one row at every width, its keys sharing it. A
-/// panel's keys never get narrower than the minimum width: a panel row that
-/// does not fit wraps instead.
+/// width. The primary row is one row at every width, its keys sharing it,
+/// the Paste key included while it is shown. A panel's keys never get
+/// narrower than the minimum width: a panel row that does not fit wraps instead.
 struct AccessoryLayout: Equatable {
     struct Slot: Equatable {
         let key: AccessoryKey
@@ -113,16 +116,17 @@ struct AccessoryLayout: Equatable {
     let slots: [Slot]
     let height: CGFloat
 
-    static func presentation(width: CGFloat, idiom: UIUserInterfaceIdiom) -> AccessoryPresentation {
-        idiom == .pad && width >= fullMinimumWidth ? .full : .compact
+    /// The Paste key is one more key of the full row, at the same width.
+    static func presentation(width: CGFloat, idiom: UIUserInterfaceIdiom, paste: Bool = false) -> AccessoryPresentation {
+        idiom == .pad && width >= fullMinimumWidth + (paste ? fullKeyWidth : 0) ? .full : .compact
     }
 
-    init(width: CGFloat, idiom: UIUserInterfaceIdiom, panel: AccessoryPanel?) {
-        presentation = Self.presentation(width: width, idiom: idiom)
+    init(width: CGFloat, idiom: UIUserInterfaceIdiom, panel: AccessoryPanel?, paste: Bool = false) {
+        presentation = Self.presentation(width: width, idiom: idiom, paste: paste)
         let gap = presentation == .full ? Self.groupGap : 0
         var slots: [Slot] = []
         var y = Self.padding
-        for row in Self.rows(presentation, panel: panel, available: width - 2 * Self.margin) {
+        for row in Self.rows(presentation, panel: panel, paste: paste, available: width - 2 * Self.margin) {
             let count = row.reduce(0) { $0 + $1.count }
             let keyWidth = max(0, (width - 2 * Self.margin - CGFloat(row.count - 1) * gap) / CGFloat(count))
             var x = Self.margin
@@ -140,7 +144,9 @@ struct AccessoryLayout: Equatable {
     }
 
     /// Each row is a list of key groups.
-    private static func rows(_ presentation: AccessoryPresentation, panel: AccessoryPanel?, available: CGFloat) -> [[[AccessoryKey]]] {
+    private static func rows(_ presentation: AccessoryPresentation, panel: AccessoryPanel?, paste: Bool,
+                             available: CGFloat) -> [[[AccessoryKey]]] {
+        let last: [AccessoryKey] = paste ? [.paste, .hide] : [.hide]
         switch presentation {
         case .full:
             let panelRows: [[[AccessoryKey]]] = switch panel {
@@ -149,7 +155,7 @@ struct AccessoryLayout: Equatable {
             case .navigation, nil: []
             }
             return panelRows + [[[.escape, .tab], AccessoryKey.modifiers, [.symbolsPanel, .functionsPanel],
-                                 AccessoryKey.arrows, [.hide]]]
+                                 AccessoryKey.arrows, last]]
         case .compact:
             let popup: [[AccessoryKey]] = switch panel {
             case .navigation: [AccessoryKey.arrows]
@@ -158,7 +164,7 @@ struct AccessoryLayout: Equatable {
             case nil: []
             }
             let direct = [.escape, .tab] + AccessoryKey.modifiers
-            let more: [AccessoryKey] = [.navigationPanel, .symbolsPanel, .functionsPanel, .hide]
+            let more: [AccessoryKey] = [.navigationPanel, .symbolsPanel, .functionsPanel] + last
             // The direct keys never move to a second row: the primary row stays
             // one row at any width.
             return popup.flatMap { wrapped($0, available) }.map { [$0] } + [[direct, more]]
@@ -187,6 +193,14 @@ final class KeyboardAccessoryView: UIView {
     var onHide: (() -> Void)?
     /// A panel opened, closed or switched and the accessory's height changed.
     var onHeightChange: (() -> Void)?
+    /// The Paste key was used: the clipboard's items, as the system's paste
+    /// control hands them over (no paste prompt, no read by the app).
+    var onPaste: (([NSItemProvider]) -> Void)?
+    /// The Paste key is part of the primary row.
+    var showsPaste = false { didSet { if oldValue != showsPaste { relayout() } } }
+    private let pasteTarget = PasteTarget()
+    /// The Paste key, made when first shown. Its look is the system's own.
+    private(set) var pasteControl: UIPasteControl?
     var idiom = UIDevice.current.userInterfaceIdiom { didSet { relayout() } }
     private(set) var panel: AccessoryPanel?
     private(set) var layout: AccessoryLayout
@@ -274,11 +288,17 @@ final class KeyboardAccessoryView: UIView {
     /// a change between full and compact closes it, while any other change of
     /// width keeps it.
     private func relayout() {
-        let presentation = AccessoryLayout.presentation(width: bounds.width, idiom: idiom)
+        let presentation = AccessoryLayout.presentation(width: bounds.width, idiom: idiom, paste: showsPaste)
         if presentation != layout.presentation, panel != nil { panel = nil; restyle() }
-        let next = AccessoryLayout(width: bounds.width, idiom: idiom, panel: panel)
+        let next = AccessoryLayout(width: bounds.width, idiom: idiom, panel: panel, paste: showsPaste)
         var shown = Set<AccessoryKey>()
+        pasteControl?.isHidden = !showsPaste
         for slot in next.slots {
+            if slot.key == .paste {
+                // Inset like the visible part of every other key.
+                (pasteControl ?? makePasteControl()).frame = slot.frame.insetBy(dx: 2, dy: 2)
+                continue
+            }
             let button = buttons[slot.key] ?? makeButton(slot.key)
             button.frame = slot.frame
             button.isHidden = false
@@ -291,6 +311,18 @@ final class KeyboardAccessoryView: UIView {
         let resized = next.height != layout.height
         layout = next
         if resized { invalidateIntrinsicContentSize() }
+    }
+
+    private func makePasteControl() -> UIPasteControl {
+        let configuration = UIPasteControl.Configuration()
+        configuration.displayMode = .iconOnly
+        configuration.cornerStyle = .capsule
+        let control = UIPasteControl(configuration: configuration)
+        pasteTarget.onPaste = { [weak self] in self?.onPaste?($0) }
+        control.target = pasteTarget
+        addSubview(control)
+        pasteControl = control
+        return control
     }
 
     private func makeButton(_ key: AccessoryKey) -> AccessoryKeyButton {
@@ -329,6 +361,7 @@ final class KeyboardAccessoryView: UIView {
             button.addGestureRecognizer(hold)
         case .panel(let panel):
             button.addAction(tapped { $0.toggle(panel) }, for: .touchUpInside)
+        case .paste: break                                  // never a button: see `pasteControl`
         case .hide:
             button.addAction(tapped { $0.onHide?() }, for: .touchUpInside)
         }
@@ -435,6 +468,20 @@ final class KeyboardAccessoryView: UIView {
             }]
         }
     }
+}
+
+/// What the paste control pastes into. It is not a view: a responder that
+/// declares a paste configuration also accepts drops, which the accessory
+/// and the desktop do not.
+private final class PasteTarget: NSObject, UIPasteConfigurationSupporting {
+    var pasteConfiguration: UIPasteConfiguration? =
+        UIPasteConfiguration(acceptableTypeIdentifiers: ClipboardFormats.pasteTypes.map(\.identifier))
+    var onPaste: (([NSItemProvider]) -> Void)?
+    /// The control asks at every change of the clipboard and stays disabled
+    /// without an answer. Always: with nothing here to bring over, the key
+    /// is still the Mac's own paste.
+    func canPaste(_ itemProviders: [NSItemProvider]) -> Bool { true }
+    func paste(itemProviders: [NSItemProvider]) { onPaste?(itemProviders) }
 }
 
 /// One accessory key. VoiceOver activation of an arrow performs `activation`,

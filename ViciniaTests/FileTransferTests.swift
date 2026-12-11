@@ -877,6 +877,44 @@ struct FileTransfersTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: storage.processFolder.path(percentEncoded: false)).isEmpty)
     }
 
+    /// A transfer still in flight when its session ends can outlast the
+    /// owner of its list, which goes with the session view. Whatever the
+    /// transfer then comes to, its staging is removed in this run, nothing is
+    /// published, and another operation's staging is left alone.
+    @Test(arguments: [TransferDirection.toMac, .fromMac])
+    func aTransferThatOutlastsItsOwnerLeavesNoStagingBehind(_ direction: TransferDirection) async throws {
+        let (storage, root) = try FileCopyFixture.storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let neighbour = try storage.makeOperationFolder()
+        let fake = FakeFilePort()
+        var files: FileTransfers? = FileTransfers(port: fake.port, storage: storage)
+        weak let owner = files
+        let engine = try #require(files).engine
+        files?.grant(Self.authorization(1))
+        fake.hold(after: 0)                                                    // its first message is held in flight
+        switch direction {
+        case .toMac:
+            files?.upload([try FileCopyFixture.pickedFile("a.bin", FileCopyFixture.bytes(1_000))])
+        case .fromMac:
+            files?.macDragged(.items(drag: 1, [.init(path: "/a/one", isFolder: false)]), under: Self.grant1)
+            let selection = try #require(files?.macSelection)
+            #expect(files?.downloadMacSelection(selection) == true)
+        }
+        #expect(await eventually { fake.gate.waiting == 1 })
+        let staging = storage.processFolder.path(percentEncoded: false)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: staging).count == 2)
+        files?.end()                                                           // the session ended: the transfer is interrupted
+        files = nil                                                            // and its view is gone before the send returns
+        #expect(owner == nil)
+        fake.hold(after: .max)                                                 // whatever it still sends passes
+        fake.gate.open()
+        #expect(await eventually { await engine.isIdle })
+        #expect(await eventually {
+            (try? FileManager.default.contentsOfDirectory(atPath: staging)) == [neighbour.lastPathComponent]
+        })
+        #expect((try? FileManager.default.contentsOfDirectory(atPath: storage.downloads.path(percentEncoded: false)))?.isEmpty ?? true)
+    }
+
     @Test func waitingTransfersAreBoundedAndCancellationIsIdempotent() async throws {
         let (storage, root) = try FileCopyFixture.storage()
         defer { try? FileManager.default.removeItem(at: root) }

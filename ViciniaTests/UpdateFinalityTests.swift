@@ -127,6 +127,7 @@ private final class Rig {
     }
     var counters: DesktopUpdateMailbox.Counters { mailbox.counters }
     var recoveryRequests: Int { pipeline.counters.snapshot.recoveryRequests }
+    var deadline: UInt64? { pipeline.queue.sync { pipeline.nextDeadline } }
     func taken(_ ts: UInt32) -> [DesktopSnapshot] { taken.filter { $0.rtpTimestamp == ts } }
 
     func pictures(_ stripe: Int, _ tail: Tail, irap: Bool, parameterSets: Bool) -> [[UInt8]] {
@@ -644,6 +645,69 @@ struct UpdateFinalityTests {
         #expect(records.map(\.outcome) == [.abandoned])                          // one terminal record
     }
 
+    /// An open update under the settle rule is due one settle wait after its
+    /// last submission; polling then closes it and nothing stays due.
+    @Test func anOpenUpdateIsDueWhenItsSettleWaitEnds() {
+        let rig = Rig()
+        #expect(rig.deadline == nil)
+        rig.send(0, ts: 1000, .end, at: 0, sps: rig.sps)
+        #expect(rig.deadline == MediaPipeline.updateSettleNanos)
+        rig.send(1, ts: 1000, .more, at: 2 * ms)
+        #expect(rig.deadline == 2 * ms + MediaPipeline.updateSettleNanos)
+        rig.decode(at: 3 * ms)
+        rig.poll(7 * ms - 1)
+        #expect(rig.state.open == 1000 && rig.deadline == 7 * ms)
+        rig.poll(7 * ms)
+        #expect(rig.state.open == nil && rig.deadline == nil)
+    }
+
+    /// While a stripe of the open update is still arriving the update cannot
+    /// settle: what is due is that stripe's own wait, and its loss ends the
+    /// update through recovery.
+    @Test func aSettleBlockedByAnArrivingStripeIsDueAtThatStripesWait() {
+        let rig = Rig()
+        rig.send(0, ts: 1000, .end, at: 0, sps: rig.sps)
+        rig.decode(at: ms)
+        rig.poll(after: ms, through: 6 * ms)
+        rig.send(0, ts: 1400, .more, at: 20 * ms)
+        rig.sendIncomplete(1, ts: 1400, at: 21 * ms)                             // its marker arrives at 21.5 ms
+        let gap = 21 * ms + ms / 2 + 20 * ms
+        #expect(rig.deadline == gap)                                             // not the settle time (25 ms)
+        rig.poll(gap - 1)
+        #expect(rig.state.open == 1400 && rig.recoveryRequests == 0)
+        rig.poll(gap)
+        #expect(rig.state.open == nil && rig.recoveryRequests == 1 && rig.taken(1400).isEmpty)
+        #expect(rig.deadline == gap + RecoveryRetry.intervalNanos)
+    }
+
+    /// A protected update is due at its horizon only: later members do not move it.
+    @Test func aProtectedUpdateIsDueAtItsHorizon() {
+        let rig = Rig()
+        rig.establish()
+        #expect(rig.deadline == nil)
+        let first: UInt64 = 20 * ms
+        rig.send(0, ts: 1400, .more, at: first)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos)
+        rig.send(1, ts: 1400, .more, at: first + 500 * ms)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos)
+        rig.poll(first + UpdateFinality.horizonNanos)
+        #expect(rig.recoveryRequests == 1 && rig.state.open == nil)
+        #expect(rig.deadline == first + UpdateFinality.horizonNanos + RecoveryRetry.intervalNanos)
+    }
+
+    /// The live timer closes a settling update at its deadline, with no further packet.
+    @Test func theLiveTimerSettlesAnOpenUpdateWithoutFurtherPackets() async throws {
+        let rig = Rig()
+        let now = DispatchTime.now().uptimeNanoseconds
+        rig.pipeline.queue.sync { rig.pipeline.startPolling() }
+        rig.send(0, ts: 1000, .end, at: now, sps: rig.sps)
+        rig.pipeline.queue.sync { rig.pipeline.poll(now: now) }                  // a batch of media work ends: the timer is armed
+        #expect(rig.state.open == 1000)
+        for _ in 0..<200 where rig.state.open != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(rig.state.open == nil)
+        rig.pipeline.queue.sync { rig.pipeline.stopPolling() }
+    }
+
     /// Defence in depth, not a production path: a member of an update abandoned
     /// at the horizon is handed straight to `noteSubmitted`, past the decode
     /// order and random-access gate that would drop it. The mailbox still refuses
@@ -750,6 +814,70 @@ struct UpdateFinalityTests {
         rig.decode(at: first + 1_450 * ms)
         let snapshot = try #require(rig.taken(1400).first)
         #expect(snapshot.timing.finality == (lastStripe ? .lastStripe : .endOfUpdate))
+    }
+
+    /// A stream held and taken up again is the same stream in a generation
+    /// that observes again, as after a reset: the update open when it was
+    /// held is abandoned, what arrives meanwhile is dropped unseen, and one
+    /// random-access picture is asked for when it is taken up again, when the
+    /// decoder is made again from the parameter sets the stream gave.
+    @Test func aStreamHeldAndTakenUpAgainObservesAgainInANewGeneration() {
+        let rig = Rig()
+        rig.establish()
+        rig.send(0, ts: 1400, .more, at: 20 * ms)
+        let old = rig.state
+        #expect(old.mode == .established && old.open == 1400 && old.protected && old.codedStripeHeight == 512)
+        rig.pipeline.queue.sync { rig.pipeline.setHeld(true, now: 21 * ms) }
+        #expect(rig.state.open == nil && rig.state.generation == old.generation && rig.deadline == nil)
+        let abandoned = rig.counters
+        rig.send(1, ts: 1400, .more, at: 22 * ms, handOver: false)             // dropped on arrival
+        rig.send(0, ts: 1800, .more, at: 25 * ms, sps: Pictures.sps(height: 500), handOver: false)
+        rig.poll(after: 25 * ms, through: 30_000 * ms, every: 100 * ms)
+        #expect(rig.state.generation == old.generation && rig.state.codedStripeHeight == 512)   // the new parameter sets were not looked at
+        #expect(rig.recoveries.all.isEmpty && rig.recoveryRequests == 0 && rig.deadline == nil)
+        rig.pipeline.queue.sync { rig.pipeline.setHeld(false, now: 30_000 * ms) }
+        let new = rig.state
+        #expect(new.generation > old.generation && new.mode == .observing && new.contradiction == nil)
+        #expect(new.open == nil && !new.protected && new.codedStripeHeight == 512)
+        #expect(rig.recoveries.all == [0] && rig.recoveryRequests == 1 && rig.deadline != nil)
+        // The old generation's callbacks are void.
+        rig.decode(at: 30_001 * ms)
+        #expect(rig.counters.staleGenerationDrops == abandoned.staleGenerationDrops + 1)
+        #expect(rig.taken(1400).isEmpty)
+    }
+
+    /// A held stream is taken up again and its decoder cannot be made (here
+    /// none can be made from its parameter sets). The random-access picture
+    /// it asked for finds no decoder and ends nothing. Each repeat of the
+    /// request first makes the decoder again, and at the recovery's bound,
+    /// not before and only once, the stream fails saying that the decoder
+    /// could not be made, with what was tried; nothing is made after that.
+    @Test func aDecoderThatCannotBeMadeAgainIsMadeAtEachRequestUntilTheStreamFailsSayingSo() {
+        let rig = Rig(), failures = Recorder<String>()
+        rig.pipeline.queue.sync { rig.pipeline.onFailure = { failures.add($0) } }
+        rig.establish()
+        rig.pipeline.queue.sync { rig.pipeline.setHeld(true, now: 1_000 * ms) }
+        let held = (generation: rig.state.generation, counters: rig.pipeline.counters.snapshot, requests: rig.recoveries.all.count)
+        rig.pipeline.queue.sync { rig.pipeline.setHeld(false, now: 2_000 * ms) }
+        let takenUp = rig.state.generation
+        #expect(takenUp > held.generation && rig.recoveries.all.count == held.requests + 1)
+        rig.send(0, ts: 9_000, .more, at: 2_100 * ms, sps: rig.sps, handOver: false)     // the picture asked for
+        rig.poll(after: 2_100 * ms, through: 2_500 * ms, every: 100 * ms)
+        var c = rig.pipeline.counters.snapshot
+        #expect(rig.state.generation == takenUp && c.decoderRebuilds == held.counters.decoderRebuilds)
+        #expect(c.recoveries == held.counters.recoveries && failures.all.isEmpty)
+        rig.poll(after: 2_500 * ms, through: 7_900 * ms, every: 100 * ms)                 // nine repeats, 600 ms apart
+        c = rig.pipeline.counters.snapshot
+        #expect(c.decoderRebuilds == held.counters.decoderRebuilds + 9 && c.recoveryRetries == held.counters.recoveryRetries + 9)
+        #expect(rig.recoveries.all.count == held.requests + 10 && rig.state.generation > takenUp)
+        #expect(failures.all.isEmpty)
+        rig.poll(after: 7_900 * ms, through: 60_000 * ms, every: 100 * ms)
+        c = rig.pipeline.counters.snapshot
+        let failure = failures.all.first ?? ""
+        #expect(failures.all.count == 1 && c.recoveryGiveUps == held.counters.recoveryGiveUps + 1)
+        #expect(failure.hasPrefix("the hardware decoder could not be made again for 6 s after the stream was held ("))
+        #expect(!failure.contains("nothing tried") && !failure.contains("random-access"))
+        #expect(c.decoderRebuilds == held.counters.decoderRebuilds + 9 && rig.recoveries.all.count == held.requests + 10)
     }
 
     enum Reset: String, CaseIterable, Sendable { case resetStream, parameterSets, configureStream, stripeMap, suspend }

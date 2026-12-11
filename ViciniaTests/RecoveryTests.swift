@@ -75,6 +75,52 @@ struct RecoveryTests {
         #expect(later == (requests.all.count, 1))
     }
 
+    /// A held stream drops what arrives, asks the Mac for nothing and lets no
+    /// bounded wait run out, however long it is held, even with a recovery
+    /// under way when it was held. Taken up again it asks for one
+    /// random-access picture, and the usual rate and bound apply from then.
+    @Test func aHeldStreamAsksForNothingAndRecoversOnceTakenUpAgain() {
+        let pipeline = MediaPipeline(ssrcToStripe: [0x10: 0], canvas: (64, 16), ruleOverride: nil,
+                                     mailbox: DesktopUpdateMailbox(), evidence: EvidenceLog())
+        let requests = Recorder<Int>(), failures = Recorder<String>()
+        func rtp(_ seq: UInt16, _ marker: Bool, _ fu: UInt8) -> Data {
+            var w = ByteWriter()
+            w.u8(0x80); w.u8((marker ? 0x80 : 0) | 100); w.u16(seq); w.u32(4000); w.u32(0x10)
+            w.append([0x62, 0x01, fu | 1, 0x00, 0x03] + [UInt8](repeating: 7, count: 20))
+            return Data(w.bytes)
+        }
+        let c = pipeline.queue.sync {
+            pipeline.onRecoveryNeeded = { requests.add($0) }
+            pipeline.onFailure = { failures.add($0) }
+            pipeline.ingest(rtp(1, false, 0x80), arrival: 0)
+            pipeline.ingest(rtp(3, true, 0x40), arrival: 0)                    // sequence 2 never arrives
+            pipeline.poll(now: 30 * ms)                                        // loss: one request, a recovery under way
+            #expect(requests.all == [0] && !pipeline.isHeld)
+            pipeline.setHeld(true, now: 100 * ms)
+            #expect(pipeline.isHeld && pipeline.nextDeadline == nil)
+            pipeline.ingest(rtp(4, false, 0x80), arrival: 200 * ms)
+            pipeline.ingest(rtp(6, true, 0x40), arrival: 200 * ms)             // a loss again, were it looked at
+            for t in stride(from: UInt64(300), through: 60_000, by: 100) { pipeline.poll(now: t * ms) }
+            #expect(requests.all == [0] && failures.all.isEmpty && pipeline.nextDeadline == nil)
+            pipeline.setHeld(true, now: 60_000 * ms)                           // again: nothing
+            pipeline.setHeld(false, now: 60_000 * ms)
+            #expect(!pipeline.isHeld && requests.all == [0, 0] && pipeline.nextDeadline != nil)
+            pipeline.setHeld(false, now: 60_100 * ms)                          // again: nothing
+            pipeline.poll(now: 60_500 * ms)
+            #expect(requests.all == [0, 0])
+            pipeline.poll(now: 60_600 * ms)
+            #expect(requests.all == [0, 0, 0])                                 // repeated at the usual rate
+            for t in stride(from: UInt64(60_700), through: 65_900, by: 100) { pipeline.poll(now: t * ms) }
+            #expect(failures.all.isEmpty)
+            pipeline.poll(now: 66_100 * ms)                                    // 6 s after it was taken up again
+            pipeline.poll(now: 70_000 * ms)
+            return pipeline.counters.snapshot
+        }
+        // No parameter sets ever came, so no decoder was owed: the failure is the stream's own.
+        #expect(failures.all == ["no random-access picture from the Mac for 6 s after a media loss"] && c.recoveryGiveUps == 1)
+        #expect(c.recoveryRequests == 2 && c.recoveryRetries == requests.all.count - 2 && c.decoderRebuilds == 0)
+    }
+
     @Test func decoderIsRebuiltOnlyWhenARandomAccessPictureCannotRepairIt() {
         var policy = DecoderRebuildPolicy()
         // An ordinary failed picture: keep the session, re-root at the next random-access picture.
@@ -208,14 +254,19 @@ struct RecoveryTests {
         }
         #expect(runs == [10 * s, 10 * s, 10 * s, 13 * s, 13 * s])
 
-        // The display side reports progress only for an actual presentation.
+        // The display side reports progress only for an update it drew and handed to the system:
+        // presented, or presented without a time (as an update that follows a pause regularly is).
         let mailbox = DesktopUpdateMailbox()
         #expect(mailbox.presentationProgress.last == 0 && mailbox.presentationProgress.displayActive)
-        mailbox.note(UpdateRecord(), .noPresentedTime)
-        mailbox.note(UpdateRecord(), .supersededInMailbox)
+        for outcome in [UpdateRecord.Outcome.supersededInMailbox, .replacedWaiting, .obsolete, .abandoned, .voided, .coverageWait, .lateOnly] {
+            mailbox.note(UpdateRecord(), outcome)
+        }
         #expect(mailbox.presentationProgress.last == 0)
         mailbox.note(UpdateRecord(), .presented)
         #expect(mailbox.presentationProgress.last > 0)
+        let untimed = DesktopUpdateMailbox()
+        untimed.note(UpdateRecord(), .noPresentedTime)
+        #expect(untimed.presentationProgress.last > 0)
         mailbox.setDisplayActive(false)
         #expect(!mailbox.presentationProgress.displayActive)
     }

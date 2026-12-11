@@ -9,6 +9,7 @@ struct ViciniaApp: App {
         // Before any scene: the app's own earlier diagnostic output leaves Documents, which Files shows.
         DiagnosticsStorage.moveEarlierOutput()
         Task.detached(priority: .utility) { FileTransferStorage.shared.removeEarlierStaging() }
+        LiveSessionSlot.shared.observeSceneDisconnections()
     }
 
     var body: some Scene {

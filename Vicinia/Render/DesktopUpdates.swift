@@ -69,6 +69,9 @@ struct DesktopSnapshot: Sendable {
     let newestSubmitNanos: UInt64
     /// Measurement record of this update; the renderer completes and returns it.
     var timing = UpdateRecord()
+
+    /// The RTP timestamp of every stripe picture it shows.
+    var stripeTimestamps: [UInt32] { stripes.compactMap { $0?.rtpTimestamp } }
 }
 
 /// Raw measurement record of one desktop update: what it
@@ -193,6 +196,9 @@ final class DesktopUpdateMailbox: Sendable {
         /// side is expected to present at all (false while the app is not active).
         var lastPresented: UInt64 = 0
         var displayActive = true
+        /// Armed by `wakeOnCommit`; taken, to be run, by the change that commits next.
+        var wake: (@Sendable () -> Void)?
+        var hasUntaken: Bool { committed.map { $0.updateSequence > lastTaken } ?? false }
     }
     private let state: Mutex<State>
     static let maxUpdates = 16
@@ -240,12 +246,48 @@ final class DesktopUpdateMailbox: Sendable {
         }
     }
 
+    /// The same check from the values it depends on (`DesktopSnapshot.stripeTimestamps`):
+    /// a caller that outlives the snapshot keeps them instead of the decoded pictures.
+    func isCurrent(generation: UInt64, stripeTimestamps: [UInt32]) -> Bool {
+        state.withLock { s in
+            s.layout != nil && s.generation == generation && !stripeTimestamps.contains { s.abandoned.contains($0) }
+        }
+    }
+
+    /// Display side, about to stop refreshing: `wake` runs once, on the
+    /// committing thread, when the next desktop is committed. Returns false,
+    /// arming nothing, when a committed desktop is still untaken. Both are
+    /// decided under the lock, so no commit falls between the answer and the
+    /// arming; `wake` itself runs after the lock is released and may use the
+    /// mailbox.
+    func wakeOnCommit(_ wake: @escaping @Sendable () -> Void) -> Bool {
+        state.withLock { s in
+            if s.hasUntaken { return false }
+            s.wake = wake
+            return true
+        }
+    }
+
+    /// A media-side change, which may commit a desktop. An armed wake is taken
+    /// under the lock, with the change that leaves a desktop to take, and run
+    /// once the lock is released.
+    private func committing<R: Sendable>(_ change: (inout State) -> R) -> R {
+        let (result, wake) = state.withLock { s -> (R, (@Sendable () -> Void)?) in
+            let result = change(&s)
+            guard let wake = s.wake, s.hasUntaken else { return (result, nil) }
+            s.wake = nil
+            return (result, wake)
+        }
+        wake?()
+        return result
+    }
+
     /// Media queue, in decode order: `stripe` of update `ts` went to the decoder.
     /// Returns false when it is not a member of any update (other generation, no
     /// layout, stripe out of range, or its update was already abandoned).
     @discardableResult
     func noteSubmitted(stripe: Int, rtpTimestamp ts: UInt32, generation: UInt64, now: UInt64 = uptime) -> Bool {
-        state.withLock { s in
+        committing { s in
             guard generation == s.generation, let layout = s.layout,
                   stripe >= 0, stripe < layout.stripeCount, !s.abandoned.contains(ts) else { return false }
             if let i = s.updates.indices.last, s.updates[i].timestamp == ts, !s.updates[i].final {
@@ -265,7 +307,7 @@ final class DesktopUpdateMailbox: Sendable {
     /// Media queue: the update settled (S: no stripe of it submitted or arriving
     /// for 5 ms), or its member just submitted declared its end (E).
     func noteFinal(rtpTimestamp ts: UInt32, generation: UInt64, how: UpdateRecord.Finality = .settled, now: UInt64 = uptime) {
-        state.withLock { s in
+        committing { s in
             guard generation == s.generation,
                   let i = s.updates.lastIndex(where: { $0.timestamp == ts && !$0.final }) else { return }
             s.updates[i].finalize(how, now)
@@ -277,7 +319,7 @@ final class DesktopUpdateMailbox: Sendable {
     /// submitted yet or a newer update is open. Remember the timestamp so late
     /// members/callbacks cannot resurrect it (bounded to the assembly horizon).
     func noteAbandoned(rtpTimestamp ts: UInt32, generation: UInt64) {
-        state.withLock { s in
+        committing { s in
             guard generation == s.generation else { return }
             Self.abandon(ts, &s)
             Self.drain(&s, Self.uptime)
@@ -285,7 +327,7 @@ final class DesktopUpdateMailbox: Sendable {
     }
 
     func noteFailed(stripe: Int, rtpTimestamp ts: UInt32, generation: UInt64) {
-        state.withLock { s in
+        committing { s in
             guard generation == s.generation else { return }
             s.counters.failedStripes += 1
             Self.abandon(ts, &s)
@@ -294,7 +336,7 @@ final class DesktopUpdateMailbox: Sendable {
     }
 
     func deliver(_ d: DecodedStripe) {
-        state.withLock { s in
+        committing { s in
             guard d.generation == s.generation, let layout = s.layout, d.stripe >= 0, d.stripe < layout.stripeCount else {
                 s.counters.staleGenerationDrops += 1
                 return
@@ -345,7 +387,10 @@ final class DesktopUpdateMailbox: Sendable {
     func setDisplayActive(_ active: Bool) { state.withLock { $0.displayActive = active } }
 
     private static func note(_ record: @autoclosure () -> UpdateRecord, _ outcome: UpdateRecord.Outcome, _ s: inout State) {
-        if outcome == .presented || outcome == .repeated { s.lastPresented = uptime }
+        // A drawn update whose presentation the system reports without a time
+        // went through every stage that can stall, like a timed one. An update
+        // that follows a pause is regularly reported that way.
+        if outcome == .presented || outcome == .repeated || outcome == .noPresentedTime { s.lastPresented = uptime }
         guard s.recordsUpdates else { return }
         guard s.records.count < maxUndrainedRecords else { s.counters.recordsDropped += 1; return }
         var r = record()
@@ -460,6 +505,22 @@ enum PresentationPacing {
     }
 }
 
+extension RenderStats.Values {
+    /// Accounts for the presented handler of a drawn update. `timed` is false
+    /// when the system reported no presentation time, as it regularly does for
+    /// an update that follows a pause. Such an update is on screen all the
+    /// same: it is the update shown last and can be the first of its
+    /// generation. Only a timed presentation counts as a new desktop.
+    mutating func notePresented(_ id: RenderStats.UpdateID, timed: Bool) -> RenderStats.Presentation {
+        let first = lastPresented?.generation != id.generation, again = lastPresented == id
+        lastPresented = id
+        guard timed else { presentationsWithoutTime += 1; return .init(outcome: .noPresentedTime, firstInGeneration: first) }
+        guard !again else { repeatedUpdatePresentations += 1; return .init(outcome: .repeated, firstInGeneration: false) }
+        newDesktopsPresented += 1
+        return .init(outcome: .presented, firstInGeneration: first)
+    }
+}
+
 /// Presentation accounting. Counts only new coherent desktop updates that were
 /// actually presented (drawable presented handler), never display refreshes.
 final class RenderStats: Sendable {
@@ -475,6 +536,7 @@ final class RenderStats: Sendable {
         /// Another presentation of the update shown last (a split commit), not a new desktop.
         var repeatedUpdatePresentations = 0
         var obsoleteSnapshotsDropped = 0
+        /// The update drawn and handed to the display last, with or without a reported time.
         var lastPresented: UpdateID?
         var presentationsWithoutTime = 0
         /// A taken snapshot replaced by a newer one before it could be drawn.
@@ -484,6 +546,12 @@ final class RenderStats: Sendable {
         var lateDrawsMissed = 0
         /// Samples since the last `collect()`; appended on the measured paths.
         var fresh = Samples()
+    }
+    /// What the presented handler of a drawn update amounts to.
+    struct Presentation: Equatable, Sendable {
+        var outcome: UpdateRecord.Outcome
+        /// The first update of its generation to reach the display.
+        var firstInGeneration: Bool
     }
     struct Samples: Sendable {
         var presentedTimes: [Double] = []          // CACurrentMediaTime seconds, new desktops only

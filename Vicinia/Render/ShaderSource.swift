@@ -5,10 +5,11 @@
 
 enum ShaderSource {
     static let metal = #"""
-// Vicinia — stripe composition and 4:4:4 Y'CbCr → R'G'B' conversion.
+// Vicinia — stripe composition and Y'CbCr → R'G'B' conversion.
 // SPDX-License-Identifier: MIT
 // Technique (shader conversion from CoreVideo planes) per Apple's Metal video
-// sample guidance; no 4:2:0 assumption: luma and CbCr planes are full size.
+// sample guidance. Both planes are sampled by normalized coordinates, so the
+// CbCr plane may be full size (4:4:4) or half size in each direction (4:2:0).
 
 #include <metal_stdlib>
 using namespace metal;
@@ -38,10 +39,10 @@ vertex VertexOut stripe_vertex(uint vid [[vertex_id]], constant StripeQuad &q [[
     return o;
 }
 
-fragment half4 ycbcr444_fragment(VertexOut in [[stage_in]],
-                                 texture2d<float, access::sample> luma [[texture(0)]],
-                                 texture2d<float, access::sample> chroma [[texture(1)]],
-                                 constant ColorParams &c [[buffer(0)]]) {
+fragment half4 ycbcr_fragment(VertexOut in [[stage_in]],
+                              texture2d<float, access::sample> luma [[texture(0)]],
+                              texture2d<float, access::sample> chroma [[texture(1)]],
+                              constant ColorParams &c [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
     float y = (luma.sample(s, in.uv).r - c.offsets.x) * c.offsets.z;
     float2 cbcr = (chroma.sample(s, in.uv).rg - c.offsets.y) * c.offsets.w;
