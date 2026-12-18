@@ -59,7 +59,7 @@ struct SRPChallenge {
     var N: [UInt8]
     var g: [UInt8]
     var salt: [UInt8]
-    var B: [UInt8]          // exactly as sent (used unpadded in u and M1 per Apple SRP-6a)
+    var B: [UInt8]          // as sent, at minimal length (1…512 bytes); hashed as PAD(B) in u and M1
     var iterations: UInt64
     var options: [UInt8]
 
@@ -168,9 +168,11 @@ enum SRPClient {
         let a = try BigNum(try secretA ?? Crypto.randomBytes(64))
         guard !a.isZero else { throw SRPError.degenerate }
         let aPad = try g.modExpConstTime(a, N, ctx).padded(L)
+        // The Mac drops B's leading zero bytes on the wire but hashes all 512, so the proof must too.
+        let bPad = try BigNum(c.B).padded(L)
 
         let k = try BigNum(Crypto.sha512(c.N, gPad))
-        let u = try BigNum(Crypto.sha512(aPad, c.B))
+        let u = try BigNum(Crypto.sha512(aPad, bPad))
         guard !u.isZero else { throw SRPError.degenerate }
 
         // S = (B − k·g^x)^(a + u·x) mod N, secret exponents constant-time.
@@ -180,7 +182,7 @@ enum SRPClient {
 
         let K = Crypto.sha512(try S.padded(L))
         let xorNG = zip(Crypto.sha512(c.N), Crypto.sha512(gPad)).map { $0 ^ $1 }
-        let M1 = Crypto.sha512(xorNG, Crypto.sha512([]), c.salt, aPad, c.B, K)
+        let M1 = Crypto.sha512(xorNG, Crypto.sha512([]), c.salt, aPad, bPad, K)
         let M2 = Crypto.sha512(aPad, M1, K)
         return SRPProof(A: aPad, M1: M1, expectedM2: M2, sessionKey: Array(Crypto.sha256(K).prefix(16)))
     }

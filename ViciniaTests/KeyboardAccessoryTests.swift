@@ -216,7 +216,7 @@ private extension KeyboardAccessoryView {
     @Test func typedReturnTabAndCharactersUseTheirKeysyms() {
         let hand = Hand(trackpad: true, [])
         hand.view.insertText("a\tB\n é")
-        #expect(hand.sent == stroke(0x61) + stroke(0xff09) + stroke(0x42) + stroke(0xff0d) + stroke(0x20))
+        #expect(hand.sent == stroke(0x61) + stroke(0xff09) + stroke(0x42) + stroke(0xff0d) + stroke(0x20) + stroke(0xe9))
     }
 
     @Test func theAccessoryIsOneViewThatExistsOnlyWithTheKeyboard() throws {

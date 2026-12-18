@@ -560,6 +560,9 @@ final class FileTransfers {
     /// a drag's end, not its number, separates it from the next one.
     @ObservationIgnored private var dismissedDrag: UInt32?
     @ObservationIgnored private var noticeSerial: UInt64 = 0
+    /// Transfers that ended while the features were revoked (the person was
+    /// away): how many, and the line of the latest. Told at the next grant.
+    @ObservationIgnored private var untold: (count: Int, line: String)?
 
     private struct Job {
         enum Kind { case upload(StagedUpload), download(path: String) }
@@ -588,6 +591,11 @@ final class FileTransfers {
         guard !ended else { return }
         authorization = granted
         isAuthorized = true
+        if let untold {
+            self.untold = nil
+            post(untold.count == 1 ? untold.line
+                 : String(localized: "\(untold.count) transfers ended while Vicinia was in the background. Open Files › Transfers for each one."))
+        }
         let accepts = self.accepts
         Task { [weak self] in
             let value = await accepts()
@@ -857,6 +865,7 @@ final class FileTransfers {
     }
 
     private func add(_ transfer: FileTransfer) {
+        if transfer.isFinished { tell(transfer) }       // refused before it started
         transfers.append(transfer)
         if transfers.count > Self.historyLimit, let index = transfers.firstIndex(where: \.isFinished) {
             transfers.remove(at: index)
@@ -864,7 +873,27 @@ final class FileTransfers {
     }
 
     private func finish(_ id: UUID, _ outcome: TransferOutcome) {
-        update(id) { if !$0.isFinished { $0.state = .done(outcome) } }
+        guard let index = transfers.firstIndex(where: { $0.id == id }), !transfers[index].isFinished else { return }
+        transfers[index].state = .done(outcome)
+        tell(transfers[index])
+    }
+
+    /// How a transfer ended, as a notice: the list of transfers is shown only
+    /// when the person asks for it, so every outcome is told where they are
+    /// looking. Not a transfer the person cancelled or chose not to save:
+    /// that is their own choice, made where its result shows. One that ends
+    /// while the features are revoked is told at the next grant of the same
+    /// session; nothing is told once the session ended.
+    private func tell(_ transfer: FileTransfer) {
+        guard !ended, transfer.state != .done(.cancelled) else { return }
+        // A saved file's status names it already.
+        let line: String = if case .done(.completed) = transfer.state { transfer.status }
+                           else { "\(transfer.name) — \(transfer.status)" }
+        guard isAuthorized else {
+            untold = ((untold?.count ?? 0) + 1, line)
+            return
+        }
+        post(line)
     }
 
     private func update(_ id: UUID, _ change: (inout FileTransfer) -> Void) {

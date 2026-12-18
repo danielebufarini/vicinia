@@ -376,7 +376,7 @@ final class SessionMenuControl: SessionToolbarControl {
     private let kind: Kind
     private weak var controller: SessionController?
     private enum MenuState: Equatable {
-        case display(DisplayProfile)
+        case display(DisplayProfile, limited: Bool)
         case input(trackpad: Bool)
         case clipboard(ready: Bool, automatic: Bool)
         case files(ready: Bool)
@@ -417,7 +417,7 @@ final class SessionMenuControl: SessionToolbarControl {
     func refresh() {
         guard let controller else { return }
         let state: MenuState = switch kind {
-        case .display: .display(controller.profile)
+        case .display: .display(controller.profile, limited: controller.displayLimited)
         case .input: .input(trackpad: controller.trackpad)
         case .clipboard: .clipboard(ready: controller.clipboard?.isAuthorized == true,
                                     automatic: controller.clipboard?.automaticSync == true)
@@ -428,11 +428,12 @@ final class SessionMenuControl: SessionToolbarControl {
 
         let children: [UIAction]
         switch state {
-        case .display(let selected):
+        case .display(let selected, let limited):
             accessibilityValue = selected.rawValue
             children = DisplayProfile.allCases.map { profile in
                 menuAction(profile.rawValue, state: selected == profile ? .on : .off) { $0.setProfile(profile) }
             } + [menuAction(String(localized: "Fit"), symbol: "arrow.up.left.and.arrow.down.right") { $0.fit() }]
+                + (limited ? [Self.displayLimitNote] : [])
         case .input(let trackpad):
             let trackpadTitle = String(localized: "Trackpad")
             let directTitle = String(localized: "Direct")
@@ -463,6 +464,15 @@ final class SessionMenuControl: SessionToolbarControl {
             ]
         }
         menu = UIMenu(options: kind == .input ? .singleSelection : [], children: children)
+    }
+
+    /// Told in the Display menu while it holds: this view needs more pixels
+    /// than the Mac's display can have (3840 × 2160), so the desktop is not
+    /// shown pixel for pixel.
+    private static var displayLimitNote: UIAction {
+        UIAction(title: String(localized: "Scaled to Fit"),
+                 subtitle: String(localized: "The Mac's display is limited to 3840 × 2160 pixels."),
+                 attributes: .disabled) { _ in }
     }
 
     private func menuAction(_ title: String, symbol: String? = nil, enabled: Bool = true,
@@ -1029,6 +1039,7 @@ private struct RadialMenuRepresentable: UIViewRepresentable {
     let onClose: () -> Void
     /// Observed triggers forwarded from SwiftUI so button state stays in sync.
     let profile: DisplayProfile
+    let displayLimited: Bool
     let panEnabled: Bool
     let trackpad: Bool
     let keyboardShown: Bool
@@ -1134,6 +1145,7 @@ struct SessionRadialControlsOverlay: View {
                 showsAudio: showsAudio,
                 onClose: onClose,
                 profile: controller.profile,
+                displayLimited: controller.displayLimited,
                 panEnabled: controller.panEnabled,
                 trackpad: controller.trackpad,
                 keyboardShown: controller.keyboardShown,

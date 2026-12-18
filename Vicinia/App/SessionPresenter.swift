@@ -25,6 +25,16 @@ enum SessionPresenter {
         print("[vicinia] landscape request: \(error)")
     }
 
+    /// The handler of a refused landscape request: wherever UIKit delivers
+    /// the error, `refused` runs on the main actor.
+    static func geometryRefusal(_ refused: @escaping @MainActor @Sendable () -> Void) -> @Sendable (Error) -> Void {
+        let log = geometryRequestErrorHandler
+        return { error in
+            log(error)
+            Task { @MainActor in refused() }
+        }
+    }
+
     /// The controller that presents a session for a request made in `window`:
     /// the top of that window's own presentation chain, never another scene's.
     /// nil when the window is gone or is in the middle of a transition.
@@ -54,15 +64,19 @@ enum SessionPresenter {
             shown.rootView = successor
             return true
         }
-        let host = SessionHostingController(rootView: view(for: source, in: ref))
+        let content = view(for: source, in: ref)
+        let landscapeRefused = content.expectLandscape()
+        let host = SessionHostingController(rootView: content)
         ref.host = host
         host.modalPresentationStyle = .fullScreen
         top.present(host, animated: true) {
-            // Start in landscape; geometry follows rotation afterwards.
+            // Start in landscape; geometry follows rotation afterwards. Where
+            // the system does not rotate (an iPad window), the session is
+            // told, so that its start does not wait for landscape.
             host.setNeedsUpdateOfSupportedInterfaceOrientations()
-            host.view.window?.windowScene?.requestGeometryUpdate(
-                .iOS(interfaceOrientations: .landscapeRight), errorHandler: geometryRequestErrorHandler
-            )
+            guard let scene = host.view.window?.windowScene else { return landscapeRefused() }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight),
+                                        errorHandler: geometryRefusal(landscapeRefused))
         }
         return top.presentedViewController === host    // UIKit refused it otherwise
     }

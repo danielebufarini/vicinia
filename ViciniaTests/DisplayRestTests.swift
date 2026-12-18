@@ -37,6 +37,24 @@ struct DisplayRestTests {
     /// redraw wakes it at once and starts the count again; and a committed
     /// desktop that was not taken yet (held for pacing) is never slept on.
     /// One renderer for the three: creating one is the costly part here.
+    /// The frame of a refresh is drawn a fixed time after the display-link
+    /// callback, so that the input of that refresh is in it; a callback that
+    /// ran late draws sooner, keeping the render reserve before the link's
+    /// deadline, down to at once.
+    @Test func theLateDrawKeepsItsRenderReserveBeforeTheLinksDeadline() {
+        let late = DesktopRenderer.lateDrawNanos, reserve = Double(DesktopRenderer.renderReserveNanos) / 1e9
+        let now: CFTimeInterval = 1_000
+        #expect(late == 3_000_000)
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: nil) == late)
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: now + 1.0 / 120) == late)     // a 120 Hz refresh, on time
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: now + 1.0 / 60) == late)
+        let shortened = DesktopRenderer.lateDrawDelay(now: now, deadline: now + reserve + 0.001)
+        #expect(shortened > 900_000 && shortened < 1_100_000)                                   // 1 ms left before the reserve
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: now + reserve) == 0)
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: now + 0.001) == 0)            // inside the reserve
+        #expect(DesktopRenderer.lateDrawDelay(now: now, deadline: now - 0.020) == 0)            // already past
+    }
+
     @Test func itRestsWhenIdleAndWakesForLocalChanges() throws {
         idle(DesktopRenderer.idleRefreshesBeforeRest - 1)
         #expect(!renderer.isResting)

@@ -24,6 +24,19 @@ struct AuthenticationTests {
         #expect(p.sessionKey == OracleVectors.srpSessionKey)
     }
 
+    /// A server public value with a leading zero byte arrives one byte short, because the Mac
+    /// writes integers at minimal length, and still enters u and M1 as 512 bytes, as on the Mac.
+    @Test func srpPadsAShortServerPublicValue() throws {
+        #expect(OracleVectors.srpShortB.count == 511)
+        let c = SRPChallenge(N: SRPGroup.N, g: [5], salt: OracleVectors.srpSalt, B: OracleVectors.srpShortB,
+                             iterations: OracleVectors.srpIterations, options: Array("mda=SHA-512".utf8))
+        let p = try SRPClient.respond(to: c, password: SecretBytes(OracleVectors.srpPassword), secretA: OracleVectors.srpA)
+        #expect(p.A == OracleVectors.srpExpectedA)
+        #expect(p.M1 == OracleVectors.srpShortBM1)
+        #expect(p.expectedM2 == OracleVectors.srpShortBM2)
+        #expect(p.sessionKey == OracleVectors.srpShortBSessionKey)
+    }
+
     @Test func challengeValidation() {
         let ok = SRPChallenge(N: SRPGroup.N, g: [5], salt: [UInt8](repeating: 1, count: 32), B: [1], iterations: 1000,
                               options: Array("mda=SHA-512".utf8))

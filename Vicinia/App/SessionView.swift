@@ -55,6 +55,15 @@ struct SessionView: View {
     /// Before this view is shown (see `SessionController.restore`).
     func restore(_ viewport: SessionController.Viewport) { controller.restore(viewport) }
 
+    /// Before this view is shown: its presenter asks the system for landscape
+    /// (see `SessionController.awaitsLandscape`). Returns what to call when
+    /// the system refuses that request, or it cannot be made.
+    func expectLandscape() -> @MainActor @Sendable () -> Void {
+        let controller = controller
+        controller.awaitsLandscape = true
+        return { controller.awaitsLandscape = false }
+    }
+
     /// The reconnection under way or given up, while it is shown.
     private var shownRetry: RetryRun? {
         guard source.live != nil, let run = controller.retryRun else { return nil }
@@ -112,8 +121,38 @@ struct SessionView: View {
             #endif
         }
         .ignoresSafeArea(.keyboard)
-        .overlay(alignment: .bottom) {
+        .overlay {
+            // One column for every notice, so none is laid over another: the
+            // audio notice and the file-transfer banner from the top, the
+            // others from the bottom, above the keyboard when it is shown.
+            let files = source.live != nil && ![.idle, .disconnecting, .failed].contains(controller.phase) ? controller.files : nil
+            let transfer = files?.notice ?? files?.activeSummary
             VStack(spacing: 0) {
+                ZStack(alignment: .top) {
+                    // The file-transfer banner lies just below the Mac's menu
+                    // bar, or below the audio notice when that reaches further;
+                    // higher only where the notices below leave no room for that.
+                    if transfer != nil { Color.clear.frame(width: 0).frame(maxHeight: controller.transferBannerInset) }
+                    // A rounded rectangle also holds the text when it wraps.
+                    if let notice = controller.toolbar.audioNotice {
+                        Text(notice.message)
+                            .font(.caption).multilineTextAlignment(.center)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+                            .padding()
+                    }
+                }
+                // File transfers: progress and how each one ended. It takes no
+                // touch, and no list is presented for it.
+                if let transfer {
+                    Text(transfer)
+                        .font(.caption).multilineTextAlignment(.center).lineLimit(2).truncationMode(.middle)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.regularMaterial, in: .rect(cornerRadius: 16))
+                        .padding(.horizontal)
+                        .accessibilityIdentifier("session.transferBanner")
+                }
+                Spacer(minLength: 0).layoutPriority(-1)
                 ZStack {
                     if controller.toolbar.showsHint {
                         VStack(spacing: 4) {
@@ -150,12 +189,6 @@ struct SessionView: View {
                         .font(.caption).multilineTextAlignment(.center)
                         .padding(8).background(.regularMaterial, in: .capsule).padding()
                 }
-                if source.live != nil, ![.idle, .disconnecting, .failed].contains(controller.phase), let files = controller.files,
-                   let line = files.notice ?? files.activeSummary {
-                    Text(line)
-                        .font(.caption).lineLimit(1).truncationMode(.middle)
-                        .padding(8).background(.regularMaterial, in: .capsule).padding()
-                }
             }
             .allowsHitTesting(false)
         }
@@ -163,7 +196,9 @@ struct SessionView: View {
             if source.live != nil, controller.phase == .streaming, let files = controller.files, let selection = files.macSelection {
                 MacSelectionChip(items: selection.items, onCopy: {
                     // Exactly the selection on screen; a replaced one is refused with a notice.
-                    if files.downloadMacSelection(selection) { controller.presentTransfers() }
+                    // The copy starts here and is followed in the banner: the list of
+                    // transfers is shown only when the person asks for it.
+                    files.downloadMacSelection(selection)
                 }, onDismiss: { files.dismissMacSelection() })
             }
         }
@@ -272,6 +307,9 @@ struct SessionView: View {
             if shown {
                 AccessibilityNotification.Announcement("\(String(localized: Self.hintTitle)). \(String(localized: Self.hintMessage))").post()
             }
+        }
+        .onChange(of: controller.toolbar.audioNotice) { _, notice in
+            if let notice { AccessibilityNotification.Announcement(notice.message).post() }
         }
         .onChange(of: controller.clipboard?.notice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice.message).post() }

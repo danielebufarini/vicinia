@@ -188,7 +188,7 @@ struct ProfileStoreTests {
     }
 
     /// The first session after migration: an adopted V1 profile has no audio
-    /// choice yet, so its binding carries none and the default applies.
+    /// choice yet, so its binding carries none and the default applies: off.
     @Test func aMigratedProfileCarriesNoAudioChoice() async throws {
         let d = Directory(), legacy = TestDefaults()
         defer { legacy.remove() }
@@ -199,7 +199,7 @@ struct ProfileStoreTests {
         let later = reopen(d, legacy: legacy.defaults)                    // the next launch reads the file
         let binding = later.binding(host: "192.0.2.47", username: "alice")
         #expect(binding.profileID == first.document.profiles.first?.id && binding.preferences.audio == nil)
-        #expect((binding.preferences.audio?.enabled ?? AudioPipeline.defaultEnabled) == true)
+        #expect((binding.preferences.audio?.enabled ?? AudioPipeline.defaultEnabled) == false)
     }
 
     @Test func aStoreThatCouldNotBeReadIsReportedOnTheConnectionScreen() {
@@ -1105,6 +1105,34 @@ struct ProfileStoreTests {
         let again = try #require(reopen(d).profile(id))
         #expect(again.name == "Office" && again.preferences.audio == AudioPreference(enabled: false))
         #expect(again.lastSuccessfulConnection != nil && again.hostTrustIdentifier == HostTrust.identifier(for: endpoint))
+    }
+
+    /// The tracking speed is one more choice of the same hierarchy: this Mac's
+    /// own, else the one for every Mac, else Normal. Never set, it is not in
+    /// the saved document at all, so a document saved before it existed reads
+    /// as Normal and one that never chose it is written as before.
+    @Test func theTrackingSpeedFollowsTheHierarchyAndIsAbsentUntilChosen() async throws {
+        #expect(TrackingPreference.Speed.normal.gain == 1)
+        #expect(TrackingPreference.Speed.slow.gain < 1 && TrackingPreference.Speed.fast.gain > 1)
+        let d = Directory()
+        let store = reopen(d)
+        let mac = try store.create(endpoint: Self.endpoint(Self.testHost()), username: "anna").get()
+        let other = try store.create(endpoint: Self.endpoint(Self.testHost()), username: "anna").get()
+        await store.flush()
+        let file = d.url.appending(path: "profiles.json")
+        #expect(try !String(contentsOf: file, encoding: .utf8).contains("tracking"))
+        #expect(try #require(store.binding(for: mac)).preferences.resolved(over: store.document.defaults).tracking == nil)
+
+        #expect(Self.failure(store.setDefaults(ProfilePreferences(tracking: TrackingPreference(speed: .fast)))) == nil)
+        #expect(Self.failure(store.setPreferences(mac, ProfilePreferences(tracking: TrackingPreference(speed: .slow)))) == nil)
+        await store.flush()
+        let again = reopen(d)
+        let own = try #require(again.binding(for: mac)), inherited = try #require(again.binding(for: other))
+        #expect(own.preferences.resolved(over: own.defaults).tracking?.speed == .slow)
+        #expect(inherited.preferences.tracking == nil && inherited.preferences.resolved(over: inherited.defaults).tracking?.speed == .fast)
+        // A choice of another feature made in a session leaves it as it is.
+        own.save(ProfilePreferences(audio: AudioPreference(enabled: true)))
+        #expect(again.profile(mac)?.preferences.tracking?.speed == .slow)
     }
 
     /// A session saves only what it changed, only for its own profile: another

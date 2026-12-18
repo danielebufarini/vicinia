@@ -386,6 +386,58 @@ struct ToolbarHintTests {
     }
 }
 
+@Suite("Mac audio notices")
+@MainActor
+struct ToolbarAudioNoticeTests {
+    /// The newest live timer of the notice's length (the gesture hint lasts as long).
+    private func audioTimer(_ timers: ManualSchedule) -> ManualSchedule.Entry? {
+        timers.live.last { $0.delay == SessionToolbar.audioNoticeDuration }
+    }
+
+    @Test func aSessionThatBeginsWithAudioOffIsToldOncePerInstallation() throws {
+        let timers = ManualSchedule(), store = TestDefaults()
+        defer { store.remove() }
+        let toolbar = makeToolbar(timers, defaults: store.defaults)
+        toolbar.audioIsOff()                             // before the first desktop: nothing shown, nothing recorded
+        #expect(toolbar.audioNotice == nil && !store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+        toolbar.sessionEstablished(offeringHint: false)
+        toolbar.audioIsOff()
+        #expect(toolbar.audioNotice == .off && store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+        timers.fire(try #require(audioTimer(timers)))
+        #expect(toolbar.audioNotice == nil && toolbar.isVisible) // the toolbar keeps its own timeout
+        // A later session, and a new launch reading the persisted domain: never again.
+        let later = makeToolbar(ManualSchedule(), defaults: UserDefaults(suiteName: store.suite)!)
+        later.sessionEstablished(offeringHint: false)
+        later.audioIsOff()
+        #expect(later.audioNotice == nil)
+    }
+
+    @Test func turningAudioOnRemindsEveryTimeAndTurningItOffSaysNothing() throws {
+        let timers = ManualSchedule(), store = TestDefaults()
+        defer { store.remove() }
+        let toolbar = makeToolbar(timers, defaults: store.defaults)
+        toolbar.sessionEstablished(offeringHint: false)
+        toolbar.audioIsOff()
+        let first = try #require(audioTimer(timers))
+        toolbar.audioChosen(true)                        // replaces what was shown and starts its own time
+        #expect(toolbar.audioNotice == .on && first.cancelled)
+        let reminder = try #require(audioTimer(timers))
+        timers.fire(first)                               // a cancelled callback that still runs is stale
+        #expect(toolbar.audioNotice == .on)
+        timers.fire(reminder)
+        #expect(toolbar.audioNotice == nil)
+        toolbar.audioChosen(true)                        // every time, not once
+        #expect(toolbar.audioNotice == .on)
+        toolbar.audioChosen(false)
+        #expect(toolbar.audioNotice == nil && audioTimer(timers) == nil)
+        toolbar.audioChosen(true)
+        toolbar.sessionEnded()
+        #expect(toolbar.audioNotice == nil && timers.live.isEmpty)
+        toolbar.audioChosen(true)                        // an ended session says nothing more
+        #expect(toolbar.audioNotice == nil && timers.live.isEmpty)
+    }
+}
+
 @Suite("Toolbar gesture, keyboard forwarding and accessibility")
 @MainActor
 struct ToolbarInputArbitrationTests {

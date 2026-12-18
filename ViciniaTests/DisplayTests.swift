@@ -3,6 +3,7 @@
 
 import Foundation
 import Testing
+import UIKit
 @testable import Vicinia
 
 @Suite("Dynamic display geometry")
@@ -55,6 +56,91 @@ struct DisplayTests {
             #expect(abs(inverse.x - center.x) < 0.00001 && abs(inverse.y - center.y) < 0.00001)
             #expect(t.desktopRect.minY <= vp.minY && t.desktopRect.maxY >= vp.maxY)
         }
+    }
+
+    /// Where the Mac's menu bar ends below the top of the useful viewport
+    /// while the desktop is shown whole: the letterbox above the desktop and
+    /// the desktop's scale count, a local zoom or pan does not.
+    @Test func theMenuBarsEndFollowsLetterboxAndScaleAndNotTheLocalZoom() {
+        let bar = ViewportTransform.macMenuBarHeight
+        // The desktop fills the viewport at one view point per logical point.
+        let exact = DesktopGeometry(logical: CGRect(x: 0, y: 0, width: 1164, height: 600),
+                                    backing: CGRect(x: 0, y: 0, width: 2328, height: 1200))
+        let viewport = CGRect(x: 0, y: 20, width: 1164, height: 600)
+        #expect(abs(ViewportTransform(geometry: exact, viewport: viewport).menuBarBottom - bar) < 1e-9)
+        #expect(abs(ViewportTransform(geometry: exact, viewport: viewport, zoom: 3, pan: CGPoint(x: 50, y: -200)).menuBarBottom - bar) < 1e-9)
+        // A wider desktop in a portrait viewport: half scale, letterboxed above and below.
+        let tall = CGRect(x: 0, y: 40, width: 582, height: 1000)
+        let fitted = ViewportTransform(geometry: exact, viewport: tall)
+        #expect(abs(fitted.menuBarBottom - ((1000 - 300) / 2 + bar / 2)) < 1e-9)
+    }
+
+    /// While the view needs more pixels than the Mac's display can have, the
+    /// Display menu says that the desktop is scaled to fit, and why; the note
+    /// is not a command, and it goes when the limit no longer holds.
+    @MainActor @Test func theDisplayMenuTellsWhenTheDesktopIsScaledToTheMacsLimit() throws {
+        let controller = SessionController()
+        defer { controller.stop() }
+        let view = DesktopView(frame: .zero)
+        controller.attach(view)
+        try #require(controller.renderer != nil)
+        let menu = SessionMenuControl(controller: controller, kind: .display)
+        func entries() -> [UIAction] { menu.refresh(); return (menu.menu?.children as? [UIAction]) ?? [] }
+        func show(_ points: CGSize, _ orientation: String) {
+            view.onGeometry?(ViewportGeometry(boundsPoints: points, displayScale: 2, safeArea: .zero,
+                                              drawablePixels: CGSize(width: points.width * 2, height: points.height * 2),
+                                              interfaceOrientation: orientation, maximumFramesPerSecond: 60))
+        }
+        show(CGSize(width: 1164, height: 600), "landscapeRight")
+        #expect(!controller.displayLimited && entries().map(\.title) == ["Retina", "More Space", "Fit"])
+        show(CGSize(width: 600, height: 1164), "portrait")                  // 2328 pixels tall: more than 2160
+        #expect(controller.displayLimited)
+        let limited = entries()
+        #expect(limited.map(\.title) == ["Retina", "More Space", "Fit", "Scaled to Fit"])
+        #expect(limited.last?.attributes.contains(.disabled) == true && limited.last?.subtitle?.contains("3840 × 2160") == true)
+        show(CGSize(width: 1164, height: 600), "landscapeRight")
+        #expect(!controller.displayLimited && entries().count == 3)
+    }
+
+    /// The place of the file-transfer banner is a value the session view
+    /// observes: it changes, and says so, when a desktop is presented and when
+    /// the view's geometry changes, with nothing else changing.
+    @MainActor @Test func theTransferBannersPlaceFollowsTheDesktopAndTheViewAndIsObserved() throws {
+        let controller = SessionController()
+        defer { controller.stop() }
+        let view = DesktopView(frame: .zero)
+        controller.attach(view)
+        let renderer = try #require(controller.renderer)
+        func show(_ points: CGSize) {
+            view.onGeometry?(ViewportGeometry(boundsPoints: points, displayScale: 2, safeArea: .zero,
+                                              drawablePixels: CGSize(width: points.width * 2, height: points.height * 2),
+                                              interfaceOrientation: "landscapeRight", maximumFramesPerSecond: 60))
+        }
+        /// Whether a view reading the banner's place is told that it changed.
+        func isTold(_ change: () -> Void) -> Bool {
+            nonisolated(unsafe) var told = false
+            withObservationTracking({ _ = controller.transferBannerInset }, onChange: { told = true })
+            change()
+            return told
+        }
+        let gap = SessionController.transferBannerGap
+        show(CGSize(width: 1164, height: 600))
+        #expect(controller.transferBannerInset == gap)                      // no desktop yet
+        // A desktop of the view's own shape is presented: its menu bar ends 24 points down.
+        let geometry = DesktopGeometry(logical: CGRect(x: 0, y: 0, width: 1164, height: 600),
+                                       backing: CGRect(x: 0, y: 0, width: 2328, height: 1200))
+        let layout = StripeLayout(rule: .codedStack, stripeCount: 4, canvasWidth: 2328, canvasHeight: 1200,
+                                  pictureWidth: 2336, pictureHeight: 304, cropTop: 0, visibleHeight: 304, geometry: geometry)
+        renderer.shown = DesktopSnapshot(updateSequence: 1, rtpTimestamp: 1, generation: 1, layout: layout,
+                                         stripes: [nil, nil, nil, nil], changedStripes: [], newestSubmitNanos: 0)
+        #expect(isTold { controller.phaseChanged(.streaming) })
+        #expect(abs(controller.transferBannerInset - (24 + gap)) < 1e-6)
+        // The view grows taller: the same desktop is letterboxed 100 points down.
+        #expect(isTold { show(CGSize(width: 1164, height: 800)) })
+        #expect(abs(controller.transferBannerInset - (100 + 24 + gap)) < 1e-6)
+        // The same geometry again changes nothing, and nothing is told.
+        #expect(!isTold { show(CGSize(width: 1164, height: 800)) })
+        #expect(abs(controller.transferBannerInset - (100 + 24 + gap)) < 1e-6)
     }
 
     /// Pointer wire coordinates use host backing pixels rather than logical

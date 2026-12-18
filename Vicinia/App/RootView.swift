@@ -248,6 +248,8 @@ struct RootView: View {
                 .padding(.vertical, 8).contentShape(.rect)       // a taller target than the text
         }
         .buttonStyle(.plain)
+        .focusable()                            // a hardware keyboard reaches each list's heading, and Return is its tap
+        .onKeyPress(.return) { tab = value; return .handled }
         .padding(.vertical, -8)
         .accessibilityAddTraits(shownTab == value ? [.isHeader, .isSelected] : [])
     }
@@ -482,6 +484,7 @@ struct RootView: View {
         let content = tileContent(profile)
         return Button { requestConnect(profile.id) } label: { label() }
             .buttonStyle(.plain)
+            .focusable()                        // a hardware keyboard reaches the card, and Return is its tap
             .onKeyPress(.return) { requestConnect(profile.id); return .handled }
             .contextMenu {
                 Button("Connect", systemImage: "play.display") { requestConnect(profile.id) }
@@ -511,6 +514,7 @@ struct RootView: View {
         let content = nearbyContent(mac)
         return Button { requestConnect(mac) } label: { label() }
             .buttonStyle(.plain)
+            .focusable()
             .onKeyPress(.return) { requestConnect(mac); return .handled }
             .contextMenu {
                 Button("Connect", systemImage: "play.display") { requestConnect(mac) }

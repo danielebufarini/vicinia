@@ -544,6 +544,9 @@ final class RenderStats: Sendable {
         var cursorDrawsWithoutTime = 0
         /// A frame deferred for pending input that was not drawn before the next display tick.
         var lateDrawsMissed = 0
+        /// Frames drawn sooner than `DesktopRenderer.lateDrawNanos` after their
+        /// callback, to keep the render reserve before the link's deadline.
+        var lateDrawsShortened = 0
         /// Samples since the last `collect()`; appended on the measured paths.
         var fresh = Samples()
     }

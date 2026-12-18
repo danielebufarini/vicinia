@@ -184,8 +184,10 @@ final class AudioPipeline: @unchecked Sendable {
         var starts = 0, restarts = 0, interruptions = 0, mediaServicesResets = 0, configurationChanges = 0
     }
 
-    /// Audio is enabled by default for new connections.
-    static let defaultEnabled = true
+    /// Off unless the person turned it on, for one Mac or for every Mac:
+    /// while audio is on its output runs for the whole session, also when
+    /// the Mac is silent, and that uses battery.
+    static let defaultEnabled = false
     /// The device decodes the host's format (probed once, by decoding).
     static let canDecode: Bool = (try? AACELDDecoder()) != nil
     static let queue = DispatchQueue(label: "it.danielebufarini.vicinia.audio", qos: .userInteractive)
@@ -255,8 +257,9 @@ final class AudioPipeline: @unchecked Sendable {
     private var onState: (@Sendable (State) -> Void)?
     private(set) var counters = Counters()
 
-    /// `makeDecoder`: tests substitute a device without the codec.
-    init(enabled: Bool = AudioPipeline.defaultEnabled,
+    /// `enabled`: a session passes the person's choice, or `defaultEnabled`
+    /// when there is none. `makeDecoder`: tests substitute a device without the codec.
+    init(enabled: Bool = true,
          session: any AudioSessionControlling = SystemAudioSession(), output: Output = .device,
          makeDecoder: @escaping @Sendable () throws -> AACELDDecoder = { try AACELDDecoder() },
          decodeAccessUnit: @escaping @Sendable (AACELDDecoder, Data) throws -> AVAudioPCMBuffer = { try $0.decode($1) },

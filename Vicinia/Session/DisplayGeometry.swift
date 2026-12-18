@@ -87,6 +87,16 @@ struct ViewportTransform: Equatable, Sendable {
         return CGPoint(x: geometry.logical.minX + (p.x - desktopRect.minX) / desktopRect.width * geometry.logical.width,
                        y: geometry.logical.minY + (p.y - desktopRect.minY) / desktopRect.height * geometry.logical.height)
     }
+    /// The usual height of the Mac's menu bar, in logical desktop points.
+    static let macMenuBarHeight: CGFloat = 24
+    /// How far below the top of the useful viewport the Mac's menu bar ends
+    /// while the desktop is shown whole (no local zoom or pan), in view
+    /// points: letterboxing above the desktop and the desktop's scale count.
+    var menuBarBottom: CGFloat {
+        let whole = ViewportTransform(geometry: geometry, viewport: viewport)
+        return whole.desktopRect.minY - viewport.minY
+            + Self.macMenuBarHeight / geometry.logical.height * whole.desktopRect.height
+    }
     /// A view-point displacement in logical desktop points: the scale of
     /// `desktopPoint(fromView:)` without its origin, so local zoom, letterboxing
     /// and the remote logical/backing ratio apply exactly as they do to positions.

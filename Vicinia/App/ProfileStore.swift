@@ -40,6 +40,25 @@ struct PointerPreference: Codable, Hashable, Sendable {
     var mode: Mode
 }
 
+/// How far the pointer travels for a relative movement that Vicinia turns
+/// into pointer motion itself: a finger in Trackpad mode and a locked mouse,
+/// whose movement the system reports raw. A pointing device that moves the
+/// system's own pointer follows the system's tracking speed instead.
+struct TrackingPreference: Codable, Hashable, Sendable {
+    enum Speed: String, Codable, Sendable {
+        case slow, normal, fast
+        /// Normal is exactly 1: the movement as it always was.
+        var gain: CGFloat {
+            switch self {
+            case .slow: 0.5
+            case .normal: 1
+            case .fast: 2
+            }
+        }
+    }
+    var speed: Speed
+}
+
 struct ClipboardPreference: Codable, Hashable, Sendable {
     var automaticSync: Bool
 }
@@ -56,6 +75,8 @@ struct ProfilePreferences: Codable, Equatable, Sendable {
     var audio: AudioPreference?
     var display: DisplayPreference?
     var pointer: PointerPreference?
+    /// Not set, as in every document saved before it existed, means Normal.
+    var tracking: TrackingPreference?
     var clipboard: ClipboardPreference?
     var connection: ConnectionPreference?
 
@@ -65,7 +86,8 @@ struct ProfilePreferences: Codable, Equatable, Sendable {
     /// connection from the Mac's own preferences only.
     func resolved(over defaults: ProfilePreferences) -> ProfilePreferences {
         ProfilePreferences(audio: audio ?? defaults.audio, display: display ?? defaults.display,
-                           pointer: pointer ?? defaults.pointer, clipboard: clipboard ?? defaults.clipboard,
+                           pointer: pointer ?? defaults.pointer, tracking: tracking ?? defaults.tracking,
+                           clipboard: clipboard ?? defaults.clipboard,
                            connection: connection ?? defaults.connection)
     }
 

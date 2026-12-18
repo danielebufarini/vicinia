@@ -1531,6 +1531,40 @@ struct RadialAudioCoexistenceTests {
         #expect(!controller.toolbar.isMenuOpen && timers.live.count == 1 && timers.live.first?.delay == .seconds(5))
     }
 
+    /// The controls on screen follow the display limit: the Display menu
+    /// gains and loses its note while it is shown, when nothing else that the
+    /// controls show has changed.
+    @Test func theDisplayMenuOnScreenFollowsTheDisplayLimit() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = SafeAreaTestWindow(windowScene: scene, frame: CGRect(x: 0, y: 0, width: 1194, height: 834), safeAreaInsets: .zero)
+        let timers = ManualSchedule(), controller = SessionController(toolbar: makeRadialToolbar(timers))
+        defer { controller.stop() }
+        let desktop = DesktopView(frame: .zero)
+        controller.attach(desktop)
+        try #require(controller.renderer != nil)
+        func show(_ points: CGSize, _ orientation: String) {
+            desktop.onGeometry?(ViewportGeometry(boundsPoints: points, displayScale: 2, safeArea: .zero,
+                                                 drawablePixels: CGSize(width: points.width * 2, height: points.height * 2),
+                                                 interfaceOrientation: orientation, maximumFramesPerSecond: 60))
+        }
+        show(CGSize(width: 1164, height: 600), "landscapeRight")
+        controller.toolbar.sessionEstablished(offeringHint: false)
+        let host = UIHostingController(rootView: SessionRadialControlsOverlay(controller: controller, showsAudio: false, onClose: {}))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        func entries() -> [String] {
+            findViews(SessionMenuControl.self, in: host.view).first { $0.accessibilityIdentifier == "radial.display" }?
+                .menu?.children.map(\.title) ?? []
+        }
+        try #require(await settleWindow(window) { entries() == ["Retina", "More Space", "Fit"] })
+        show(CGSize(width: 600, height: 1164), "portrait")                  // 2328 pixels tall: more than 2160
+        try #require(controller.displayLimited)
+        #expect(await settleWindow(window) { entries() == ["Retina", "More Space", "Fit", "Scaled to Fit"] })
+        show(CGSize(width: 1164, height: 600), "landscapeRight")
+        #expect(await settleWindow(window) { entries() == ["Retina", "More Space", "Fit"] })
+    }
+
     @Test(arguments: [
         (CGSize(width: 420, height: 912), UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0), false),
         (CGSize(width: 912, height: 420), UIEdgeInsets(top: 0, left: 68, bottom: 20, right: 68), false),
@@ -1604,6 +1638,8 @@ struct RadialAudioCoexistenceTests {
         try? HostKeyPinStore.forget(host: Self.pinHost)
         let directory = FileManager.default.temporaryDirectory.appending(path: "vicinia-radial-audio-\(UUID().uuidString)")
         let store = ProfileStore(directory: directory, legacyDefaults: nil)
+        // The person turned Mac audio on for every Mac; this Mac has no choice of its own yet.
+        try store.setDefaults(ProfilePreferences(audio: AudioPreference(enabled: true))).get()
         let binding = store.binding(host: Self.pinHost, username: "tester")
         let otherID = try store.create(endpoint: ConnectionEndpoint(host: "other.invalid", port: ConnectionEndpoint.defaultPort),
                                        username: "tester").get()

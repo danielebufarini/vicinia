@@ -173,7 +173,7 @@ The challenge payload contains:
 | SRP modulus N | `u16 length`, bytes |
 | Generator g | `u16 length`, bytes |
 | Salt | `u8 length`, bytes |
-| Server public value B | `u16 length`, bytes |
+| Server public value B | `u16 length`, bytes; 512 or fewer, see below |
 | PBKDF2 iteration count | `u64` |
 | Options | `u16 length`, bytes; includes `mda=SHA-512` |
 
@@ -190,18 +190,51 @@ The implemented calculations are:
 x  = H(salt || H(":" || PBKDF2-HMAC-SHA512(password, salt, iterations, 128)))
 k  = H(N || PAD(g))
 A  = g^a mod N
-u  = H(PAD(A) || B_wire)
+u  = H(PAD(A) || PAD(B))
 S  = (B - k * g^x)^(a + u*x) mod N
 K  = H(PAD(S))
-M1 = H((H(N) XOR H(PAD(g))) || H(empty) || salt || PAD(A) || B_wire || K)
+M1 = H((H(N) XOR H(PAD(g))) || H(empty) || salt || PAD(A) || PAD(B) || K)
 M2 = H(PAD(A) || M1 || K)
 wrap_key = first 16 bytes of SHA-256(K)
 ```
 
-`B_wire` is the server's public value exactly as received, without additional
-padding. Hashes used in modular arithmetic are interpreted as big-endian
-integers. The client validates the group, generator and challenge parameters,
-and rejects degenerate public values and computations.
+Hashes used in modular arithmetic are interpreted as big-endian integers. The
+client validates the group, generator and challenge parameters, and rejects
+degenerate public values and computations.
+
+`PAD(B)` is not always what arrives. The Mac writes the integers of the
+challenge at minimal length, without leading zero bytes, and computes its side
+of the proof over the 512-byte values. When the most significant byte of `B`
+is zero, `B` arrives as 511 bytes or fewer and the challenge payload is shorter
+by the same amount. The client accepts any length from 1 to 512 bytes and pads
+`B` to 512 bytes in `u` and `M1`. A proof computed over the shorter bytes as
+received does not match the Mac's.
+
+The grounds for this are of four kinds:
+
+- **Host behavior, established on macOS 27.3.** Static inspection of the
+  Screen Sharing host shows that it takes the length of each integer from its
+  significant bytes and verifies the proof with the system SRP library under
+  that library's default conventions. Called offline in the same way, with
+  synthetic accounts, the library accepted the calculation above for 511-byte
+  and 512-byte values of `B`, and refused a proof in which `u` or `M1` used
+  the 511-byte form. It also accepted the calculation when `A` or `S` began
+  with a zero byte. Other macOS releases were not examined.
+- **Observed challenge lengths.** With the 32-byte salt and the 80-byte
+  options string of the tested hosts, the challenge payload is 1155 bytes for
+  a 512-byte `B`. It was 1155 bytes in every recorded session but one, and
+  1154 bytes in one session with a macOS 27.3 host.
+- **Expected frequency, calculated.** `B` is in effect uniformly distributed
+  below N, whose most significant byte is `FF`. About one challenge in 256
+  should carry a 511-byte `B`, and about one in 65,536 a shorter one. The
+  recorded sessions are too few to measure this.
+- **Attribution of the 1154-byte challenge, inferred.** In that session the
+  client hashed `B` as received, and the Mac answered a correct password with
+  the failure envelope described below. The value of `B` was not recorded.
+  That the missing byte was its leading zero, and that the mismatch caused the
+  rejection, follows from the field lengths and from the offline result, not
+  from that session's values. A sign-in with a short `B` and the padded
+  calculation has not yet been observed against a Mac.
 
 The second client envelope (`c2s2`) is 1080 bytes including its length prefix:
 
@@ -221,7 +254,9 @@ The final successful proof payload starts with `u8 64`, 64 bytes of M2,
 `u8 random_length` and the server random bytes. A four-byte RFB SecurityResult
 follows the envelope. Both a zero result and a matching M2 are required.
 A wrong password on the observed macOS 27.2.1 host produced a short failure
-envelope (`total_length = 6`, `u32 step`, `u16 0`) without a server proof.
+envelope (`total_length = 6`, `u32 step`, `u16 0`) without a server proof. A
+macOS 27.3 host sent the same envelope in the session with the 1154-byte
+challenge described above.
 
 ### Client initialization
 
@@ -239,6 +274,15 @@ copy (`0x22`) is bit `0x20` of bitmap byte 4, at name offset 10. An ordinary
 name or a truncated prefix declares no supported messages to Vicinia. The
 client treats server flag bit 0 as an observe-only restriction for file copy.
 The wider meaning of the flags word is unknown.
+
+A Mac running macOS 27.3 was observed to send the flags word `0x00000052` and
+the bitmap `BF F6 E7 2F EE` followed by eleven zero bytes. By the rule above
+it declares 30 message types: `0x00`, `0x02`–`0x0B`, `0x0D`, `0x0E`,
+`0x10`–`0x12`, `0x15`–`0x17`, `0x1A`, `0x1C`–`0x22` and `0x24`–`0x26`. A
+declared type says only that the host accepts the message on this connection.
+Vicinia relies on the declaration for `0x17` and `0x22` alone; what the host
+does with a declared type that Vicinia never sends, `0x25` and `0x26` among
+them, has not been established.
 
 The next message is ViewerInfo (`0x21`, 66 bytes):
 
@@ -995,6 +1039,11 @@ its display loop between updates saves work only in those intervals. The
 purpose of these follow-up updates and the cause of the recurrence are not
 established.
 
+On one Mac running macOS 27.3, a window that kept animating sent 15 to 30
+updates per second to the client even while another window covered it
+completely, so the picture on the client did not change. In that case the
+desktop looked still on the client and was not a quiet one.
+
 #### One picture per update
 
 The host can also send the desktop as one picture per update. This was observed
@@ -1058,6 +1107,15 @@ access unit, without RFC 3640 AU headers. The observed format is:
 
 The access units do not need ADTS headers. Silence can arrive as ordinary
 four-byte access units. The 480-sample framing matters when setting up a decoder.
+
+With one Mac running macOS 27.3, the host kept sending audio packets while
+the Mac made no sound. With the system AAC-ELD decoder, the four-byte unit
+decoded to samples that are exactly zero, and after a sound the decoded output
+was exactly zero by the fourth such unit. In that observation silence could
+be told from sound on the decoded samples; other hosts and decoders were not
+checked.
+Whether the host ever stops the audio stream during a long silence is not
+established.
 
 Audio is requested in the offer using field 4 of the audio description. The
 value 24,191 requests the native audio bitrate configuration; the host chooses
@@ -1354,6 +1412,96 @@ research suggests that the host may infer repeat clicks for undeclared events.
 The host's full click-count reconstruction and its behavior across other
 modalities and macOS versions remain unverified.
 
+### Text and character keys
+
+The key path has no message for a string. Text reaches the Mac one KeyEvent
+pair (down, then up) per character, and the keysym says which character:
+
+| Character | Keysym |
+| --- | --- |
+| U+0020–U+007E and U+00A0–U+00FF | The code point itself |
+| Any other character of the Basic Multilingual Plane | `0x01000000` + the UTF-16 code unit |
+| A character beyond the Basic Multilingual Plane | Two KeyEvent pairs, one for each UTF-16 surrogate unit, as `0x01000000` + the unit |
+| Return, Tab, Backspace, Escape | `0xff0d`, `0xff09`, `0xff08`, `0xff1b` |
+
+The host handles a character keysym in one of two ways:
+
+- If the Mac's active keyboard layout has a key for the character, the host
+  presses that key with the Shift and Option the layout needs. These replace
+  the client's own Shift and Option unless Command is held. A capital letter
+  therefore needs no Shift from the client, and a character sent while the
+  client holds Option is typed as that character, not as an Option
+  combination.
+- Otherwise the host enters the character directly: the application receives
+  a key event that carries the character and no layout key (key code 0).
+  While the Mac has secure keyboard input on, as in a password field, the
+  host does not enter such characters; only characters of the active layout
+  are typed there.
+
+While Command is held, the host presses the layout key of the character and
+keeps the client's modifiers as they are.
+
+One consequence concerns Control without Command. Shift comes from the
+character, so Control–Shift–A has to be sent as the capital `A` (`0x41`).
+Sent as `a` (`0x61`) with the Shift keysym held, it arrives as Control–A.
+
+Keys that type no character use the keysyms below. The last column is the
+macOS virtual key code that the receiving application reported.
+
+| Key | Keysym | Key code observed |
+| --- | --- | --- |
+| Home, End | `0xff50`, `0xff57` | 115, 119 |
+| Page Up, Page Down | `0xff55`, `0xff56` | 116, 121 |
+| Forward Delete | `0xffff` | 117 |
+| Keypad Enter | `0xff8d` | 76 |
+| Clear (keypad) | `0xff0b` | 71 |
+| F1–F20 | `0xffbe`–`0xffd1` | F5 96, F6 97, F16 106 |
+
+#### Key repeat
+
+The host does not repeat a held key: between a key-down and its key-up it
+produces one key event. A client that wants a held key to repeat sends
+further key-downs of the same keysym, without a key-up in between. The host
+marks each of them as an automatic repeat, and the Mac then treats the key as
+one held on its own keyboard. The standard text view, for example, enters a
+held letter once and repeats a held hyphen, as it does for the Mac's keyboard.
+
+#### What Vicinia sends
+
+Text from the system keyboard is composed first (a letter followed by a
+combining accent becomes the single accented character where one exists) and
+then sent one character at a time, as above. A physical key that types a
+character is sent as that character: the one the keyboard layout of the
+iPhone or iPad produces with the modifiers held, or, in a Command or Control
+shortcut, the one it produces without them. The modifiers of Vicinia's
+keyboard accessory count with those of the keyboard. When Shift is in effect
+without Command and the character does not carry it yet (Shift comes from the
+accessory, or Control is held), a letter is sent as its capital. An accent
+key that waits for a letter (a dead key) sends nothing by itself, and the
+next key is sent as the accented character it completes. When the two do not
+combine, the accent and the character are sent one after the other.
+
+A physical key held down repeats after 0.5 s, then every 1/15 s, as further
+key-downs of its keysym. Modifier keys do not repeat, one key repeats at a
+time, and a repeat is skipped while earlier input is still waiting to be
+sent, so repeats never queue up behind a slow connection.
+
+Vicinia does not send Caps Lock: the capital letters it produces are sent as
+characters. It does not send the Fn or Globe key either.
+
+| Finding | Basis |
+| --- | --- |
+| The keysym forms, the two ways the host enters a character, the replacement of Shift and Option, the secure-input rule, the keysyms of the keys that type nothing, and the absence of a repeat in the host | Static inspection of the Screen Sharing host of macOS 27.3. Other macOS releases are unverified. |
+| ASCII with programming symbols, accented Latin letters, and other characters of the Basic Multilingual Plane (€, typographic quotes and dashes, ł, Greek, Chinese, Japanese, symbols) arrive unchanged | An iPad session with a Mac running macOS 27.3 with the U.S. keyboard layout. The text was read back from a standard text view and from a text field of the system browser engine. 250 characters delivered at once arrived complete and in order in under one second. |
+| Characters beyond the Basic Multilingual Plane (an emoji, a mathematical letter) arrive as one character each | The same session, in the standard text view and in the browser-engine text field. Other applications are unverified. |
+| The secure-input rule | The same session, in a password field: `abc123` was entered; of `ał€b`, the `ł` was not. |
+| Control–Shift–letter | The same session: the capital arrived as Control–Shift–A and moved the selection; the small letter with Shift held arrived as Control–A. |
+| Key repeat | The same session: 18 key-downs in 1.6 s, 17 of them marked as repeats by the Mac, 65–68 ms apart after the first 530 ms. |
+| Keys that type nothing; Command shortcuts (select all, copy, cut, paste, undo, redo, save, application switcher, Spotlight); Option–Left; Shift–Left | The same session. |
+| A physical keyboard | A Bluetooth keyboard with an Italian layout on the same iPad: accented letters, symbols typed with Option (`~ € { } [ ] @ #`), dead accents, Caps Lock, Command shortcuts, Option–Left, Shift–Left, F5, Forward Delete and key repeat reached the Mac as described. iPadOS did not pass Fn with an arrow key to the app. Other keyboards and layouts, and the iPhone, are unverified. |
+| The keysyms Vicinia sends | Automated tests of the text conversion, of the physical-key mapping and of the repeat, including the encoded KeyEvent messages received by a simulated host. |
+| A physical keyboard together with the keyboard accessory; an accent key followed by a key it does not combine with | The same Bluetooth keyboard and iPad with a Mac running macOS 27.3: Shift, Command and Control of the accessory with a letter key, Control of the accessory with Shift of the keyboard (Control–Shift–A), and a dead acute accent followed by `x`, which arrived as `´x`. The iPhone is unverified. |
+
 ### Keyboard modifiers
 
 Modifier keys use the same KeyEvent as every other key. The message carries
@@ -1426,8 +1574,8 @@ The following are Vicinia's client policies, not host requirements:
 
 - Pointer movement alone does not send a modifier.
 - An accessory arrow that repeats while held is sent as separate down and up
-  pairs. The key is never left down on the Mac, so the host's own key repeat
-  cannot add keystrokes and a lost release cannot leave a key down.
+  pairs. The key is never left down on the Mac, so a lost release cannot
+  leave a key down.
 - When the keyboard accessory and a physical key hold the same modifier, the
   Mac receives one key-down and one key-up.
 - When input is reset, for example after a loss of focus or during input
@@ -1441,7 +1589,8 @@ The evidence behind these statements differs:
 | The interpretation of each keysym in the table above | Static inspection of the keyboard mapping in the Screen Sharing host of macOS 27.2.1. Other macOS releases are unverified. |
 | The keysyms Vicinia sends and their order, including modified keystrokes and drags | Automated tests that check the encoded KeyEvent and pointer messages received by a simulated host. |
 | Option, Command, Shift and Control from the keyboard accessory | Physical interoperability from an iPad and an iPhone with a Mac running macOS 27.2.1, including Option–Left and Command–Left Arrow, same-volume Finder copies with an Option-drag in Direct and Trackpad modes, Command shortcuts, Shift selection and Control-click. |
-| Option on a physical keyboard | Static host evidence and automated tests only. Delivery from a physical keyboard and its interoperability with the Mac remain unverified. |
+| Option on a physical keyboard | Physical interoperability from a Bluetooth keyboard on an iPad with a Mac running macOS 27.3: Option–Left moved the insertion point by one word. |
+| Shift_L, Control_L, Meta_L, Meta_R and Super_L on macOS 27.3 | The modifier state reported to the receiving application in an iPad session with a Mac running macOS 27.3: Shift, Control, Option, Option and Command. |
 
 ### Precision scrolling
 
@@ -1788,9 +1937,10 @@ In particular, it does not establish:
 - Second-video, multiple-display, HDR or other HPSS modes.
 - Folder or link transfers, pause and continue, client-started drags,
   the complete drag pasteboard, or fulfillment of pasteboard promises.
-- Full Unicode keyboard input, IME composition or all login-window transitions.
-- The Fn or Globe key, or the host's interpretation of modifier keysyms on
-  macOS releases other than 27.2.1.
+- Input methods that compose text before entering it, dictation, the emoji
+  and non-Latin system keyboards, or all login-window transitions.
+- The Fn or Globe key, or the host's interpretation of keysyms on macOS
+  releases other than those named with each finding.
 - The host's internal click-count reconstruction and the complete meaning of
   the pointer and precision-scroll fields whose semantics remain unknown.
 - The complete HEVC trailer syntax, end-of-update support in other profiles,
@@ -1812,7 +1962,8 @@ source includes HEVC LTRP and desktop update finalization, AAC-ELD audio,
 clipboard exchange and file copy in both directions. Vicinia 2.1 adds the
 keyboard modifier behavior described above. Later source adds the
 receiver-report statistics, the stripe-count check and the rate-report
-feedback rules. The source and
+feedback rules. Vicinia 2.2.2 adds the character keysyms, the key repeat and
+the padded SRP proof described above. The source and
 test coverage establish what the client implements. Physical interoperability
 and observed wire behavior retain the scope stated in each section.
 

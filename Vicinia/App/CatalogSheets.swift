@@ -495,10 +495,11 @@ extension ProfilePreferences {
         audio: AudioPreference(enabled: AudioPipeline.defaultEnabled),
         display: DisplayPreference(profile: .retina),
         pointer: PointerPreference(mode: .trackpad),
+        tracking: TrackingPreference(speed: .normal),
         clipboard: ClipboardPreference(automaticSync: ClipboardBridge.defaultAutomaticSync))
 }
 
-/// Pointer, display, audio and clipboard choices; Default leaves a choice
+/// Pointer, tracking speed, display, audio and clipboard choices; Default leaves a choice
 /// unset (nil), so the next level applies and nothing is copied.
 struct PreferencesSection: View {
     let title: LocalizedStringKey
@@ -513,6 +514,12 @@ struct PreferencesSection: View {
                 Text("Default (\(Self.title(inherited.pointer)))").tag(PointerPreference?.none)
                 Text("Trackpad").tag(PointerPreference?.some(PointerPreference(mode: .trackpad)))
                 Text("Direct").tag(PointerPreference?.some(PointerPreference(mode: .direct)))
+            }
+            Picker("Tracking Speed", selection: $preferences.tracking) {
+                Text("Default (\(Self.title(inherited.tracking)))").tag(TrackingPreference?.none)
+                Text("Slow").tag(TrackingPreference?.some(TrackingPreference(speed: .slow)))
+                Text("Normal").tag(TrackingPreference?.some(TrackingPreference(speed: .normal)))
+                Text("Fast").tag(TrackingPreference?.some(TrackingPreference(speed: .fast)))
             }
             Picker("Display", selection: $preferences.display) {
                 Text("Default (\(Self.title(inherited.display)))").tag(DisplayPreference?.none)
@@ -538,6 +545,14 @@ struct PreferencesSection: View {
 
     static func title(_ pointer: PointerPreference?) -> String {
         pointer?.mode == .direct ? String(localized: "Direct") : String(localized: "Trackpad")
+    }
+
+    static func title(_ tracking: TrackingPreference?) -> String {
+        switch tracking?.speed {
+        case .slow: String(localized: "Slow")
+        case .fast: String(localized: "Fast")
+        default: String(localized: "Normal")
+        }
     }
 
     static func title(_ display: DisplayPreference?) -> String {

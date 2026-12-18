@@ -57,8 +57,10 @@ import UIKit
     }
 }
 
+/// Its sessions are kept in the background on purpose: an app activation
+/// another suite's test posts must not reach them.
 @MainActor
-@Suite("A session that loses its window", .serialized)
+@Suite("A session that loses its window", .serialized, .appLifecycleExclusive)
 struct SessionResumeTests {
     private static let pinHost = "127.0.0.76"
     private let rigs = SessionControlTests()
@@ -746,7 +748,7 @@ struct SessionResumeTests {
             #expect(c.handOver(to: request(id, run: nil)) == nil)            // a connection the person asked for
             #expect(c.handOver(to: request(other, run: run)) == nil)         // another Mac
             left = c.handOver(to: request(id, run: run))
-            #expect(left == SessionController.Viewport(profileID: id, display: .retina, local: local))
+            #expect(left == SessionController.Viewport(profileID: id, display: .retina, trackpad: true, local: local, cursor: nil))
             c.stop()                                                         // closed afterwards: what it left is what it had
             #expect(c.handOver(to: request(id, run: run)) == left)
             run.end()
@@ -783,12 +785,13 @@ struct SessionResumeTests {
         let d = Directory(), clock = ManualClock()
         let (store, id) = try savedProfile(d)
         let given = SessionController.Viewport(
-            profileID: id, display: .moreSpace,
-            local: DesktopRenderer.LocalViewport(geometry: FakeControlPeer.geometry, zoom: 3, pan: CGPoint(x: 10, y: 5)))
+            profileID: id, display: .moreSpace, trackpad: false,
+            local: DesktopRenderer.LocalViewport(geometry: FakeControlPeer.geometry, zoom: 3, pan: CGPoint(x: 10, y: 5)),
+            cursor: CGPoint(x: 100, y: 50))
         try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, profile: store.binding(for: id),
                                       retryClock: clock.clock, restoring: given) { rig in
             let c = rig.controller
-            #expect(c.profile == .moreSpace && c.renderer?.restoring == given.local)
+            #expect(c.profile == .moreSpace && !c.trackpad && c.renderer?.restoring == given.local)
             let run = RetryRun(intent: intent(id), slot: c.slot, clock: clock.clock, reconnect: { _ in })
             let next = LiveRequest(endpoint: Self.endpoint, username: "tester", password: SecretBytes("pw"),
                                    profile: store.binding(for: id), retryRun: run)
@@ -797,7 +800,105 @@ struct SessionResumeTests {
             #expect(c.handOver(to: next) == given)
         }
         try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, profile: store.binding(for: id)) { rig in
-            #expect(rig.controller.profile == .retina && rig.controller.renderer?.restoring == nil)
+            #expect(rig.controller.profile == .retina && rig.controller.trackpad && rig.controller.renderer?.restoring == nil)
+        }
+    }
+
+    /// The first desktop of a session, shown as the renderer shows it before
+    /// the session reports it presented.
+    private func showFirstDesktop(_ rig: SessionControlTests.ControllerRig) async throws {
+        let layout = StripeLayout(rule: .codedStack, stripeCount: 4, canvasWidth: 2328, canvasHeight: 1200,
+                                  pictureWidth: 2336, pictureHeight: 304, cropTop: 0, visibleHeight: 304)
+        let c = rig.controller, mailbox = c.mailbox, session = rig.session
+        c.renderer?.shown = DesktopSnapshot(updateSequence: 1, rtpTimestamp: 1, generation: 77, layout: layout,
+                                            stripes: [nil, nil, nil, nil], changedStripes: [], newestSubmitNanos: 0)
+        try #require(await eventually(.seconds(2)) {
+            mailbox.reset(generation: 77, layout: layout)
+            await session.markPresented(DesktopPresentation(generation: 77, offerID: 1, geometry: FakeControlPeer.geometry,
+                                                            nanos: DispatchTime.now().uptimeNanoseconds))
+            return await MainActor.run { c.inputReady && c.phase == .streaming }
+        })
+    }
+
+    /// The pointer is drawn from the first desktop on, before any input: at
+    /// the desktop's centre, where the first movement starts from. A
+    /// reconnection goes on in the pointer mode the lost session had, with
+    /// the pointer where it was; on another desktop it is at the centre.
+    /// Nothing of it is sent to the Mac.
+    @Test func thePointerIsShownFromTheFirstDesktopAndAReconnectionKeepsItsPlaceAndMode() async throws {
+        let d = Directory(), clock = ManualClock(), attempts = RetryAttempts(clock)
+        let (store, id) = try savedProfile(d)
+        let centre = CGPoint(x: FakeControlPeer.geometry.logical.midX, y: FakeControlPeer.geometry.logical.midY)
+        var left: SessionController.Viewport?
+        try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, profile: store.binding(for: id),
+                                      retryClock: clock.clock, reconnect: attempts.reconnect) { rig in
+            let c = rig.controller, renderer = try #require(c.renderer)
+            #expect(c.trackpad && renderer.cursorPoint == nil)               // no desktop yet: nothing to draw it on
+            let before = await rig.peer.received.count
+            try await showFirstDesktop(rig)
+            #expect(renderer.cursorPoint == centre)
+            // The first movement starts from where the pointer is drawn.
+            rig.view.onInput?(.relative(CGPoint(x: 10, y: 0)))
+            let moved = try #require(renderer.cursorPoint)
+            #expect(moved.x > centre.x && moved.y == centre.y)
+            await c.inputTask?.value
+            try #require(await eventually { await !rig.peer.pointerMasks(from: before).isEmpty })
+            #expect(await rig.peer.pointerMasks(from: before) == [0])        // that movement only: placing sent nothing
+            c.trackpad = false                                               // changed in the session
+            await rig.peer.hangUp()
+            try #require(await eventually { c.phase == .failed })
+            let run = try #require(c.retryRun)
+            left = c.handOver(to: LiveRequest(endpoint: Self.endpoint, username: "tester", password: SecretBytes("pw"),
+                                              profile: store.binding(for: id), retryRun: run))
+            #expect(left?.trackpad == false && left?.cursor == moved)
+            run.end()
+        }
+        let viewport = try #require(left), place = try #require(viewport.cursor)
+        // The same desktop: the mode from the start, the pointer where it was.
+        try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, profile: store.binding(for: id),
+                                      restoring: viewport) { rig in
+            let c = rig.controller
+            #expect(!c.trackpad && c.renderer?.cursorPoint == nil)
+            try await showFirstDesktop(rig)
+            #expect(c.renderer?.cursorPoint == place && !c.trackpad)
+        }
+        // Another desktop: the mode is kept, the pointer is at this desktop's centre.
+        let elsewhere = SessionController.Viewport(
+            profileID: id, display: viewport.display, trackpad: false,
+            local: DesktopRenderer.LocalViewport(geometry: DesktopGeometry(logical: CGRect(x: 0, y: 0, width: 2000, height: 1200),
+                                                                           backing: CGRect(x: 0, y: 0, width: 4000, height: 2400)),
+                                                 zoom: 1, pan: .zero),
+            cursor: CGPoint(x: 1900, y: 1100))
+        try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, profile: store.binding(for: id),
+                                      restoring: elsewhere) { rig in
+            try await showFirstDesktop(rig)
+            #expect(rig.controller.renderer?.cursorPoint == centre && !rig.controller.trackpad)
+        }
+    }
+
+    /// A start waits for landscape only while its view's request for it is
+    /// pending: a view that asked for nothing (a reconnection shown in
+    /// place), or whose request the system refused, starts in the
+    /// orientation it has.
+    @Test func aStartWaitsForLandscapeOnlyWhileARequestForItIsPending() async throws {
+        // No request: the rig requires the sign-in within 2 s, in portrait.
+        try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, beforeStart: { _, view in
+            view.onGeometry?(Self.otherGeometry)
+        }) { rig in
+            #expect(rig.controller.session != nil)
+        }
+        // A pending request holds the start; its refusal lets it go on.
+        var heldWhilePending = false
+        try await rigs.withController(presentingFirstDesktop: false, pinHost: Self.pinHost, beforeStart: { controller, view in
+            view.onGeometry?(Self.otherGeometry)
+            controller.awaitsLandscape = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(400))
+                heldWhilePending = controller.session == nil
+                controller.awaitsLandscape = false
+            }
+        }) { rig in
+            #expect(heldWhilePending && rig.controller.session != nil)
         }
     }
 

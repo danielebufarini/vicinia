@@ -831,6 +831,80 @@ struct FileTransfersTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: storage.processFolder.path(percentEncoded: false)).isEmpty)
     }
 
+    /// The copy starts on the explicit command alone: nothing has to be
+    /// presented for it. How it ended is told as a notice, never before it is
+    /// true: a taken name still waits for the person's choice, with nothing
+    /// saved and nothing claimed meanwhile.
+    @Test func aCopyStartsOnItsCommandAloneAndItsOutcomeIsToldOnlyOnceTrue() async throws {
+        let (storage, root) = try FileCopyFixture.storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeFilePort(), files = FileTransfers(port: fake.port, storage: storage)
+        files.grant(Self.authorization(1))
+        let download = try storage.downloadFolder()
+
+        try await receive(files, fake, name: "Report.pdf", bytes: Array("one".utf8), sent: 1)
+        #expect(await eventually { state(files, 0) == .done(.completed(savedName: "Report.pdf")) })
+        #expect(files.conflict == nil)                                             // no decision was needed, none was asked
+        #expect(files.notice == "Saved in Files › Vicinia › Download as “Report.pdf”")
+        #expect(try String(contentsOf: download.appending(path: "Report.pdf"), encoding: .utf8) == "one")
+
+        // The same name again: the choice is asked, and until it is made nothing says the file was saved.
+        try await receive(files, fake, name: "Report.pdf", bytes: Array("two".utf8), sent: 2)
+        #expect(await eventually { files.conflict?.name == "Report.pdf" })
+        #expect(state(files, 1) == .deciding && files.notice?.contains("Report 2.pdf") != true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: download.path(percentEncoded: false)) == ["Report.pdf"])
+        files.resolveConflict(.keepBoth)
+        #expect(files.notice == "Saved in Files › Vicinia › Download as “Report 2.pdf”")
+        // Declined: the person's own choice is not announced back to them.
+        try await receive(files, fake, name: "Report.pdf", bytes: Array("three".utf8), sent: 3)
+        #expect(await eventually { files.conflict != nil })
+        files.resolveConflict(nil)
+        #expect(state(files, 2) == .done(.cancelled) && files.notice == "Saved in Files › Vicinia › Download as “Report 2.pdf”")
+
+        // A folder is refused before any request: told with its name.
+        files.macDragged(.items(drag: 9, [.init(path: "/Users/x/Folder", isFolder: true)]), under: Self.grant1)
+        #expect(files.downloadMacSelection(try #require(files.macSelection)))
+        #expect(state(files, 3) == .done(.failed(.notRegularFile)))
+        #expect(files.notice == "Folder — \(TransferIssue.notRegularFile.message(.fromMac))")
+        #expect(fake.messages.count == 3)
+    }
+
+    /// A transfer that ends while the person is away is told when they are
+    /// back in the same session; nothing is told once the session has ended.
+    @Test func anOutcomeReachedWhileRevokedIsToldAtTheNextGrantAndNeverAfterTheEnd() async throws {
+        let (storage, root) = try FileCopyFixture.storage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fake = FakeFilePort(), files = FileTransfers(port: fake.port, storage: storage)
+        files.grant(Self.authorization(1))
+        files.macDragged(.items(drag: 1, [.init(path: "/a/one", isFolder: false)]), under: Self.grant1)
+        files.downloadMacSelection(try #require(files.macSelection))
+        #expect(await eventually { fake.messages.count == 1 })
+        files.revoke(.background)
+        #expect(await eventually { state(files, 0) == .done(.interrupted) })
+        #expect(files.notice == nil)                                               // nobody is looking
+        files.grant(Self.authorization(2))
+        #expect(files.notice == "one — \(TransferOutcome.interrupted.message(.fromMac))")
+
+        // Several: one line that says how many and where each one is.
+        let grant2 = Self.authorization(2).accessoryToken
+        files.macDragged(.items(drag: 2, [.init(path: "/a/two", isFolder: false), .init(path: "/a/three", isFolder: false)]), under: grant2)
+        files.downloadMacSelection(try #require(files.macSelection))
+        files.revoke(.deviceLock)
+        #expect(await eventually { files.transfers.allSatisfy(\.isFinished) })
+        files.grant(Self.authorization(3))
+        #expect(files.notice?.hasPrefix("2 transfers ended") == true)
+
+        // The session ends: its interrupted transfers are in no notice.
+        let grant3 = Self.authorization(3).accessoryToken
+        files.macDragged(.items(drag: 3, [.init(path: "/a/four", isFolder: false)]), under: grant3)
+        files.downloadMacSelection(try #require(files.macSelection))
+        let before = files.notice
+        files.end()
+        #expect(await eventually { files.transfers.allSatisfy(\.isFinished) })
+        files.grant(Self.authorization(4))
+        #expect(files.notice == before)
+    }
+
     @Test func revocationInterruptsEverythingAndAStaleDownloadIsNeverPublished() async throws {
         let (storage, root) = try FileCopyFixture.storage()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -1,5 +1,6 @@
 // Vicinia — on-demand session toolbar: visibility, automatic dismissal, the
-// one-time gesture hint and the pointer-lock preference that follows them.
+// one-time gesture hint and the pointer-lock preference that follows them,
+// and the short notices about Mac audio.
 // Presentation state only: it never touches the renderer, the viewport,
 // remote input or the HPSS session.
 // SPDX-License-Identifier: MIT
@@ -21,6 +22,23 @@ final class SessionToolbar {
     static let autoHideDelay: Duration = .seconds(5)
     static let hintDuration: Duration = .seconds(7)
     static let hintShownKey = "sessionToolbarHintShown"
+    static let audioNoticeDuration: Duration = .seconds(7)
+    static let audioOffNoticeShownKey = "macAudioOffNoticeShown"
+
+    /// One line about Mac audio, shown over the desktop for a few seconds.
+    enum AudioNotice: Equatable, Sendable {
+        /// The session began with Mac audio off: how to turn it on.
+        case off
+        /// The person turned Mac audio on: it uses battery while it is on.
+        case on
+
+        var message: String {
+            switch self {
+            case .off: String(localized: "Mac audio is off. To hear the Mac, choose Play Mac Audio from Audio in session controls.")
+            case .on: String(localized: "Mac audio is on. To save battery, turn it off when you no longer need it.")
+            }
+        }
+    }
 
     /// Pinned while connecting and after the session ended, so Close is always
     /// reachable; on demand while the session is established.
@@ -34,6 +52,7 @@ final class SessionToolbar {
     private(set) var repositionedCenter: CGPoint?
     private(set) var repositioningControl: ObjectIdentifier?
     private(set) var showsHint = false
+    private(set) var audioNotice: AudioNotice?
     /// Pointer lock is requested only while immersive. The system pointer stays
     /// local while the toolbar is visible, so a mouse or trackpad can operate
     /// it; the lock returns once the toolbar is hidden and no remote button is
@@ -49,6 +68,7 @@ final class SessionToolbar {
     @ObservationIgnored private var sceneActive = true
     @ObservationIgnored private var dismissal: Pending?
     @ObservationIgnored private var hintExpiry: Pending?
+    @ObservationIgnored private var audioNoticeExpiry: Pending?
     @ObservationIgnored private var token: UInt64 = 0
     @ObservationIgnored private let schedule: Schedule
     @ObservationIgnored private let defaults: UserDefaults
@@ -103,12 +123,29 @@ final class SessionToolbar {
         hintExpiry = Pending(token: token, cancel: cancel)
     }
 
+    /// The first desktop of a session that began with Mac audio off: says,
+    /// once per installation, how to turn it on.
+    func audioIsOff() {
+        guard stage == .established, !defaults.bool(forKey: Self.audioOffNoticeShownKey) else { return }
+        defaults.set(true, forKey: Self.audioOffNoticeShownKey) // recorded when shown, like the hint
+        show(.off)
+    }
+
+    /// The person turned Mac audio on or off in this session. On: a reminder
+    /// to turn it off when it is no longer needed, every time. Off: nothing
+    /// about audio is left to say.
+    func audioChosen(_ on: Bool) {
+        guard stage != .ended else { return }
+        if on { show(.on) } else { endAudioNotice() }
+    }
+
     /// Termination, disconnection or view disposal: nothing stays scheduled.
     func sessionEnded() {
         guard stage != .ended else { return }
         stage = .ended
         cancelDismissal()
         endHint()
+        endAudioNotice()
         isMenuOpen = false
         pressedControls.removeAll()
         repositioningControl = nil
@@ -226,6 +263,25 @@ final class SessionToolbar {
         hintExpiry?.cancel()
         hintExpiry = nil
         showsHint = false
+    }
+
+    /// One notice at a time; a later one replaces it and starts its own time.
+    private func show(_ notice: AudioNotice) {
+        endAudioNotice()
+        audioNotice = notice
+        token &+= 1
+        let token = self.token
+        let cancel = schedule(Self.audioNoticeDuration) { [weak self] in
+            guard let self, audioNoticeExpiry?.token == token else { return }
+            endAudioNotice()
+        }
+        audioNoticeExpiry = Pending(token: token, cancel: cancel)
+    }
+
+    private func endAudioNotice() {
+        audioNoticeExpiry?.cancel()
+        audioNoticeExpiry = nil
+        audioNotice = nil
     }
 
     private func cancelDismissal() {

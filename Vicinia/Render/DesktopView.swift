@@ -301,14 +301,29 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
                 button?.pressedChangedHandler = { [weak self] _, _, pressed in
                     MainActor.assumeIsolated {
                         guard let self, !self.panEnabled, self.window?.windowScene?.pointerLockState?.isLocked == true else { return }
-                        if pressed { self.mouseButtons |= mask } else { self.mouseButtons &= ~mask }
-                        self.emit(.button(.zero, self.mouseButtons, true))
+                        self.mouseButton(mask, pressed: pressed)
                     }
                 }
             }
         }
     }
+    /// The buttons of the locked mouse that are held on the Mac.
     private var mouseButtons: UInt8 = 0
+    /// A button of the locked mouse changed. Only a press that is sent is
+    /// remembered: one the controller refuses, or that begins while a touch
+    /// or another pointer contact holds the button, presses nothing, and a
+    /// release of a button not remembered (refused, or ended by a reset of
+    /// input) sends nothing. So a stale release never ends another press.
+    func mouseButton(_ mask: UInt8, pressed: Bool) {
+        if pressed {
+            guard !touchButtonDown, !pointerPressing, admits(.button(.zero, mouseButtons | mask, true)) else { return }
+            mouseButtons |= mask
+        } else {
+            guard mouseButtons & mask != 0 else { return }
+            mouseButtons &= ~mask
+        }
+        emit(.button(.zero, mouseButtons, true))
+    }
     private var reported: ViewportGeometry?
     override var canBecomeFirstResponder: Bool { true }
     override var inputView: UIView? { keyboardShown ? nil : UIView(frame: .zero) }
@@ -343,14 +358,21 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     var spellCheckingType: UITextSpellCheckingType = .no
     var keyboardType: UIKeyboardType = .asciiCapable
     var hasText: Bool { true }
-    /// Each character is one keystroke: Return and Tab as their X11 keys, any
-    /// other ASCII character as its own keysym. Armed modifiers therefore
+    /// Each character is one keystroke per key symbol (`TextKeys`): Return
+    /// and Tab as their X11 keys, any other character as itself, accented
+    /// letters and symbols outside ASCII included. Armed modifiers therefore
     /// apply to the first character only, locked ones to every character.
+    /// The text is taken one character at a time, never converted as a
+    /// whole, and the rest of it is discarded at a reset of input (a full
+    /// queue resets it) and once the controller takes no input. So however
+    /// long the text, the work done on it is bounded by what the queue holds.
     func insertText(_ text: String) {
         let generation = resets
-        for c in text.unicodeScalars where c.value < 128 {
-            stroke(c.value == 10 ? 0xff0d : c.value == 9 ? 0xff09 : c.value)
-            guard generation == resets else { return }  // a reset discards the rest
+        for character in text {
+            for key in TextKeys.symbols(for: character) {
+                stroke(key)
+                guard generation == resets, inputOpen else { return }
+            }
         }
     }
     func deleteBackward() { stroke(0xff08) }
@@ -480,14 +502,21 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
 
     /// Key repeat of an accessory arrow: a first keystroke at once, then one
     /// every `keyRepeatInterval` after `keyRepeatDelay` while it stays down.
-    /// Repeats are local keystrokes, never a key held on the Mac, so the Mac's
-    /// own repeat cannot add to them and a lost release cannot leave a key down.
+    /// Repeats are local keystrokes, never a key held on the Mac, so a lost
+    /// release cannot leave a key down.
+    ///
+    /// A physical key repeats at the same pace, and differently: it is held
+    /// on the Mac from its down to its up, and the Mac repeats no key that a
+    /// viewer holds. Each repeat is one more key-down of the held symbol,
+    /// which the Mac takes as that key repeating.
     static let keyRepeatDelay: TimeInterval = 0.5
     static let keyRepeatInterval: TimeInterval = 1.0 / 15
     private struct KeyRepeat {
         let press: Int
         let key: UInt32
         var due: TimeInterval
+        /// The physical key that holds `key`; nil for an accessory arrow.
+        var physical: UIKeyboardHIDUsage?
     }
     private var keyRepeat: KeyRepeat?
     private var keyRepeatTimer: Timer?
@@ -504,12 +533,16 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         guard generation == resets, beginAction(.arrow, first: .key(key, true)) else { return press }
         keyRepeat = KeyRepeat(press: press, key: key, due: uptime() + Self.keyRepeatDelay)
         keystroke(key)
-        guard generation == resets, keyRepeat?.press == press, window != nil else { return press }
+        guard generation == resets, keyRepeat?.press == press else { return press }
+        startKeyRepeatTimer()
+        return press
+    }
+    private func startKeyRepeatTimer() {
+        guard keyRepeatTimer == nil, window != nil else { return }
         let timer = Timer(timeInterval: Self.keyRepeatInterval, target: self, selector: #selector(keyRepeatTick),
                           userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)
         keyRepeatTimer = timer
-        return press
     }
     /// The arrow lifted or its touch was cancelled: no further keystroke is
     /// produced and the action ends. A release of any other press does nothing.
@@ -525,9 +558,11 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// keystroke is outstanding beyond the one being sent when the arrow lifts.
     func advanceKeyRepeat() {
         guard let current = keyRepeat, uptime() >= current.due else { return }
-        keyRepeat?.due = uptime() + Self.keyRepeatInterval
+        // The timer sets the cadence, and no tick comes exactly one interval
+        // after the last: the next one counts from half an interval on.
+        keyRepeat?.due = uptime() + Self.keyRepeatInterval / 2
         guard !inputPending() else { return }
-        keystroke(current.key)
+        if current.physical == nil { keystroke(current.key) } else { emit(.key(current.key, true)) }
     }
     @objc private func keyRepeatTick(_ timer: Timer) { advanceKeyRepeat() }
     private func stopKeyRepeat() {
@@ -540,7 +575,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// Only keysyms that the accessory alone holds go up; physical keys and the
     /// pointer are not the keyboard's and stay as they are.
     private func endVirtualInput() {
-        stopKeyRepeat()
+        if keyRepeat?.physical == nil { stopKeyRepeat() }
         openActions.remove(.arrow)
         engagingAction = nil
         engaged.removeAll()
@@ -610,7 +645,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     func cancelPointer() {
         if sequence.press != .refused, dragging || owner == .armed || pendingPress != nil { sequence.press = .handedOver }
         if owner == .armed { owner = .committed }
-        dragging = false; holdDragging = false; mouseButtons = 0; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; emit(.pointerRelease)
+        dragging = false; holdDragging = false; mouseButtons = 0; pressingPointer = nil; scrolling.removeAll(); pinchCentroid = nil; pendingPress = nil; emit(.pointerRelease)
     }
 
     override init(frame: CGRect) {
@@ -735,8 +770,10 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// Only a click the controller accepts continues the run: a tap it
     /// rejects (off the desktop) never makes the next one a double click.
     /// UIKit's first tap of a series ends the previous run, even rejected.
+    /// A tap while another source holds a button clicks nothing: its click
+    /// would let that button go and press it again.
     @objc private func tapped(_ g: UITapGestureRecognizer) {
-        guard !panEnabled, g.state == .ended, !tap.obsolete, !sequence.stoppedMomentum else { return }
+        guard !panEnabled, g.state == .ended, !tap.obsolete, !sequence.stoppedMomentum, pressFree else { return }
         let taps = sequence.touches.first?.tapCount ?? 0
         if taps <= 1 { tapClicks = 0 }
         let repeats = tapClicks > 0 && taps > 1
@@ -746,7 +783,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         emit(click, at: touchTime)
     }
     @objc private func rightTapped(_ g: UITapGestureRecognizer) {
-        guard !panEnabled, g.state == .ended, !right.obsolete, !sequence.stoppedMomentum else { return }
+        guard !panEnabled, g.state == .ended, !right.obsolete, !sequence.stoppedMomentum, pressFree else { return }
         emit(.click(g.location(in: self), 4, trackpad), at: touchTime)
     }
     /// Two-finger double tap: local in every input mode, including local pan.
@@ -766,14 +803,16 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// with nothing sent (`fingerLanded`). Anything else (a pair, a spent or
     /// cancelled sequence) never presses, even if a delayed callback arrives.
     /// Its press and its click are always a single click of their own.
+    /// While another source holds a button it neither arms nor clicks: the
+    /// finger stays the pointer.
     @objc private func held(_ g: UILongPressGestureRecognizer) {
         guard !panEnabled else { return }
         switch g.state {
         case .began:
             guard longPressAdmissible else { return }
-            if trackpad { owner = .armed; return }
+            if trackpad { if pressFree { owner = .armed }; return }
             owner = .committed
-            dragging = true; holdDragging = true
+            holdDragging = true
             pressTouchButton(at: g.location(in: self))
         case .changed:
             if holdDragging, !trackpad { emit(.absolute(g.location(in: self)), at: touchTime) }
@@ -782,7 +821,7 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
                 // Lifted without moving: the click a press and its release always
                 // made. A cancelled long press sends nothing.
                 owner = .spent
-                if g.state == .ended {
+                if g.state == .ended, pressFree {
                     tapClicks = 0
                     emit(.click(g.location(in: self), 1, trackpad, clicks: 1), at: touchTime)
                 }
@@ -862,7 +901,6 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
         if g.state == .began, !dragging, sequence.press == .available { pendingPress = location }
         if let origin = pendingPress, finished || !secondFingerMayLand {
             pendingPress = nil
-            dragging = true
             owner = .committed
             pressTouchButton(at: origin)
             if owner == .committed, location != origin { emit(.absolute(location), at: touchTime) }
@@ -870,10 +908,17 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
             emit(.absolute(location), at: touchTime)
         }
     }
+    /// The touch presses the primary button, and drags from then on if the
+    /// press is the Mac's. One the controller refuses (off the desktop, or
+    /// while input is closed) holds nothing and shows no drag; neither does
+    /// one that begins while a pointer device holds a button, which is not
+    /// sent at all.
     private func pressTouchButton(at point: CGPoint) {
         let button = ViewInput.button(point, 1, trackpad, clicks: 1)
-        if admits(button) { touchButtonDown = true }
-        emit(button, at: touchTime)
+        let free = mouseButtons == 0 && !pointerPressing
+        if free, admits(button) { touchButtonDown = true }
+        dragging = touchButtonDown
+        if free { emit(button, at: touchTime) }
     }
     private var secondFingerMayLand: Bool {
         sequence.start.map { uptime() - $0 < Self.secondFingerWindow } ?? false
@@ -1044,50 +1089,112 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     }
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? { .hidden() }
 
+    /// The Pencil's and the pointer device's contacts among `touches`, each
+    /// on its own: fingers, which UIKit may deliver in the same set, are the
+    /// recognizers'.
     private func hardwareTouches(_ touches: Set<UITouch>, event: UIEvent?, ended: Bool) {
-        guard !panEnabled, let t = touches.first else { return }
-        if t.type == .pencil {
-            emit(.absolute(t.location(in: self)), at: t.timestamp)
-            if t.phase == .began { emit(.button(t.location(in: self), 1, false), at: t.timestamp) }
-            // The lift releases the Pencil's button, never keys held on the keyboard.
-            if ended { emit(.pointerRelease) }
-        } else if t.type == .indirectPointer {
-            guard window?.windowScene?.pointerLockState?.isLocked != true else { return }
-            let m = event?.buttonMask ?? []
-            let mask: UInt8 = (m.contains(.primary) ? 1 : 0) | (m.contains(.secondary) ? 4 : 0) | (m.contains(.button(3)) ? 2 : 0)
-            let point = t.location(in: self)
-            if t.phase == .began { pressingPointer = admits(.button(point, mask, false)) ? t : nil }
-            // A contact that may not press only moves the pointer.
-            let presses = t.phase == .began || t === pressingPointer
-            emit(presses ? .button(point, ended ? 0 : mask, false) : .absolute(point), at: t.timestamp)
-            if ended { pressingPointer = nil }
+        guard !panEnabled else { return }
+        for t in touches {
+            if t.type == .pencil {
+                let point = t.location(in: self)
+                if t.phase == .began, pressFree, admits(.button(point, 1, false)) { pressingPointer = t }
+                emit(.absolute(point), at: t.timestamp)
+                if t.phase == .began, t === pressingPointer { emit(.button(point, 1, false), at: t.timestamp) }
+                // The lift releases the Pencil's button, never keys held on the keyboard.
+                if ended, t === pressingPointer { pressingPointer = nil; emit(.pointerRelease) }
+            } else if t.type == .indirectPointer, window?.windowScene?.pointerLockState?.isLocked != true {
+                let m = event?.buttonMask ?? []
+                let mask: UInt8 = (m.contains(.primary) ? 1 : 0) | (m.contains(.secondary) ? 4 : 0) | (m.contains(.button(3)) ? 2 : 0)
+                let point = t.location(in: self)
+                if t.phase == .began, mask != 0, pressFree, admits(.button(point, mask, false)) { pressingPointer = t }
+                // A contact that may not press only moves the pointer.
+                let presses = t === pressingPointer
+                emit(presses ? .button(point, ended ? 0 : mask, false) : .absolute(point), at: t.timestamp)
+                if ended, presses { pressingPointer = nil }
+            }
         }
     }
-    /// The pointer device's contact (from its first button down until it lets
-    /// go of every button) whose press the controller accepted. A contact
-    /// whose press it refused, or that a reset of input ended, only moves the
-    /// pointer: the buttons it still holds never press because input reopened.
+    /// The contact of a pointer device or of the Pencil (from its first
+    /// button down, or its landing, until it lets go) whose press the
+    /// controller accepted. A contact whose press it refused, that began
+    /// with no button the Mac has, or that a reset of input ended, only
+    /// moves the pointer: it never presses because input reopened, and its
+    /// end releases nothing.
     private weak var pressingPointer: UITouch?
+    private var pointerPressing: Bool { pressingPointer.map { !$0.hasLifted } ?? false }
+    /// One source presses the pointer's buttons at a time: a touch, a pointer
+    /// contact or the locked mouse. A press or a click that begins while
+    /// another source holds a button is not sent, so it neither changes what
+    /// that source holds nor releases it when it ends.
+    private var pressFree: Bool { !touchButtonDown && mouseButtons == 0 && !pointerPressing }
     override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { hardwareTouches(t, event: e, ended: false) }
     override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { hardwareTouches(t, event: e, ended: false) }
     override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { hardwareTouches(t, event: e, ended: true) }
     override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) {
         // Recognizers own finger cancellation. UIKit cancels their raw touches
-        // on takeover; that is not cancellation of the recognized drag.
-        if t.contains(where: { $0.type != .direct }) { cancelInput() }
+        // on takeover; that is not cancellation of the recognized drag. A
+        // cancelled contact of the Pencil or of a pointer device ends what is
+        // its own, the button it holds, like its lift: keys, and what other
+        // sources hold, stay. A contact that holds no button ends nothing.
+        guard let pointer = pressingPointer, t.contains(pointer) else { return }
+        pressingPointer = nil
+        emit(.pointerRelease)
     }
 
     private var physicalKeys: [UIKeyboardHIDUsage: UInt32] = [:]
-    private func keySymbol(_ key: UIKey) -> UInt32? {
-        let special: [UIKeyboardHIDUsage: UInt32] = [.keyboardReturnOrEnter: 0xff0d, .keyboardEscape: 0xff1b,
+    /// The keys that type nothing, by their place on the keyboard, as the
+    /// X11 key symbols the Mac has a key for. Caps Lock is not among them:
+    /// it stays this device's, and the characters it changes arrive changed.
+    private static let namedKeys: [UIKeyboardHIDUsage: UInt32] = {
+        var keys: [UIKeyboardHIDUsage: UInt32] = [.keyboardReturnOrEnter: 0xff0d, .keyboardEscape: 0xff1b,
             .keyboardDeleteOrBackspace: 0xff08, .keyboardTab: 0xff09, .keyboardLeftArrow: 0xff51,
             .keyboardUpArrow: 0xff52, .keyboardRightArrow: 0xff53, .keyboardDownArrow: 0xff54,
             .keyboardLeftControl: 0xffe3, .keyboardRightControl: 0xffe4, .keyboardLeftShift: 0xffe1,
             .keyboardRightShift: 0xffe2, .keyboardLeftAlt: 0xffe7, .keyboardRightAlt: 0xffe8,
-            .keyboardLeftGUI: 0xffeb, .keyboardRightGUI: 0xffec]  // Option as Meta, which the Mac reads as Option; Alt is Command there
-        if let s = special[key.keyCode] { return s }
-        let shortcut = !key.modifierFlags.intersection([.command, .control]).isEmpty
-        return (shortcut ? key.charactersIgnoringModifiers : key.characters).unicodeScalars.first.flatMap { $0.value < 128 ? $0.value : nil }
+            .keyboardLeftGUI: 0xffeb, .keyboardRightGUI: 0xffec,  // Option as Meta, which the Mac reads as Option; Alt is Command there
+            .keyboardHome: 0xff50, .keyboardEnd: 0xff57, .keyboardPageUp: 0xff55, .keyboardPageDown: 0xff56,
+            .keyboardDeleteForward: 0xffff, .keypadEnter: 0xff8d, .keypadNumLock: 0xff0b]  // the keypad's Clear on a Mac keyboard
+        // F1–F12 and F13–F20 are consecutive, as keys and as key symbols.
+        for (first, symbol, count) in [(UIKeyboardHIDUsage.keyboardF1, UInt32(0xffbe), 12), (.keyboardF13, 0xffca, 8)] {
+            for n in 0..<count {
+                if let key = UIKeyboardHIDUsage(rawValue: first.rawValue + n) { keys[key] = symbol + UInt32(n) }
+            }
+        }
+        return keys
+    }()
+    /// What a physical key types for the Mac: its character in the
+    /// keyboard's layout with the modifiers held, or its unmodified character
+    /// in a Command or Control shortcut. A modifier of the accessory counts
+    /// like the keyboard's own: one the accessory holds, and an armed one
+    /// that this key is about to take. Empty for a key that types nothing,
+    /// which UIKit names with a word ("UIKeyInputF24", "Dead"): that is no text.
+    private func keyText(_ key: UIKey) -> String {
+        var flags = key.modifierFlags
+        for (modifier, flag) in [(VirtualModifier.shift, UIKeyModifierFlags.shift), (.control, .control), (.command, .command)]
+        where virtualHeld.contains(modifier.keysym) || (openActions.isEmpty && modifierState(modifier) == .armed) {
+            flags.insert(flag)
+        }
+        let text = flags.isDisjoint(with: [.command, .control]) ? key.characters : key.charactersIgnoringModifiers
+        if text.count > 1, text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) { return "" }
+        // Without Command the Mac takes Shift from the character, not from the
+        // Shift key. The keyboard's own Shift is in the character it reports,
+        // except in a Control shortcut; the accessory's Shift never is. There
+        // a letter goes as its capital.
+        let shifted = key.modifierFlags.contains(.shift) && !flags.contains(.control)
+        guard flags.contains(.shift), !flags.contains(.command), !shifted else { return text }
+        let capital = text.uppercased()
+        return capital.count == text.count ? capital : text
+    }
+    /// The key symbol of a physical key: its own if it types nothing,
+    /// otherwise that of the one character it types (`keyText`). Only a
+    /// single character of a single key symbol is a key for the Mac, held
+    /// from its down to its up.
+    private func keySymbol(_ key: UIKey) -> UInt32? {
+        if let s = Self.namedKeys[key.keyCode] { return s }
+        let text = keyText(key)
+        guard text.count == 1, let character = text.first else { return nil }
+        let symbols = TextKeys.symbols(for: character)
+        return symbols.count == 1 ? symbols[0] : nil
     }
     /// Every physical key reaches the Mac unchanged (no local shortcut but
     /// the Paste command, below); `pressBegan`/`pressEnded` delegate here.
@@ -1096,19 +1203,34 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     /// already holds is not sent down again, and goes up only once neither
     /// the physical key nor the accessory holds it. A down the controller
     /// rejects (input closed) holds nothing: its key-up sends nothing and never
-    /// releases the keysym for another holder.
+    /// releases the keysym for another holder. A key is the one that went
+    /// down, whatever it would type later: reported down again before its up,
+    /// it first goes up with the symbol it went down with. Two keys of one
+    /// symbol send one down, and the up when the last of them lifts. A key
+    /// other than a modifier then repeats while it stays down.
     func keyDown(_ code: UIKeyboardHIDUsage, symbol: UInt32?) {
         guard let symbol, admits(.key(symbol, true)) else { return }
         let generation = resets
-        if !(0xffe1...0xffee).contains(symbol) { _ = beginAction(.key(code), first: .key(symbol, true)) } // X11 modifier keysyms
+        if physicalKeys[code] != nil { keyUp(code) }
         guard generation == resets else { return }
+        let modifier = (0xffe1...0xffee).contains(symbol) // X11 modifier keysyms
+        if !modifier { _ = beginAction(.key(code), first: .key(symbol, true)) }
+        guard generation == resets else { return }
+        let held = physicallyHeld(symbol)
         physicalKeys[code] = symbol
-        if !virtualHeld.contains(symbol) { emit(.key(symbol, true)) }
+        if !virtualHeld.contains(symbol), !held { emit(.key(symbol, true)) }
+        // One key repeats at a time: the last physical key pressed, unless an
+        // accessory arrow is down, whose press and repeat go on unchanged.
+        guard !modifier, generation == resets, keyRepeat == nil || keyRepeat?.physical != nil else { return }
+        lastPress += 1
+        keyRepeat = KeyRepeat(press: lastPress, key: symbol, due: uptime() + Self.keyRepeatDelay, physical: code)
+        startKeyRepeatTimer()
     }
     func keyUp(_ code: UIKeyboardHIDUsage) {
         guard let s = physicalKeys.removeValue(forKey: code) else { return }
+        if keyRepeat?.physical == code { stopKeyRepeat() }
         let generation = resets
-        if !virtualHeld.contains(s) { emit(.key(s, false)) }
+        if !virtualHeld.contains(s), !physicallyHeld(s) { emit(.key(s, false)) }
         guard generation == resets else { return }
         endAction(.key(code))
     }
@@ -1140,10 +1262,17 @@ final class DesktopView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPoin
     // A press reaches the view before UIKit looks for a key command, and
     // UIKit performs the command only for a press passed on to it: the V of
     // ⌘V is passed on, every other key is the Mac's and never is.
+    // A key that types more than one key symbol (a dead accent and the
+    // character it does not combine with, which UIKit reports together) is
+    // no key to hold: what it types is typed as text, and nothing repeats.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let system = presses.filter { press in
-            press.key.map { pressBegan($0.keyCode, symbol: keySymbol($0),
-                                       pastes: pastes(characters: $0.charactersIgnoringModifiers, modifiers: $0.modifierFlags)) } ?? false
+            guard let key = press.key else { return false }
+            let symbol = keySymbol(key)
+            if pressBegan(key.keyCode, symbol: symbol,
+                          pastes: pastes(characters: key.charactersIgnoringModifiers, modifiers: key.modifierFlags)) { return true }
+            if symbol == nil, Self.namedKeys[key.keyCode] == nil { insertText(keyText(key)) }
+            return false
         }
         if !system.isEmpty { super.pressesBegan(system, with: event) }
     }

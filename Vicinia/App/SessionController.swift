@@ -213,8 +213,22 @@ final class SessionController {
     @ObservationIgnored private var lifecycleEvents: [String] = []
     #endif
 
+    /// The view that shows this session asked the system for landscape and
+    /// has no answer yet. The start then waits for the rotation, bounded, so
+    /// that the Mac's display is not negotiated for portrait and again for
+    /// landscape a moment later. False once the system refused the request,
+    /// and for a view that asked for nothing: the start does not wait for a
+    /// rotation that is not coming.
+    @ObservationIgnored var awaitsLandscape = false
     var panEnabled = false
+    /// The view needs more pixels than the Mac's display can have, so the
+    /// desktop is asked for smaller, in the same proportions, and scaled to fit.
+    private(set) var displayLimited = false
     var trackpad = true
+    /// The tracking speed chosen for this Mac or for every Mac: 1 is Normal.
+    /// It scales relative pointer movement only, which is the movement Vicinia
+    /// itself turns into pointer motion.
+    @ObservationIgnored private var trackingGain: CGFloat = 1
     var keyboardShown = false
     /// Presentation state of the on-demand session toolbar (one per session).
     let toolbar: SessionToolbar
@@ -450,10 +464,10 @@ final class SessionController {
             guard position(p, relative: false) else { return }; enqueue(.move(cursor))
         case .relative(let d):
             let anchor = t.viewPoint(fromDesktop: cursor)
-            // Fixed sensitivity in view points; common inverse handles zoom/scale.
+            // The chosen tracking speed, in view points; common inverse handles zoom/scale.
             let rect = t.desktopRect.intersection(t.viewport)
-            let view = CGPoint(x: min(rect.maxX - 0.001, max(rect.minX, anchor.x + d.x)),
-                               y: min(rect.maxY - 0.001, max(rect.minY, anchor.y + d.y)))
+            let view = CGPoint(x: min(rect.maxX - 0.001, max(rect.minX, anchor.x + d.x * trackingGain)),
+                               y: min(rect.maxY - 0.001, max(rect.minY, anchor.y + d.y * trackingGain)))
             guard position(view, relative: false) else { return }; enqueue(.move(cursor))
         case .button(let p, let mask, let relative, let clicks):
             // Letting go of every held button completes off the desktop too, at
@@ -478,6 +492,20 @@ final class SessionController {
         #else
         renderer?.moveCursor(to: cursor)
         #endif
+    }
+    /// The pointer is drawn from the first desktop on, before any input, at
+    /// the place the next movement or click starts from: where a lost session
+    /// of this Mac left it when this is the same desktop, otherwise the
+    /// desktop's centre. Nothing is sent; the Mac's own pointer stays where it is.
+    private func placeCursor() {
+        guard !cursorInitialized, let t = renderer?.viewportTransform else { return }
+        if let left = restoring?.cursor, restoring?.local?.geometry == t.geometry, t.geometry.logical.contains(left) {
+            cursor = left
+        } else {
+            cursor = CGPoint(x: t.geometry.logical.midX, y: t.geometry.logical.midY)
+        }
+        cursorInitialized = true
+        renderer?.moveCursor(to: cursor)
     }
     /// Why the session could not be made or ended (nil: closed normally or still running).
     private(set) var issue: ConnectionIssue?
@@ -554,8 +582,11 @@ final class SessionController {
             guard let self else { return }
             view?.cancelInput()
             geometry = g
+            let limited = DisplayRequest(viewportPixels: g.usefulPixels.size, profile: profile).proportional
+            if displayLimited != limited { displayLimited = limited }
             renderer?.viewportPixels = g.usefulPixels
             renderer?.displayScale = g.displayScale
+            placeTransferBanner()
             evidence?.set("viewport", g.summary)
             print("[vicinia] viewport \(g.summary)")
             scheduleDisplayChange()
@@ -1078,13 +1109,16 @@ final class SessionController {
         // session-only.
         let chosen = (request.profile?.preferences ?? ProfilePreferences()).resolved(over: request.profile?.defaults ?? ProfilePreferences())
         if let pointer = chosen.pointer { trackpad = pointer.mode == .trackpad }
+        trackingGain = chosen.tracking?.speed.gain ?? 1
         if let display = chosen.display { profile = display.profile == .moreSpace ? .moreSpace : .retina }
         // A reconnection goes on with the view of the desktop the lost
-        // session had: its display choice from the start, its zoom and pan
-        // on the first desktop, if that is the same desktop.
+        // session had: its display choice and pointer mode from the start,
+        // its zoom, pan and pointer position on the first desktop, if that
+        // is the same desktop.
         if restoring?.profileID != request.profile?.profileID { restoring = nil }
         if let restoring {
             profile = restoring.display
+            trackpad = restoring.trackpad
             renderer?.restoring = restoring.local
         }
         wasLive = true
@@ -1095,6 +1129,7 @@ final class SessionController {
         startTask = Task { @MainActor [weak self] in
             for _ in 0..<60 {
                 guard let self, !Task.isCancelled else { return }
+                guard awaitsLandscape else { break }
                 if let g = geometry, g.interfaceOrientation.hasPrefix("landscape") { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
@@ -1241,6 +1276,9 @@ final class SessionController {
             // Successful establishment = the first presented desktop of this session.
             if !hasPresentedDesktop, !stopped {
                 toolbar.sessionEstablished(offeringHint: wasLive)
+                // A session the person started with Mac audio off is told how
+                // to turn it on; an attempt of an automatic reconnection never is.
+                if liveRequest?.retryRun == nil, !audioEnabled, audio?.canPlay == true { toolbar.audioIsOff() }
                 let saving = pendingSave
                 pendingSave = nil
                 // A new Mac whose password is saved is saved with it, in one change.
@@ -1248,6 +1286,8 @@ final class SessionController {
                 lifetime?.sessionEstablished()
                 if let saving { savePassword(saving) }
             }
+            placeCursor()
+            placeTransferBanner()
             restoring = nil                             // from here on the view is this session's own
             hasPresentedDesktop = true
             scheduleDisplayChange()
@@ -1359,13 +1399,18 @@ final class SessionController {
         again.start()
     }
 
-    /// The person's view of the desktop in a session: the display choice, and
-    /// the zoom and pan with the desktop they were made on. Local metadata
-    /// only: nothing of the desktop's content, and nothing that is sent.
+    /// The person's view of the desktop in a session: the display choice and
+    /// the pointer mode, and the zoom, the pan and the pointer's place with
+    /// the desktop they were made on. Local metadata only: nothing of the
+    /// desktop's content, and nothing that is sent.
     struct Viewport: Equatable {
         let profileID: UUID?
         let display: DisplayProfile
+        /// Trackpad (true) or Direct, as the session had it last.
+        let trackpad: Bool
         let local: DesktopRenderer.LocalViewport?
+        /// Where the pointer was drawn, on the desktop of `local`.
+        let cursor: CGPoint?
     }
 
     /// This session's view of its desktop; before its first desktop, the one
@@ -1373,7 +1418,8 @@ final class SessionController {
     /// never got that far.
     private var viewport: Viewport? {
         guard hasPresentedDesktop else { return restoring }
-        return Viewport(profileID: liveRequest?.profile?.profileID, display: profile, local: renderer?.localViewport)
+        return Viewport(profileID: liveRequest?.profile?.profileID, display: profile, trackpad: trackpad,
+                        local: renderer?.localViewport, cursor: renderer?.cursorPoint)
     }
 
     /// A successor replaced this ended session's view: closing this one no
@@ -1389,9 +1435,9 @@ final class SessionController {
     }
 
     /// Before the start: the view of the desktop an earlier session of this
-    /// Mac left. Its display choice applies from the start; its zoom and pan
-    /// only to the first desktop this session shows, once it has signed in,
-    /// and only if that is the same desktop.
+    /// Mac left. Its display choice and pointer mode apply from the start; its
+    /// zoom, pan and pointer position only to the first desktop this session
+    /// shows, once it has signed in, and only if that is the same desktop.
     func restore(_ viewport: Viewport) {
         guard !wasLive, !stopped else { return }
         restoring = viewport
@@ -1437,13 +1483,16 @@ final class SessionController {
         return audio
     }
 
-    /// Plays or stops the Mac's audio in this session and saves the choice for this Mac.
+    /// Plays or stops the Mac's audio in this session and saves the choice for
+    /// this Mac. Turning it on reminds the person to turn it off again when
+    /// it is no longer needed.
     func setAudioEnabled(_ on: Bool) {
         guard audio != nil, !stopped else { return }
         audioEnabled = on
         audio?.setEnabled(on)
         preferences.audio = AudioPreference(enabled: on)
         profileBinding?.save(ProfilePreferences(audio: preferences.audio))
+        toolbar.audioChosen(on)
     }
 
     // MARK: shared clipboard
@@ -1518,6 +1567,19 @@ final class SessionController {
         guard files != nil, !stopped else { return }
         transfersShown = true
     }
+
+    /// Space above the file-transfer banner: it lies a little below the
+    /// Mac's menu bar as the desktop is shown whole, so the menu bar stays
+    /// readable. The banner belongs to the session view, not to the desktop:
+    /// it does not follow a local zoom or pan. Kept as a value of its own, so
+    /// that a banner on screen moves when it changes: with the view's
+    /// geometry, and with each desktop the Mac's display change presents.
+    private(set) var transferBannerInset = SessionController.transferBannerGap
+    private func placeTransferBanner() {
+        let inset = (renderer?.viewportTransform?.menuBarBottom ?? 0) + Self.transferBannerGap
+        if transferBannerInset != inset { transferBannerInset = inset }
+    }
+    static let transferBannerGap: CGFloat = 8
 
     private func saveClipboardPreference(_ on: Bool) {
         preferences.clipboard = ClipboardPreference(automaticSync: on)
@@ -1731,6 +1793,7 @@ final class SessionController {
             "present.medianRefresh": refresh,
             "present.skippedGPUBusy": "\(c.skippedGPUBusy)",
             "present.lateDrawsMissed": "\(c.lateDrawsMissed)",
+            "present.lateDrawsShortened": "\(c.lateDrawsShortened)",
             "present.withoutPresentedTime": "\(c.presentationsWithoutTime)",
             "present.replacedWhileWaiting": "\(c.replacedWhileWaiting)",
             "present.supersededBeforePresent": "\(m.supersededUnpresented)",

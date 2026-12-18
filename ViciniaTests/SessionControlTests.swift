@@ -329,6 +329,7 @@ struct SessionControlTests {
     /// Audio runs through the production pipeline with an offline output and a fake session.
     /// `pinHost` names the Mac whose host key is pinned; another suite passes its own
     /// loopback literal, so pins never race with this suite's.
+    /// `reconnecting`: the session is the first attempt of an automatic reconnection.
     @MainActor func withController(presentingFirstDesktop: Bool = true, toolbar: SessionToolbar? = nil,
                                    pinHost: String = Self.pinHost,
                                    profile: ProfileBinding? = nil, peer: FakeControlPeer = FakeControlPeer(),
@@ -338,7 +339,8 @@ struct SessionControlTests {
                                    reconnect: (@MainActor @Sendable (RetryRun) -> Void)? = nil,
                                    pendingSave: PendingCredentialSave? = nil,
                                    previews: MacPreviewStore? = nil, still: (@MainActor () async -> CGImage?)? = nil,
-                                   restoring: SessionController.Viewport? = nil,
+                                   restoring: SessionController.Viewport? = nil, reconnecting: Bool = false,
+                                   beforeStart: (@MainActor (SessionController, DesktopView) -> Void)? = nil,
                                    _ body: @MainActor (ControllerRig) async throws -> Void) async throws {
         try? HostKeyPinStore.forget(host: pinHost)
         let host = try FakeHost(behavior: .valid)
@@ -350,12 +352,12 @@ struct SessionControlTests {
         let toolbarDefaults = TestDefaults()
         let audioSession = FakeAudioSession()
         let decode = decodeAccessUnit ?? { try $0.decode($1) }
+        let slot = LiveSessionSlot()                    // parallel suites: not the app's single-session owner
         let controller = SessionController(channel: channel, evidence: EvidenceLog(), toolbar: toolbar ?? SessionToolbar(
             defaults: toolbarDefaults.defaults, assistiveTechnologyRunning: { false }, schedule: ManualSchedule().schedule),
             protectedDataAvailable: protectedDataAvailable,
             makeAudio: { AudioPipeline(enabled: $0, session: audioSession, output: .offline, decodeAccessUnit: decode) },
-            slot: LiveSessionSlot(),  // parallel suites: not the app's single-session owner
-            backgroundTime: backgroundTime, retryClock: retryClock, previews: previews, still: still)
+            slot: slot, backgroundTime: backgroundTime, retryClock: retryClock, previews: previews, still: still)
         let view = DesktopView(frame: .zero)
         var connected: HPSSSession?
 
@@ -387,10 +389,19 @@ struct SessionControlTests {
                                               interfaceOrientation: "landscapeRight", maximumFramesPerSecond: 60))
             gate.close()                                // the first authentication send parks: progress is observable there
             if let restoring { controller.restore(restoring) }
+            beforeStart?(controller, view)
+            let endpoint = ConnectionEndpoint(host: pinHost, port: ConnectionEndpoint.defaultPort)
+            var run: RetryRun?
+            if reconnecting {
+                let intent = LiveSessionSlot.ResumeIntent(scene: nil, profileID: profile?.profileID ?? UUID(), endpoint: endpoint,
+                                                          account: "tester", identity: .current(for: endpoint))
+                run = RetryRun(intent: intent, slot: slot, clock: retryClock) { _ in }
+                run?.start()
+            }
             controller.start(SessionSource(id: "controller-test", clipURL: nil,
-                                           live: LiveRequest(endpoint: ConnectionEndpoint(host: pinHost, port: ConnectionEndpoint.defaultPort),
-                                                             username: "tester",
+                                           live: LiveRequest(endpoint: endpoint, username: "tester",
                                                              password: SecretBytes("correct horse"), profile: profile,
+                                                             claim: run.flatMap { slot.claim(run: $0) }, retryRun: run,
                                                              reconnect: reconnect, pendingSave: pendingSave)), window: nil)
             try #require(await eventually(.seconds(2)) { gate.waiting > 0 })
             #expect(controller.connectionProgress == "Authenticating with the Mac…")
@@ -625,7 +636,8 @@ struct SessionControlTests {
         try await withController(toolbar: connected) { _ in
             #expect(connected.stage == .established && connected.isVisible && connected.showsHint)
             #expect(store.defaults.bool(forKey: SessionToolbar.hintShownKey))
-            #expect(timers.live.count == 2) // dismissal and hint
+            #expect(connected.audioNotice == .off) // Mac audio is off unless the person turned it on
+            #expect(timers.live.count == 3) // dismissal, hint and the audio notice
         }
         #expect(connected.stage == .ended && timers.live.isEmpty)
     }
@@ -1959,6 +1971,34 @@ struct SessionControlTests {
         }
     }
 
+    /// The tracking speed chosen for this Mac, or for every Mac when this one
+    /// has none, scales relative pointer movement, and nothing else: Normal and
+    /// no choice at all move the pointer exactly as far as before, and a
+    /// position given by the system's own pointer is never scaled.
+    @MainActor @Test(arguments: [TrackingPreference.Speed?.none, .slow, .normal, .fast])
+    func theTrackingSpeedScalesRelativeMovementOnly(_ speed: TrackingPreference.Speed?) async throws {
+        let choice = ProfilePreferences(tracking: speed.map { TrackingPreference(speed: $0) })
+        // Chosen for this Mac, and chosen for every Mac with none for this one.
+        for (own, everyMac) in [(choice, ProfilePreferences()), (ProfilePreferences(), choice)] {
+            let binding = ProfileBinding(profileID: UUID(), preferences: own, defaults: everyMac,
+                                         save: { _ in }, recordSuccessfulConnection: {}, isSaved: false)
+            try await withController(profile: binding) { rig in
+                let renderer = try #require(rig.controller.renderer)
+                let transform = try #require(renderer.viewportTransform)
+                let start = CGPoint(x: 400, y: 300)
+                rig.view.onInput?(.absolute(start))
+                let placed = try #require(renderer.cursorPoint)
+                #expect(abs(transform.viewPoint(fromDesktop: placed).x - start.x) < 1e-6)        // absolute: as given
+                rig.view.onInput?(.relative(CGPoint(x: 40, y: -20)))
+                let moved = transform.viewPoint(fromDesktop: try #require(renderer.cursorPoint))
+                let gain = speed?.gain ?? 1
+                #expect(abs(moved.x - (start.x + 40 * gain)) < 1e-6 && abs(moved.y - (start.y - 20 * gain)) < 1e-6)
+                rig.view.onInput?(.absolute(start))                                              // and again after it
+                #expect(abs(transform.viewPoint(fromDesktop: try #require(renderer.cursorPoint)).x - start.x) < 1e-6)
+            }
+        }
+    }
+
     /// The controller moves the cursor after every input. Input that leaves the
     /// cursor where it is (keys, scroll steps and their end, momentum) requests
     /// no redraw; a real move still requests one, with no new desktop.
@@ -2506,6 +2546,13 @@ struct SessionControlTests {
     private static let audioPacket = AudioPacket(sequence: 1, timestamp: 0, ssrc: 1, payload: Data([0, 0, 0, 0]),
                                                  arrival: 0, mediaGeneration: 1)
 
+    /// A Mac whose audio the person turned on (it is off unless chosen); not
+    /// a saved Mac, so nothing else about its session differs.
+    @MainActor private static var audioOn: ProfileBinding {
+        ProfileBinding(profileID: UUID(), preferences: ProfilePreferences(audio: AudioPreference(enabled: true)),
+                       save: { _ in }, recordSuccessfulConnection: {}, isSaved: false)
+    }
+
     /// Field 4 of the audio description in a client offer, read from the decrypted record.
     private func audioBitRate(in offer: [UInt8]) throws -> UInt64? {
         let audioLength = Int(offer[10]) << 8 | Int(offer[11])
@@ -2522,7 +2569,7 @@ struct SessionControlTests {
     }
 
     @MainActor @Test func liveSessionRequestsMacAudioAndAuthorizesItAtTheFirstDesktop() async throws {
-        try await withController { rig in
+        try await withController(profile: Self.audioOn) { rig in
             let offer = try #require(await rig.peer.received.last { $0.first == 0x1C })
             #expect(try audioBitRate(in: offer) == 24_191)
             let lifetime = try #require(rig.controller.lifetime), audio = try #require(rig.controller.audio)
@@ -2538,7 +2585,7 @@ struct SessionControlTests {
     /// trusted release of a held key is even submitted; the release then
     /// completes exactly as before.
     @MainActor @Test func closeRevokesAudioBeforeTheTrustedReleaseAndTeardown() async throws {
-        try await withController { rig in
+        try await withController(profile: Self.audioOn) { rig in
             let audio = try #require(rig.controller.audio)
             try #require(await eventually(.seconds(2)) { audio.snapshot.accepting })
             rig.view.onInput?(.key(0x61, true))
@@ -2563,7 +2610,7 @@ struct SessionControlTests {
     /// audio while the session continues (its background policy is unchanged);
     /// a return to active authorizes the same, still valid session again.
     @MainActor @Test func trueBackgroundRevokesAudioAndReturnReauthorizesTheSameSession() async throws {
-        try await withController { rig in
+        try await withController(profile: Self.audioOn) { rig in
             let c = rig.controller, audio = try #require(c.audio), lifetime = try #require(c.lifetime)
             try #require(await eventually(.seconds(2)) { audio.snapshot.accepting })
             let first = try #require(lifetime.authorization)
@@ -2629,6 +2676,7 @@ struct SessionControlTests {
     }
 
     /// Mute and Play change this session; Play is saved for this Mac only.
+    /// A Mac with no choice of its own starts with its audio off.
     @MainActor @Test func audioControlsAreTruthfulAndSaveOnlyThisMacsPreference() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "vicinia-profiles-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2641,6 +2689,9 @@ struct SessionControlTests {
         try await withController(profile: binding) { rig in
             let c = rig.controller
             #expect(store.profile(binding.profileID)?.lastSuccessfulConnection != nil)   // saved at the first desktop
+            try #require(await eventually(.seconds(2)) { await c.audioState == .disabled })
+            #expect(!c.audioEnabled && store.profile(binding.profileID)?.preferences.audio == nil)
+            c.setAudioEnabled(true)
             try #require(await eventually(.seconds(2)) { await c.audioState == .negotiating })
             c.setAudioMuted(true)
             try #require(await eventually(.seconds(2)) { await c.audioState == .muted })
@@ -2656,6 +2707,7 @@ struct SessionControlTests {
             let items = try #require(control.menu?.children as? [UIAction])
             #expect(items.map(\.title) == ["Play Mac Audio", "Mute"])
             #expect(items[0].state == .off && items[1].attributes.contains(.disabled))
+            #expect(SessionToolbar.AudioNotice.off.message.contains(items[0].title))    // the notice names this command
             c.setAudioEnabled(true)
             try #require(await eventually(.seconds(2)) { await c.audioState == .negotiating })
             control.refresh()
@@ -2663,6 +2715,98 @@ struct SessionControlTests {
             await store.flush()
         }
         #expect(store.binding(host: Self.pinHost, username: "tester").preferences.audio?.enabled == true)
+    }
+
+    /// Mac audio is off unless the person turned it on. Such a session still
+    /// asks the Mac for audio, so turning it on needs no new offer, but uses
+    /// nothing of the device's audio; it says how to turn audio on, once per
+    /// installation.
+    @MainActor @Test func aSessionWithMacAudioOffLeavesTheAudioSessionAloneAndSaysOnceHowToTurnItOn() async throws {
+        let store = TestDefaults(), timers = ManualSchedule()
+        defer { store.remove() }
+        let first = isolatedToolbar(timers, store)
+        try await withController(toolbar: first) { rig in
+            let offer = try #require(await rig.peer.received.last { $0.first == 0x1C })
+            #expect(try audioBitRate(in: offer) == 24_191)
+            let audio = try #require(rig.controller.audio)
+            #expect(!rig.controller.audioEnabled && rig.controller.lifetime?.authorization != nil)
+            try #require(await eventually(.seconds(2)) { await rig.controller.audioState == .disabled })
+            audio.sync()
+            #expect(!audio.snapshot.running && !audio.accept(Self.audioPacket))
+            #expect(rig.audioSession.activations.load(ordering: .relaxed) == 0)
+            #expect(first.audioNotice == .off && store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+        }
+        #expect(first.audioNotice == nil && timers.live.isEmpty)
+        let second = isolatedToolbar(timers, store)
+        try await withController(toolbar: second) { rig in
+            #expect(!rig.controller.audioEnabled && second.audioNotice == nil)
+        }
+    }
+
+    /// A session that begins with Mac audio on says nothing about it. Turning
+    /// audio on in the session reminds the person to turn it off again, every
+    /// time; turning it off says nothing.
+    @MainActor @Test func turningMacAudioOnRemindsThePersonToTurnItOffAgain() async throws {
+        let store = TestDefaults(), timers = ManualSchedule()
+        defer { store.remove() }
+        let toolbar = isolatedToolbar(timers, store)
+        try await withController(toolbar: toolbar, profile: Self.audioOn) { rig in
+            let c = rig.controller
+            #expect(c.audioEnabled && toolbar.audioNotice == nil)
+            #expect(!store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+            c.setAudioEnabled(false)
+            #expect(toolbar.audioNotice == nil)
+            for _ in 0..<2 {
+                c.setAudioEnabled(true)
+                #expect(toolbar.audioNotice == .on)
+                let reminder = try #require(timers.live.last)   // the newest: the gesture hint lasts as long
+                #expect(reminder.delay == SessionToolbar.audioNoticeDuration)
+                timers.fire(reminder)
+                #expect(toolbar.audioNotice == nil)
+                c.setAudioEnabled(false)
+            }
+            // Nothing here told how to turn audio on: that is for a session that begins with it off.
+            #expect(!store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+        }
+    }
+
+    /// A choice the person made is kept whatever the default is: for every
+    /// Mac when this Mac has none of its own, and for this Mac above that.
+    @MainActor @Test func aChoiceThePersonMadeForMacAudioIsKept() async throws {
+        let on = ProfilePreferences(audio: AudioPreference(enabled: true))
+        let everyMac = ProfileBinding(profileID: UUID(), preferences: ProfilePreferences(), defaults: on,
+                                      save: { _ in }, recordSuccessfulConnection: {}, isSaved: false)
+        try await withController(profile: everyMac) { rig in
+            #expect(rig.controller.audioEnabled && rig.controller.toolbar.audioNotice == nil)
+        }
+        let thisMacOff = ProfileBinding(profileID: UUID(), preferences: ProfilePreferences(audio: AudioPreference(enabled: false)),
+                                        defaults: on, save: { _ in }, recordSuccessfulConnection: {}, isSaved: false)
+        try await withController(profile: thisMacOff) { rig in
+            #expect(!rig.controller.audioEnabled)
+        }
+        let off = ProfilePreferences(audio: AudioPreference(enabled: false))
+        let thisMacOn = ProfileBinding(profileID: UUID(), preferences: on, defaults: off,
+                                       save: { _ in }, recordSuccessfulConnection: {}, isSaved: false)
+        try await withController(profile: thisMacOn) { rig in
+            #expect(rig.controller.audioEnabled && rig.controller.toolbar.audioNotice == nil)
+        }
+    }
+
+    /// An automatic reconnection says nothing about Mac audio, and leaves
+    /// the one notice for a session the person starts.
+    @MainActor @Test func anAutomaticReconnectionSaysNothingAboutMacAudio() async throws {
+        let store = TestDefaults(), timers = ManualSchedule()
+        defer { store.remove() }
+        let attempt = isolatedToolbar(timers, store)
+        try await withController(toolbar: attempt, reconnecting: true) { rig in
+            #expect(rig.controller.retryRun == nil)     // the attempt presented its desktop: its run is over
+            #expect(!rig.controller.audioEnabled && attempt.audioNotice == nil)
+            #expect(!store.defaults.bool(forKey: SessionToolbar.audioOffNoticeShownKey))
+        }
+        let started = isolatedToolbar(timers, store)
+        try await withController(toolbar: started) { _ in
+            #expect(started.audioNotice == .off)
+        }
     }
 
     /// Integration of HPSSSession.disconnect() and AudioPipeline.stopAndDrain()
@@ -2673,7 +2817,7 @@ struct SessionControlTests {
         let entered = Atomic(false), release = DispatchSemaphore(value: 0)
         let park = Atomic(false), expired = Atomic(false)
         defer { release.signal() }
-        try await withController(decodeAccessUnit: { decoder, unit in
+        try await withController(profile: Self.audioOn, decodeAccessUnit: { decoder, unit in
             let block = try decoder.decode(unit)
             if park.exchange(false, ordering: .acquiringAndReleasing) {
                 entered.store(true, ordering: .releasing)
@@ -2748,13 +2892,15 @@ struct SessionControlTests {
     /// pipeline is final and cannot be revived by a late grant.
     @MainActor @Test func aReplacementSessionHasItsOwnGenerationAndAudio() async throws {
         var previous: (generation: UInt64, audio: AudioPipeline)?
-        try await withController { rig in
-            previous = (try #require(rig.controller.lifetime).token.generation, try #require(rig.controller.audio))
+        try await withController(profile: Self.audioOn) { rig in
+            let audio = try #require(rig.controller.audio)
+            previous = (try #require(rig.controller.lifetime).token.generation, audio)
+            #expect(await eventually(.seconds(2)) { audio.snapshot.running })
         }
         let old = try #require(previous)
         old.audio.sync()
         #expect(!old.audio.snapshot.running && !old.audio.accept(Self.audioPacket))
-        try await withController { rig in
+        try await withController(profile: Self.audioOn) { rig in
             let lifetime = try #require(rig.controller.lifetime), audio = try #require(rig.controller.audio)
             #expect(lifetime.token.generation > old.generation && audio !== old.audio)
             old.audio.authorize(try #require(lifetime.authorization))

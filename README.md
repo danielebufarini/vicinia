@@ -9,11 +9,17 @@ Vicinia is designed to keep the remote desktop in focus, with natural touch
 gestures and controls within easy reach. Use your iPhone or iPad on its own,
 or add a physical keyboard, mouse or trackpad when you prefer.
 
-## Vicinia 2.2.1
+## Vicinia 2.2.2
 
-Vicinia 2.2.1 can keep your session open during a brief visit to another
-app. It also adds a lighter video mode for slower connections and gives
-you control over when your device sends clipboard content to the Mac.
+Vicinia 2.2.2 types the characters of your keyboard layout, accented letters
+and symbols included, and repeats a key held on a physical keyboard. It shows
+the pointer as soon as the desktop appears, adds a Tracking Speed setting,
+reports file transfers in a short note and keeps Mac audio off until you turn
+it on. It also corrects a rare sign-in failure.
+
+Vicinia 2.2.1 added a lighter video mode for slower connections, kept a
+session open during a brief visit to another app and gave you control over
+when your device sends clipboard content to the Mac.
 
 Vicinia 2.2 introduced a catalog of your Macs in place of the connection form, with
 nearby discovery, optional saved passwords and large desktop previews for
@@ -22,12 +28,12 @@ builds on the keyboard accessory bar of Vicinia 2.1 and on
 the native file copy, remote audio, clipboard synchronization and more precise
 desktop interaction of Vicinia 2.0.
 
-Vicinia 2.2.1 is identified by tag `v2.2.1`. App Store availability is separate.
+Vicinia 2.2.2 is identified by tag `v2.2.2`. App Store availability is separate.
 
 ![Vicinia 2.0 displaying the Mac desktop on iPad](Docs/v2/images/hero-ipad.PNG)
 
 For setup, gestures and step-by-step instructions, see the illustrated
-[Vicinia 2.2.1 user manual](Docs/v2/USER_MANUAL.md).
+[Vicinia 2.2.2 user manual](Docs/v2/USER_MANUAL.md).
 
 ### Designed for iPhone and iPad
 
@@ -40,9 +46,52 @@ For setup, gestures and step-by-step instructions, see the illustrated
   bar](#keyboard-accessory-bar) and the [known limitations](#known-limitations).
 - **Efficiency by design.** Native hardware video decoding and Metal rendering
   help avoid unnecessary processing. Vicinia 2.2 also stops redrawing an
-  unchanged desktop when nothing changes locally. Further efficiency work aims
+  unchanged desktop when nothing changes locally. Mac audio is off until you
+  turn it on, because it uses battery for as long as it is on, also when the
+  Mac is silent. Further efficiency work aims
   to reduce energy use without sacrificing picture quality or responsiveness;
   battery-life improvements have not yet been measured.
+
+### What's new in 2.2.2
+
+- Text is no longer limited to ASCII. The system keyboard and a physical
+  keyboard type the characters of their layout, accented letters and symbols
+  included, whatever the Mac's own keyboard layout is. In a password field on
+  the Mac, only the characters of the Mac's active layout are accepted.
+- A key held on a physical keyboard repeats. Forward Delete, Home, End,
+  Page Up, Page Down, F1–F20 and the numeric keypad reach the Mac where the
+  keyboard has them and the system passes them on.
+- The catalog can be used from a hardware keyboard with Tab, the arrow keys
+  and Return.
+- The pointer is shown from the start, at the centre of the desktop. After an
+  automatic reconnection, Vicinia goes on in the input mode you were using
+  and, on the same desktop, with the pointer where you left it.
+- **Tracking Speed** (Slow, Normal or Fast) sets how far the pointer travels
+  in Trackpad mode and with a mouse or trackpad locked to the session.
+- Progress and the result of a file transfer appear in a short note at the
+  top of the desktop. No panel opens over the desktop when a copy starts.
+- The Display menu shows **Scaled to Fit** while the Mac's display limit
+  applies. Where the system does not rotate the window, a session started in
+  portrait begins at once in portrait.
+- Mac audio is off until you turn it on, because the audio output uses
+  battery for as long as it is on. Your choice is saved for each saved Mac,
+  and two short notes explain it.
+- The pointer you move is drawn slightly later within each screen refresh, so
+  that a touch arriving just after the draw does not wait for the next
+  refresh. On one iPad Pro, the time from a touch to the pointer on screen
+  fell by about 8 ms in two of three measured sessions and was unchanged in
+  the third. iPhone and other devices were not measured.
+- Fixed a rare sign-in failure that could cause a correct password to be
+  rejected and a saved password to be removed. The correction was verified
+  with deterministic tests, and a normal sign-in to a Mac was successfully
+  tested on an iPad. The rare condition has not yet been observed in a live
+  sign-in with the corrected version.
+
+These changes were checked on one iPad Pro with one Mac running macOS 27.3,
+and physical keyboard input with one Bluetooth keyboard with an Italian
+layout. They were not checked on iPhone. See the
+[known limitations](#known-limitations) and [Connections](#connections) for
+what was and was not checked.
 
 ### What's new in 2.2.1
 
@@ -124,8 +173,16 @@ also releases them on the Mac.
 
 Option is now sent as the key that macOS reads as Option, from both the
 accessory and a physical keyboard. The accessory bar was checked on iPad and
-iPhone with a Mac running macOS 27.2.1. The physical keyboard correction has
-automated test coverage but has not yet been checked with a physical keyboard.
+iPhone with a Mac running macOS 27.2.1, and a physical keyboard on iPad with a
+Mac running macOS 27.3.
+
+Text is no longer limited to ASCII. The system keyboard and a physical
+keyboard type the characters of their layout, accented letters and symbols
+included, whatever the Mac's own keyboard layout is. A key held on a physical
+keyboard repeats, the navigation and function keys reach the Mac, and the
+catalog can be used from a hardware keyboard with Tab, the arrow keys and
+Return. See the [user manual](Docs/v2/USER_MANUAL.md) for the details and the
+limits.
 
 See [Keyboard accessory bar](Docs/v2/USER_MANUAL.md#72-keyboard-accessory-bar)
 in the user manual for complete instructions.
@@ -189,6 +246,12 @@ capabilities and keep their positions. The central **X** dismisses the menu.
 - **Input** switches between **Trackpad** and **Direct**. Choosing either
   mode, including the current mode, turns off local pan without moving the
   viewport.
+- **Audio** offers **Play Mac Audio** and **Mute**. Mac audio is off until you
+  turn it on, and your choice is saved for that Mac. While it is on, the audio
+  output of your device runs for the whole session, also when the Mac is
+  silent, and that uses battery: turn it off when you no longer need it. A
+  short note says so each time you turn audio on. Another explains, once, how
+  to turn audio on.
 - Drag the open area between **X** and the commands to move the menu locally.
   It stays inside the available screen area. The five-second inactivity
   timeout pauses while you drag or use a submenu. The next invocation uses
@@ -212,10 +275,14 @@ does not need an additional agent.
   release and tap the explicit **Copy** action in Vicinia. Completed downloads
   appear in Files under **On My iPad** or **On My iPhone**, then
   **Vicinia › Download**.
-- **Manage transfers.** Open **Files › Transfers** to see progress, results or
-  cancel a transfer. For a local name conflict, choose **Keep Both**,
-  **Don't Save** or **Replace**. The Mac handles upload name conflicts and
-  Vicinia shows the result it reports.
+- **Follow a transfer.** Progress and the result of each transfer appear in a
+  short note at the top centre of the desktop, which can lie over part of the
+  Mac's menu bar. The note takes no touches, and no panel opens over the
+  desktop.
+- **Manage transfers.** Open **Files › Transfers** to see every transfer or
+  cancel one. For a local name conflict, Vicinia asks you to choose
+  **Keep Both**, **Don't Save** or **Replace**. The Mac handles upload name
+  conflicts and Vicinia shows the result it reports.
 
 ![A completed download in the Transfers panel on iPad](Docs/v2/images/transfers-ipad.PNG)
 
@@ -224,9 +291,10 @@ in the user manual.
 
 Vicinia streams regular files, including large files. Folders, packages and
 symbolic links are excluded. Transfers run in the active session and have no
-resume feature. File transfers, including consecutive downloads, were
-checked on an iPad with a Mac. Physical end-to-end file checksum and
-session-interruption checks remain outstanding.
+resume feature. Transfers in both directions, a name conflict and a cancelled
+transfer were checked on an iPad with a Mac, and the contents of small files
+were compared with the originals. The contents of a large file and a session
+interrupted during a transfer were not checked.
 
 ### Known limitations
 
@@ -252,10 +320,16 @@ session-interruption checks remain outstanding.
 - Physical mouse, physical trackpad and Apple Pencil behavior remain
   unverified for these changes, including pointer-lock transitions with
   external pointing devices.
+- The pointer shown at the start, automatic reconnection in the same input
+  mode, the transfer note, starting in portrait, the display limit and
+  Tracking Speed were checked on one iPad Pro in full screen with a Mac
+  running macOS 27.3: not on iPhone, and not in an iPad window that is not
+  full screen. Tracking Speed was checked with a finger only, not with a
+  mouse or a trackpad.
 - In Vicinia 2.0, the Option key of a physical keyboard reaches a Mac running
-  macOS 27.2.1 as Command. Vicinia 2.1 corrects this, but the correction has
-  not yet been checked with a physical keyboard, and neither has a physical
-  keyboard used together with the accessory bar.
+  macOS 27.2.1 as Command. Vicinia 2.1 corrects this. The correction, and a
+  physical keyboard used together with the accessory bar, were checked with a
+  Bluetooth keyboard on an iPad and a Mac running macOS 27.3, not on iPhone.
 - Accessory modifiers have not been checked with a physical mouse, a physical
   trackpad or Apple Pencil.
 - The accessory bar has no Fn or Globe key. It was checked with a Mac running
@@ -282,8 +356,11 @@ your Macs.
   saved it. A Mac chosen under **Nearby** that is not saved yet can be added to
   My Macs with **Save to My Macs**; it is saved once its desktop first appears.
 - After its first connection, a saved Mac shows a small picture of its desktop.
-- **Settings** holds the pointer, display, audio and clipboard settings for
-  every Mac. Each saved Mac can keep **Default** or choose its own.
+- **Settings** holds the pointer, tracking speed, display, audio and clipboard
+  settings for every Mac. Each saved Mac can keep **Default** or choose its
+  own. **Tracking Speed** (Slow, Normal or Fast) applies to finger movement in
+  Trackpad mode and to a mouse or trackpad locked to the session. Mac audio
+  is off unless you turn it on, there, for one Mac or during a session.
 - **Cancel** stops a connection until the Mac's desktop appears.
 - Only one Mac session runs at a time, across all Vicinia windows.
 
@@ -324,9 +401,10 @@ locks, the session ends.
 
 When you return to that window after the session has ended, Vicinia reconnects
 to the same saved Mac if the resume intent is still valid, the window is
-active and protected data is available. It uses a valid saved password and
-restores the zoom and position you left when the desktop still has the same
-shape. Without a saved password it asks for one and starts a new session with
+active and protected data is available. It uses a valid saved password, goes
+on in the input mode you were using, and restores the zoom, the position and
+the pointer's place you left when the desktop still has the same shape.
+Without a saved password it asks for one and starts a new session with
 the default view. It does not reconnect after **Close**, **Cancel**,
 authentication failure, an identity mismatch or a cold launch.
 
@@ -373,8 +451,9 @@ With **Internet** selected, an iPad Pro running iPadOS 27.3 connected to one Mac
 Connections started over a cellular hotspot. During a longer session over home Wi-Fi with the VPN on, video sometimes took several seconds to recover.
 These checks did not cover iPhone or other VPNs.
 
-A second Mac and a port other than 5900 have not been checked with a real Mac. On iPad, Return on a hardware keyboard does not yet
-connect the selected Mac, and VoiceOver has not been checked in the catalog.
+A second Mac and a port other than 5900 have not been checked with a real Mac. The catalog was checked from a
+Bluetooth keyboard on one iPad, with saved Macs: not on iPhone, and the Nearby tab was not reached from the keyboard in that check.
+VoiceOver has not been checked in the catalog.
 
 The efficiency changes were compared with the previous build on one iPad Pro:
 processor use and wake-ups fell markedly while the desktop was still, and
@@ -382,6 +461,16 @@ wake-ups fell while it was changing. Graphics processor use, energy use and
 battery life were not measured, and no improvement in them is claimed. The
 Mac may keep sending updates for several seconds after a change, so the
 idle saving applies only once the desktop has settled.
+
+Battery use with Mac audio was measured once, on one iPad Pro with a still
+desktop and a silent Mac: the whole device used about 7.1 % of its battery per
+hour with Mac audio on and 6.5 % with it off. This is why Mac audio is off
+until you turn it on. Other devices and audio outputs, a Mac that plays sound
+and muted audio were not measured. The notes about Mac audio were checked on an
+iPad Pro, also in a narrow window with larger text. They were not checked on
+iPhone in their final position at the top of the session, nor with VoiceOver.
+In a narrow window, the session controls can cover part of the first note for a
+few seconds when a session starts.
 
 ## Features
 
@@ -437,7 +526,7 @@ as the confirmation says; while another saved Mac uses it, it is kept.
 Once connected, double-tap with two fingers to show the [radial session
 controls](#radial-session-controls).
 
-The illustrated [Vicinia 2.2.1 user manual](Docs/v2/USER_MANUAL.md) covers
+The illustrated [Vicinia 2.2.2 user manual](Docs/v2/USER_MANUAL.md) covers
 Mac setup, connecting and saved Macs, saved passwords, host identity, session controls, display modes,
 keyboard input and the keyboard accessory bar, audio, clipboard and file
 transfer. The
@@ -488,6 +577,17 @@ instead. The hardware-decoding test is skipped on simulators.
 
 Vicinia is being developed incrementally.
 
+### Available in 2.2.2
+
+- Text entry with the characters of the keyboard layout, key repeat and
+  navigation, function and keypad keys on a physical keyboard.
+- Catalog navigation from a hardware keyboard.
+- Pointer shown from the start, input mode and pointer place kept across an
+  automatic reconnection, and a Tracking Speed setting.
+- File transfer progress and results in a note on the desktop.
+- Mac audio off until it is turned on.
+- Correction of a rare sign-in failure with a correct password.
+
 ### Available in 2.2.1
 
 - Per-Mac Internet video mode and improved recovery at startup.
@@ -528,12 +628,11 @@ Vicinia is being developed incrementally.
 
 ### Planned features
 
-The next priorities are measuring energy use, improving native text entry
-and physical keyboard support (including key repeat), then refining pointer
-behavior and transitions between touch and external pointing devices.
+The priorities that follow Vicinia 2.2.2 have not been set yet. Work under
+consideration includes the following.
 
-Further work under consideration includes the following.
-
+- Transitions between touch and external pointing devices, which remain
+  unverified with a physical mouse, trackpad or Apple Pencil.
 - Additional recovery improvements for constrained networks.
 - HDR, then multiple displays, where supported by HPSS.
 - App Intents, widgets and Shortcuts integration.

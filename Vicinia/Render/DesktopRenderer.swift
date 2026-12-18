@@ -188,10 +188,12 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
     /// Cursor movements not yet drawn: the UIKit timestamp of the OLDEST one is
     /// the start of local cursor latency (conservative when several share a frame).
-    private var cursorPending: (event: TimeInterval, handled: UInt64, moves: Int)?
+    private(set) var cursorPending: (event: TimeInterval, handled: UInt64, moves: Int)?
     #endif
     private(set) var cursorPoint: CGPoint?
-    /// `eventTime`: timestamp of the UIKit event that caused the movement.
+    /// `eventTime`: timestamp of the UIKit event that caused the movement; 0
+    /// when no input did (the cursor placed at the first desktop), which is
+    /// drawn like any other but is not a sample of input latency.
     /// Only a real movement requests a redraw: the controller calls this after
     /// every input, most of which leave the cursor where it is.
     func moveCursor(to point: CGPoint, eventTime: TimeInterval = 0) {
@@ -199,6 +201,7 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         needsRedraw = true
         cursorPoint = point
         #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+        guard eventTime > 0 else { return }
         if cursorPending == nil { cursorPending = (eventTime, DispatchTime.now().uptimeNanoseconds, 1) }
         else { cursorPending?.moves += 1 }
         #endif
@@ -312,8 +315,23 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
     /// display-link callback of that refresh, so a frame drawn inside the
     /// callback shows the cursor one refresh late. The frame is therefore
     /// drawn `lateDrawNanos` after the callback, once that input has been
-    /// handled; it still targets the same presentation.
-    static let lateDrawNanos: UInt64 = 2_000_000
+    /// handled; it still targets the same presentation. Measured on an iPad
+    /// with a 120 Hz display: the touches arrive between 2.2 and 3.0 ms
+    /// after the callback, so 2 ms drew just before them.
+    static let lateDrawNanos: UInt64 = 3_000_000
+    /// Time kept for rendering before the display link's deadline for the
+    /// frame: a callback that runs late draws sooner, down to at once.
+    static let renderReserveNanos: UInt64 = 3_000_000
+
+    /// How long after the display-link callback the frame is drawn:
+    /// `lateDrawNanos`, shortened so that at least `renderReserveNanos`
+    /// remain before `deadline` (the link's `targetTimestamp`, on the clock
+    /// of `now`). Without a deadline the whole delay applies.
+    static func lateDrawDelay(now: CFTimeInterval, deadline: CFTimeInterval?) -> UInt64 {
+        guard let deadline else { return lateDrawNanos }
+        let spare = (deadline - now) * 1e9 - Double(renderReserveNanos)
+        return UInt64(min(Double(lateDrawNanos), max(0, spare)))
+    }
     private var pendingFrame: (drawable: any CAMetalDrawable, target: CFTimeInterval)?
     private var lateTimer: (any DispatchSourceTimer)?
     #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
@@ -392,7 +410,8 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         if let w = stallWindow { evidence.set("fault.stallPresentation", "\(w.lowerBound)-\(w.upperBound) s after start") }
         if let p = probePoint { evidence.set("probe.pixel", "\(p.x),\(p.y)") }
         #endif
-        evidence.set("presentation.draw", "\(Self.lateDrawNanos / 1_000) µs after the display-link callback (pending input handled first)")
+        evidence.set("presentation.draw", "\(Self.lateDrawNanos / 1_000) µs after the display-link callback (pending input handled first), "
+            + "keeping \(Self.renderReserveNanos / 1_000) µs before the link's deadline")
         evidence.set("presentation.path", "CAMetalLayer+CAMetalDisplayLink (main run loop), preferredFrameLatency=\(link.preferredFrameLatency)")
         evidence.set("presentation.pacing", "commit < \(PresentationPacing.holdNanos / 1_000) µs before a tick waits one refresh "
             + "when the previous new desktop targeted the adjacent refresh")
@@ -463,14 +482,14 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
         }
         if let w = stallWindow, w.contains(CACurrentMediaTime() - startedAt) { return }
         #endif
-        scheduleDraw(into: update.drawable, target: target)
+        scheduleDraw(into: update.drawable, target: target, deadline: update.targetTimestamp)
     }
 
-    /// The frame of one refresh, drawn `lateDrawNanos` from now; nothing is
+    /// The frame of one refresh, drawn `lateDrawDelay` from now; nothing is
     /// scheduled while drawing is held (a refresh delivered just before the
     /// link was paused). Internal for deterministic tests without running the
     /// display link.
-    func scheduleDraw(into drawable: any CAMetalDrawable, target: CFTimeInterval) {
+    func scheduleDraw(into drawable: any CAMetalDrawable, target: CFTimeInterval, deadline: CFTimeInterval? = nil) {
         guard !isHeld else { return }
         if pendingFrame != nil { stats.update { $0.lateDrawsMissed += 1 } }    // its deadline has passed: dropped
         pendingFrame = (drawable, target)
@@ -487,7 +506,9 @@ final class DesktopRenderer: NSObject, @preconcurrency CAMetalDisplayLinkDelegat
             t.resume()
             lateTimer = t
         }
-        lateTimer?.schedule(deadline: .now() + .nanoseconds(Int(Self.lateDrawNanos)), leeway: .microseconds(100))
+        let delay = Self.lateDrawDelay(now: CACurrentMediaTime(), deadline: deadline)
+        if delay < Self.lateDrawNanos { stats.update { $0.lateDrawsShortened += 1 } }
+        lateTimer?.schedule(deadline: .now() + .nanoseconds(Int(delay)), leeway: .microseconds(100))
     }
 
     private func render(into drawable: any CAMetalDrawable, target: CFTimeInterval) {

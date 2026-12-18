@@ -3,6 +3,7 @@
 
 import CoreVideo
 import Foundation
+import QuartzCore
 import Testing
 @testable import Vicinia
 
@@ -154,6 +155,27 @@ struct MeasurementTests {
         #expect(second.fresh.presentedTimes == [2.0] && second.all.presentedTimes == [1.0, 1.5, 2.0])
         #expect(second.all.cursor.count == 1 && stats.counters.newDesktopsPresented == 2)
     }
+
+    #if (DEBUG && VICINIA_DEVELOPER_TOOLS) || VICINIA_MEASUREMENT_TOOLS
+    /// A cursor movement is a sample of input latency only when an input
+    /// caused it. The cursor placed without one (at the first desktop) is
+    /// drawn but never sampled, and it neither takes the place of the input
+    /// that follows before its frame nor alters a sample already waiting.
+    @MainActor @Test func aCursorPlacedWithoutAnInputIsNotASampleOfInputLatency() throws {
+        let renderer = try DesktopRenderer(layer: CAMetalLayer(), mailbox: DesktopUpdateMailbox(), stats: RenderStats(),
+                                           evidence: EvidenceLog())
+        renderer.moveCursor(to: CGPoint(x: 582, y: 300))                        // placed: no input
+        #expect(renderer.cursorPoint == CGPoint(x: 582, y: 300) && renderer.needsRedraw)
+        #expect(renderer.cursorPending == nil)
+        renderer.moveCursor(to: CGPoint(x: 590, y: 300), eventTime: 12.5)       // the first input, before that frame
+        #expect(renderer.cursorPending?.event == 12.5 && renderer.cursorPending?.moves == 1)
+        renderer.moveCursor(to: CGPoint(x: 600, y: 300), eventTime: 12.6)       // a second one in the same frame
+        #expect(renderer.cursorPending?.event == 12.5 && renderer.cursorPending?.moves == 2)
+        renderer.moveCursor(to: CGPoint(x: 582, y: 300))                        // placed again: the sample is as it was
+        #expect(renderer.cursorPoint == CGPoint(x: 582, y: 300))
+        #expect(renderer.cursorPending?.event == 12.5 && renderer.cursorPending?.moves == 2)
+    }
+    #endif
 
     @Test func distributionUsesNearestRank() {
         #expect(distribution([]) == "N=0")
